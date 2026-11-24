@@ -176,6 +176,8 @@ bool smep_enabled() { return false; }
 bool smap_enabled() { return false; }
 }  // namespace neko::arch
 
+extern "C" [[noreturn]] void neko_enter_user_frame(const void*) { neko::panic("user mode is not available in host mode"); }
+
 namespace {
 // Heap growth in host mode: extra malloc'd arenas (not adjacent, which the heap handles).
 bool grow_heap(size_t min_bytes) {

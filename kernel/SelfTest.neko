@@ -1321,6 +1321,9 @@ public static unsafe class SelfTest
         Check(RunAndWait("usertest", "gp") == Process.KilledBase + 13, "user: a privileged instruction (cli) → #GP → killed");
         Check(RunAndWait("usertest", "ud") == Process.KilledBase + 6, "user: an invalid opcode → #UD → killed");
         Check(RunAndWait("usertest", "child") == 7, "user: the exit code reaches the kernel");
+        if (Vfs.Exists("/bin/linuxtest"))   // built when the musl toolchain is there (make ports)
+            Check(RunAndWait("linuxtest", "-q") == 0,
+                  "linux: a static musl program passes its checks (files, brk/mmap, threads + TLS, poll, pipes, time)");
         Check(RunAndWait("usertest", "texit") == 9, "user: exit() in a second thread ends the whole process");
         Check(RunAndWait("usertest", "tfault") == Process.KilledBase + 14, "user: a fault in a second thread ends the whole process");
         Check(KillAfter("spin", 20) == Process.ExitKilled, "user: kill ends a program spinning in ring 3");

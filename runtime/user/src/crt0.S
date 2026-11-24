@@ -48,3 +48,12 @@ neko_user_signal_entry:
 .size neko_user_signal_entry, . - neko_user_signal_entry
 
 .section .note.GNU-stack, "", @progbits
+
+/* The Nekotia ABI note: the kernel runs binaries without it through the Linux layer (core/linux.cpp). */
+.section .note.nekotia, "a"
+.p2align 2
+.long 8              /* name size: "Nekotia\0" */
+.long 4              /* descriptor size */
+.long 1              /* type */
+.asciz "Nekotia"
+.long 1              /* ABI version */

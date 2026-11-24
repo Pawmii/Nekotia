@@ -20,7 +20,17 @@ public static unsafe class Sockets
     static ulong _closeTcp;   // bit per handle waiting to be closed
     static ulong _closeUdp;
 
-    public static void Init() => Vfs.SetSocketCallbacks(&SocketRead, &SocketWrite, &SocketClose);
+    public static void Init() => Vfs.SetSocketCallbacks(&SocketRead, &SocketWrite, &SocketClose, &SocketPoll);
+
+    const uint PollIn = 1, PollOut = 2, PollHup = 4;   // neko/vfs.hpp
+
+    /// What a read or a write would not block on right now (poll() and non-blocking Linux sockets).
+    static uint SocketPoll(void* context)
+    {
+        if (KindOf(context) == KindTcp)
+            return Tcp.Readiness(HandleOf(context));
+        return Udp.HasData(HandleOf(context)) ? PollIn | PollOut : PollOut;
+    }
 
     static void* Context(int kind, int handle) => (void*)(ulong)((kind << 16) | (handle + 1));
     static int KindOf(void* context) => (int)((ulong)context >> 16);

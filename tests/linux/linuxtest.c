@@ -1,0 +1,196 @@
+// linuxtest — a static Linux (musl) program that exercises Nekotia's Linux compatibility layer
+// (runtime/src/core/linux.cpp). Built by the Makefile with build/sysroot/bin/neko-cc; the kernel self test
+// runs it and expects exit code 0. Usage: linuxtest [net]   (net: also DNS + HTTP to example.com)
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/utsname.h>
+#include <time.h>
+#include <unistd.h>
+
+static int passed, failed, quiet;
+
+static void check(int ok, const char* what) {
+    if (ok) {
+        passed++;
+        if (!quiet) printf("  ok    %s\n", what);
+    } else {
+        failed++;
+        printf("  FAIL  %s (errno %d: %s)\n", what, errno, strerror(errno));
+    }
+}
+
+static int counter;
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void* worker(void* arg) {
+    for (int i = 0; i < 10000; i++) {
+        pthread_mutex_lock(&lock);
+        counter++;
+        pthread_mutex_unlock(&lock);
+    }
+    return (void*)((long)arg * 2);
+}
+
+static __thread int tls_value = 7;
+
+static void* tls_worker(void* arg) {
+    (void)arg;
+    tls_value = 99;  // its own copy
+    return (void*)(long)tls_value;
+}
+
+static void files(void) {
+    mkdir("/tmp/lx", 0755);
+    int fd = open("/tmp/lx/a.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(fd >= 0, "open(O_CREAT)");
+    check(write(fd, "hello linux\n", 12) == 12, "write");
+    close(fd);
+    FILE* f = fopen("/tmp/lx/a.txt", "r");
+    char line[64] = {0};
+    check(f && fgets(line, sizeof line, f) && strcmp(line, "hello linux\n") == 0, "fopen + fgets read it back");
+    if (f) fclose(f);
+    struct stat st;
+    check(stat("/tmp/lx/a.txt", &st) == 0 && st.st_size == 12 && S_ISREG(st.st_mode), "stat: size and S_ISREG");
+    check(stat("/tmp/lx", &st) == 0 && S_ISDIR(st.st_mode), "stat: a directory");
+    check(stat("/nope", &st) == -1 && errno == ENOENT, "stat of a missing file: ENOENT");
+    DIR* d = opendir("/tmp/lx");
+    int found = 0;
+    struct dirent* e;
+    while (d && (e = readdir(d)))
+        if (strcmp(e->d_name, "a.txt") == 0 && e->d_type == DT_REG) found = 1;
+    if (d) closedir(d);
+    check(found, "opendir/readdir finds the file");
+    check(rename("/tmp/lx/a.txt", "/tmp/lx/b.txt") == 0 && access("/tmp/lx/b.txt", F_OK) == 0, "rename + access");
+    fd = open("/tmp/lx/b.txt", O_RDONLY);
+    char buf[5] = {0};
+    check(pread(fd, buf, 4, 6) == 4 && memcmp(buf, "linu", 4) == 0 && lseek(fd, 0, SEEK_CUR) == 0, "pread keeps the offset");
+    void* m = mmap(NULL, 12, PROT_READ, MAP_PRIVATE, fd, 0);
+    check(m != MAP_FAILED && memcmp(m, "hello", 5) == 0, "mmap of a file");
+    close(fd);
+    check(unlink("/tmp/lx/b.txt") == 0 && rmdir("/tmp/lx") == 0, "unlink + rmdir");
+    char cwd[128];
+    check(chdir("/etc") == 0 && getcwd(cwd, sizeof cwd) && strcmp(cwd, "/etc") == 0, "chdir + getcwd");
+    chdir("/");
+}
+
+static void memory(void) {
+    char* big = malloc(8 << 20);
+    check(big != NULL, "malloc 8 MiB");
+    if (big) {
+        memset(big, 0x5A, 8 << 20);
+        check(big[(8 << 20) - 1] == 0x5A, "touch all of it");
+        free(big);
+    }
+    void* small[1000];
+    for (int i = 0; i < 1000; i++) small[i] = malloc(16 + i);
+    for (int i = 0; i < 1000; i++) free(small[i]);
+    check(1, "1000 small allocations (brk heap)");
+    char* p = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(p != MAP_FAILED && p[12345] == 0, "anonymous mmap is zeroed");
+    if (p != MAP_FAILED) check(munmap(p, 1 << 20) == 0, "munmap");
+}
+
+static void threads(void) {
+    pthread_t t[4];
+    for (long i = 0; i < 4; i++) pthread_create(&t[i], NULL, worker, (void*)i);
+    long sum = 0;
+    for (int i = 0; i < 4; i++) {
+        void* r;
+        pthread_join(t[i], &r);
+        sum += (long)r;
+    }
+    check(counter == 40000 && sum == 12, "4 threads, a mutex, join with results");
+    pthread_t u;
+    void* r;
+    pthread_create(&u, NULL, tls_worker, NULL);
+    pthread_join(u, &r);
+    check((long)r == 99 && tls_value == 7, "thread-local storage per thread");
+}
+
+static void pipes_and_time(void) {
+    int p[2];
+    check(pipe(p) == 0, "pipe");
+    struct pollfd pf = {p[0], POLLIN, 0};
+    check(poll(&pf, 1, 0) == 0, "poll: an empty pipe is not readable");
+    write(p[1], "x", 1);
+    check(poll(&pf, 1, 100) == 1 && (pf.revents & POLLIN), "poll: readable after a write");
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    char c;
+    read(p[0], &c, 1);
+    check(read(p[0], &c, 1) == -1 && errno == EAGAIN, "non-blocking read: EAGAIN");
+    fd_set rs;
+    FD_ZERO(&rs);
+    FD_SET(p[0], &rs);
+    struct timeval tv = {0, 20000};
+    check(select(p[0] + 1, &rs, NULL, NULL, &tv) == 0, "select times out");
+    close(p[0]);
+    close(p[1]);
+
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    usleep(50000);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
+    check(ms >= 45 && ms < 500, "usleep(50 ms) and CLOCK_MONOTONIC");
+    time_t now = time(NULL);
+    check(now > 1700000000, "time(): the RTC date");
+    struct utsname u;
+    check(uname(&u) == 0 && strcmp(u.machine, "x86_64") == 0, "uname");
+    unsigned char rnd[32] = {0};
+    int fd = open("/dev/urandom", O_RDONLY);
+    check(fd >= 0 && read(fd, rnd, 32) == 32 && (rnd[0] | rnd[1] | rnd[2] | rnd[3]), "/dev/urandom");
+    close(fd);
+    check(isatty(1) == 1 || isatty(1) == 0, "isatty answers");
+}
+
+static void network(void) {
+    struct addrinfo hints = {0}, *res = NULL;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    int e = getaddrinfo("example.com", "80", &hints, &res);
+    check(e == 0 && res, "getaddrinfo(example.com): DNS over UDP");
+    if (e) {
+        printf("        %s\n", gai_strerror(e));
+        return;
+    }
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    check(s >= 0 && connect(s, res->ai_addr, res->ai_addrlen) == 0, "TCP connect");
+    const char* req = "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n";
+    check(send(s, req, strlen(req), 0) == (ssize_t)strlen(req), "send");
+    char buf[512] = {0};
+    struct pollfd pf = {s, POLLIN, 0};
+    check(poll(&pf, 1, 5000) == 1, "poll: the answer arrives");
+    ssize_t n = recv(s, buf, sizeof buf - 1, 0);
+    check(n > 12 && strncmp(buf, "HTTP/1.", 7) == 0, "recv: an HTTP response");
+    close(s);
+    freeaddrinfo(res);
+}
+
+int main(int argc, char** argv) {
+    int net = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "net") == 0) net = 1;
+        if (strcmp(argv[i], "-q") == 0) quiet = 1;
+    }
+    if (!quiet) printf("linuxtest: %s\n", argv[0]);
+    files();
+    memory();
+    threads();
+    pipes_and_time();
+    if (net) network();
+    if (!quiet || failed) printf("linuxtest: %d passed, %d failed\n", passed, failed);
+    return failed ? 1 : 0;
+}

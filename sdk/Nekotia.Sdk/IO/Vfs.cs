@@ -128,7 +128,11 @@ public static unsafe class Vfs
     /// <summary>Registers the network stack's socket functions (reads, writes and the last close of a socket file).</summary>
     [Native("::neko::vfs::set_socket_callbacks")]
     public static extern void SetSocketCallbacks(delegate*<void*, byte*, ulong, long> read, delegate*<void*, byte*, ulong, long> write,
-                                                 delegate*<void*, void> close);
+                                                 delegate*<void*, void> close, delegate*<void*, uint> poll);
+
+    /// <summary>Something may have become ready (a socket got data): every poll() looks again. Callable from IRQs.</summary>
+    [Native("::neko::vfs::notify")]
+    public static extern void Notify();
 
     /// <summary>A new open socket file for <paramref name="context"/>; null when out of memory.</summary>
     [Native("::neko::vfs::open_socket")]

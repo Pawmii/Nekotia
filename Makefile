@@ -83,6 +83,7 @@ HOST_FLAGS := $(COMMON_FLAGS) -O1 -DNEKO_HOSTED=1 $(HOST_SAN)
 KERNEL_OBJS := $(patsubst %,$(BUILD)/kernel/%.o,$(KERNEL_SRCS) $(KERNEL_ASM)) $(BUILD)/kernel/gen.o
 HOST_OBJS   := $(patsubst %,$(BUILD)/host/%.o,$(HOST_SRCS) $(CORE_ASM)) $(BUILD)/host/gen.o
 
+.PHONY: ports
 .PHONY: all kernel gen check test-nekoc test-lsp test-debug host run-host iso run run-uefi run-desktop debug test doctor tools clean vscode-ext user initrd
 
 all: kernel
@@ -190,6 +191,23 @@ $(BUILD)/user/bin/$(1): $(BUILD)/user/$(1)/gen.o $(USER_RT_OBJS) runtime/user/li
 endef
 $(foreach p,$(USER_PROGRAMS),$(eval $(call user-program,$(p))))
 
+# ---------------------------------------------------------------- Linux programs
+#
+# Static Linux binaries run through the kernel's Linux layer (runtime/src/core/linux.cpp). They need the musl
+# toolchain from `make ports` (ports/musl.sh → build/sysroot); without it they are simply left out.
+
+NEKO_CC       := build/sysroot/bin/neko-cc
+LINUX_TESTS   := $(patsubst tests/linux/%.c,%,$(wildcard tests/linux/*.c))
+LINUX_BINS    := $(if $(wildcard $(NEKO_CC)),$(patsubst %,$(BUILD)/linux/%,$(LINUX_TESTS)),)
+
+ports:
+	ports/musl.sh
+
+$(BUILD)/linux/%: tests/linux/%.c $(wildcard $(NEKO_CC))
+	@mkdir -p $(dir $@)
+	$(NEKO_CC) -O2 -Wall $< -o $@ -lpthread
+	llvm-strip $@
+
 # ---------------------------------------------------------------- initrd
 #
 # A ustar archive, loaded by Limine as a module (boot/limine.conf) and unpacked into the VFS at boot:
@@ -199,12 +217,13 @@ INITRD_FILES := $(shell find initrd -type f 2>/dev/null)
 
 initrd: $(BUILD)/initrd.tar
 
-$(BUILD)/initrd.tar: $(USER_BINS) $(INITRD_FILES) $(FONT)
+$(BUILD)/initrd.tar: $(USER_BINS) $(LINUX_BINS) $(INITRD_FILES) $(FONT)
 	rm -rf $(BUILD)/initrd_root
 	mkdir -p $(BUILD)/initrd_root/bin
 	$(if $(INITRD_FILES),cp -r initrd/. $(BUILD)/initrd_root/)
 	mkdir -p $(BUILD)/initrd_root/usr/share/fonts && cp $(FONT) $(BUILD)/initrd_root/usr/share/fonts/
 	$(if $(USER_BINS),cp $(USER_BINS) $(BUILD)/initrd_root/bin/)
+	$(if $(LINUX_BINS),cp $(LINUX_BINS) $(BUILD)/initrd_root/bin/)
 	tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf $@ -C $(BUILD)/initrd_root .
 	@echo "initrd: $@ ($$(du -h $@ | cut -f1), $$(tar -tf $@ | wc -l) entries)"
 

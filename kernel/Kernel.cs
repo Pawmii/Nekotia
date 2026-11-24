@@ -19,6 +19,7 @@ public static unsafe class Kernel
     {
         Info = info;
         Syscalls.Init();
+        Rtc.Init();       // the date, early: Linux programs (and the self tests) ask for it
         Banner();
         Splash.Step("Network", 58);
         StartNetwork();   // before the self tests: they ping the gateway
@@ -35,7 +36,6 @@ public static unsafe class Kernel
         Storage.Init();
         Splash.Step("Keyboard, mouse and clock", 95);
         Motd();
-        Rtc.Init();
         Keyboard.Init();
         Mouse.Init();
         Splash.Finish();
@@ -128,9 +128,26 @@ public static unsafe class Kernel
         if (Dhcp.Configure()) {
             uint a = Stack.Address, g = Stack.Gateway;
             Log.Info($"net: eth0 {a >> 24}.{(a >> 16) & 255}.{(a >> 8) & 255}.{a & 255} via {g >> 24}.{(g >> 16) & 255}.{(g >> 8) & 255}.{g & 255} (DHCP)");
+            WriteResolvConf();
         } else {
             Log.Warn("net: eth0 is up, but no DHCP server answered (`dhcp` tries again)");
         }
+    }
+
+    /// /etc/resolv.conf for Linux programs (musl's resolver): the DNS server DHCP gave us.
+    static void WriteResolvConf()
+    {
+        uint d = Stack.Dns;
+        if (d == 0)
+            return;
+        byte* text = stackalloc byte[64];
+        Text t = new Text(text, 64);
+        t.Write($"nameserver {d >> 24}.{(d >> 16) & 255}.{(d >> 8) & 255}.{d & 255}\n");
+        OpenFile* f = null;
+        if (Vfs.Open("/etc/resolv.conf", Vfs.Write | Vfs.Create | Vfs.Truncate, out f) < 0)
+            return;
+        Vfs.WriteFile(f, text, Str.Length(text));
+        Vfs.Close(f);
     }
 
     /// /etc/motd from the initrd, if there is one.
