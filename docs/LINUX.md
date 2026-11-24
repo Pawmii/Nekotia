@@ -30,3 +30,31 @@ build/sysroot/bin/neko-cc hello.c -o hello    # clang --target=x86_64-linux-musl
 Исходники скачиваются в `build/ports/src` и сверяются с sha256 из скрипта. Тестовые программы из
 `tests/linux/*.c` собираются этим тулчейном и попадают в `/bin` (если тулчейн есть). `linuxtest` гоняет
 самотест ядра; `linuxtest net` дополнительно проверяет DNS и HTTP до example.com.
+
+## Порты
+
+```sh
+make ports-all    # curl и NetSurf со всеми зависимостями (долго: ~10 минут), затем make iso / make run
+```
+
+| Порт | Что это | В системе |
+|---|---|---|
+| `ports/musl.sh` | libc для всех портов | — |
+| `ports/zlib.sh`, `libpng.sh`, `libjpeg.sh`, `expat.sh` | библиотеки | — |
+| `ports/mbedtls.sh` | TLS 1.2/1.3 | — |
+| `ports/curl.sh` | HTTP(S)-клиент, корневые сертификаты curl.se | `/bin/curl`, `/etc/ssl/cert.pem` |
+| `ports/netsurf.sh` | браузер NetSurf 3.11 | `/bin/netsurf`, `/usr/share/netsurf` |
+| `ports/gperf.sh` | утилита сборки (для хоста) | — |
+
+### Браузер
+
+NetSurf — браузер со своим движком HTML/CSS, JavaScript на Duktape, картинками PNG/JPEG/GIF/BMP/SVG и HTTPS
+через curl + Mbed TLS. Его фреймбуферный интерфейс рисует через libnsfb; для Nekotia добавлен бэкенд
+`ports/netsurf/nekotia.c`: это окно рабочего стола по оконному протоколу (`sdk/Nekotia.Gui/Protocol.cs`), с
+двойной буферизацией, мышью, клавиатурой (позиции клавиш US) и изменением размера. Протоколу нужны родные
+вызовы Nekotia (IPC, общая память), и Linux-слой пропускает их по номерам `0x4E00 + n`.
+
+Запуск: «Browser» в меню `nekowm` или `netsurf https://en.wikipedia.org` из терминала.
+
+Ограничения: NetSurf не исполняет современный JavaScript, поэтому YouTube и похожие приложения показывают
+пустую страницу; ввод кириллицы в поля пока не работает (раскладка US).

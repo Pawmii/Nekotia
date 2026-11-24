@@ -142,14 +142,14 @@ constexpr int64_t kExitInterrupted = 130;  // Ctrl+C
 constexpr int64_t kExitKilled = 137;       // kill
 constexpr int64_t kExitBrokenPipe = 141;   // wrote to a pipe without readers (like SIGPIPE)
 constexpr uint32_t kMaxThreads = 64;       // per process
-constexpr uint32_t kMaxFiles = 32;         // open file descriptors per process
+constexpr uint32_t kMaxFiles = 64;         // open file descriptors per process
 
 constexpr uint64_t kUserImageBase = 0x400000;
 constexpr uint64_t kLinuxImageMin = 0x10000;        // Linux binaries: lld puts them at 0x200000
 constexpr uint64_t kLinuxPieBase = 0x40000000;      // where a static-pie Linux binary is loaded
 constexpr uint64_t kLinuxBrkMax = 1ull << 30;       // brk heap size limit
 constexpr uint64_t kUserAllocBase = 0x0000100000000000ull;
-constexpr uint64_t kUserAllocLimit = 0x0000100000000000ull + (256ull << 20);  // 256 MiB per process
+constexpr uint64_t kUserAllocLimit = 0x0000100000000000ull + (1ull << 30);  // 1 GiB per process (reserved, demand paged)
 constexpr uint64_t kUserMapBase = 0x0000200000000000ull;              // mmap()ed objects
 constexpr uint64_t kUserMapLimit = kUserMapBase + (64ull << 30);
 constexpr uint32_t kMaxMappings = 32;      // per process

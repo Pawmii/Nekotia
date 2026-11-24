@@ -295,8 +295,8 @@ public static unsafe class Program
 
         int opened = 0;
         long last = 0;
-        long* fds = stackalloc long[40];
-        for (int i = 0; i < 40; i++)
+        long* fds = stackalloc long[72];
+        for (int i = 0; i < 72; i++)
         {
             fds[i] = File.Open("f", File.Read);
             if (fds[i] >= 0)
@@ -304,8 +304,8 @@ public static unsafe class Program
             else
                 last = fds[i];
         }
-        Check(opened == 29 && last == Process.ErrTooManyFiles, "32 file descriptors per process, then ErrTooManyFiles");
-        for (int i = 0; i < 40; i++)
+        Check(opened == 61 && last == Process.ErrTooManyFiles, "64 file descriptors per process, then ErrTooManyFiles");
+        for (int i = 0; i < 72; i++)
         {
             if (fds[i] >= 0)
                 File.Close((int)fds[i]);

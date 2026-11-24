@@ -12,7 +12,8 @@ mkdir -p "$SRC" "$WORK" "$SYSROOT/bin" "$SYSROOT/lib" "$SYSROOT/include"
 
 export CC="$SYSROOT/bin/neko-cc" CXX="$SYSROOT/bin/neko-c++" AR=llvm-ar RANLIB=llvm-ranlib STRIP=llvm-strip NM=llvm-nm
 export PKG_CONFIG_LIBDIR="$SYSROOT/lib/pkgconfig" PKG_CONFIG_SYSROOT_DIR=
-export PATH="$SYSROOT/bin:$PATH"
+HOSTTOOLS=$PORTS/host
+export PATH="$SYSROOT/bin:$HOSTTOOLS/bin:$PATH"
 
 # fetch URL SHA256 → $SRC/<file>
 fetch() {

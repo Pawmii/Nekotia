@@ -1524,7 +1524,11 @@ extern "C" uint64_t neko_syscall_dispatch(neko::proc::SyscallFrame* f) {
         return 1;
     }
     if (f->rip >= kUserEnd) exit_current(kErrBadAddress);  // sysret to a non-canonical rip would fault in ring 0
-    if (Process* p = current(); p && p->linux_abi) return linux::dispatch(f);
+    if (Process* p = current(); p && p->linux_abi) {
+        // Nekotia's own calls at 0x4E00 + n (a Linux program talking the window protocol, ports/netsurf/nekotia.c).
+        if (f->rax >= 0x4E00 && f->rax < 0x4E00 + 128) f->rax -= 0x4E00;
+        else return linux::dispatch(f);
+    }
     switch (Syscall(f->rax)) {
         case Syscall::Exit: exit_current(int64_t(f->rdi));
         case Syscall::Write:

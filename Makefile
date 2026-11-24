@@ -204,12 +204,14 @@ LINUX_BINS    := $(if $(wildcard $(NEKO_CC)),$(patsubst %,$(BUILD)/linux/%,$(LIN
 PORT_PROGRAMS := curl netsurf
 PORT_BINS     := $(wildcard $(patsubst %,build/sysroot/bin/%,$(PORT_PROGRAMS)))
 PORT_CERTS    := $(wildcard build/sysroot/share/ssl/cert.pem)
+PORT_NETSURF_RES := $(wildcard build/sysroot/share/netsurf)
 
 ports:
 	ports/musl.sh
 
 ports-all:
 	ports/curl.sh
+	ports/netsurf.sh
 
 $(BUILD)/linux/%: tests/linux/%.c $(wildcard $(NEKO_CC))
 	@mkdir -p $(dir $@)
@@ -234,6 +236,7 @@ $(BUILD)/initrd.tar: $(USER_BINS) $(LINUX_BINS) $(PORT_BINS) $(PORT_CERTS) $(INI
 	$(if $(LINUX_BINS),cp $(LINUX_BINS) $(BUILD)/initrd_root/bin/)
 	$(foreach b,$(PORT_BINS),llvm-strip -o $(BUILD)/initrd_root/bin/$(notdir $(b)) $(b);)
 	$(if $(PORT_CERTS),mkdir -p $(BUILD)/initrd_root/etc/ssl && cp $(PORT_CERTS) $(BUILD)/initrd_root/etc/ssl/cert.pem)
+	$(if $(PORT_NETSURF_RES),mkdir -p $(BUILD)/initrd_root/usr/share && cp -r $(PORT_NETSURF_RES) $(BUILD)/initrd_root/usr/share/netsurf)
 	tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf $@ -C $(BUILD)/initrd_root .
 	@echo "initrd: $@ ($$(du -h $@ | cut -f1), $$(tar -tf $@ | wc -l) entries)"
 
