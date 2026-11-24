@@ -194,7 +194,7 @@ struct Process {
     uint8_t fd_flags[kMaxFiles];  // per fd: 1 O_NONBLOCK, 2 FD_CLOEXEC
     uint32_t dir_index[kMaxFiles];  // getdents position per fd
     struct LinuxSocket { uint8_t kind; uint8_t connected; uint16_t port; uint32_t ip; } sockets[kMaxFiles];
-    uint64_t linux_actions[kMaxSignal + 1][3];  // sigaction as the program set it: handler, flags, mask
+    uint64_t linux_actions[kMaxSignal + 1][4];  // sigaction as the program set it: handler, flags, restorer, mask
     uint32_t umask;
     char exe[64];        // path it was started from (/proc/self/exe)
     sync::Semaphore child_event;   // a child exited (wait4 for any child)

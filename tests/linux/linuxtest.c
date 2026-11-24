@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -158,6 +159,102 @@ static void pipes_and_time(void) {
     check(isatty(1) == 1 || isatty(1) == 0, "isatty answers");
 }
 
+static volatile sig_atomic_t got_signal;
+static volatile double handler_math;
+
+static void on_usr1(int sig) {
+    got_signal = sig;
+    handler_math = 1.0;
+    for (int i = 0; i < 100; i++) handler_math = handler_math * 1.5 + 0.25;  // clobbers the FPU registers
+}
+
+struct interrupter {
+    int fd;
+    int write_after;
+};
+
+static void* interrupt_later(void* arg) {
+    struct interrupter* it = arg;
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &s, NULL);  // the main thread must be the one that takes it
+    usleep(50000);
+    kill(getpid(), SIGUSR1);
+    if (it->write_after) {
+        usleep(50000);
+        write(it->fd, "z", 1);
+    }
+    return NULL;
+}
+
+static void signals(void) {
+    struct sigaction sa = {0};
+    sa.sa_handler = on_usr1;
+    sigaction(SIGUSR1, &sa, NULL);
+    double before = 3.25;
+    got_signal = 0;
+    raise(SIGUSR1);
+    double after = before * 2;
+    check(got_signal == SIGUSR1 && handler_math > 1e10 && after == 6.5, "a signal handler runs; the FPU state survives it");
+
+    sigset_t s, old;
+    sigemptyset(&s);
+    sigaddset(&s, SIGUSR1);
+    got_signal = 0;
+    sigprocmask(SIG_BLOCK, &s, &old);
+    raise(SIGUSR1);
+    int blocked_ok = got_signal == 0;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    check(blocked_ok && got_signal == SIGUSR1, "sigprocmask holds a signal back until it is unblocked");
+
+    int p[2];
+    pipe(p);
+    struct interrupter it = {p[1], 0};
+    pthread_t t;
+    pthread_create(&t, NULL, interrupt_later, &it);
+    char c;
+    errno = 0;
+    ssize_t n = read(p[0], &c, 1);
+    pthread_join(t, NULL);
+    check(n == -1 && errno == EINTR, "a blocking read cut short by a signal: EINTR");
+
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGUSR1, &sa, NULL);
+    it.write_after = 1;
+    got_signal = 0;
+    pthread_create(&t, NULL, interrupt_later, &it);
+    n = read(p[0], &c, 1);
+    pthread_join(t, NULL);
+    check(n == 1 && c == 'z' && got_signal == SIGUSR1, "SA_RESTART: the read goes on after the handler");
+    close(p[0]);
+    close(p[1]);
+
+    sa.sa_flags = SA_RESETHAND;
+    sigaction(SIGUSR1, &sa, NULL);
+    raise(SIGUSR1);
+    struct sigaction now;
+    sigaction(SIGUSR1, NULL, &now);
+    check(now.sa_handler == SIG_DFL, "SA_RESETHAND: back to the default after one signal");
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGTERM, SIG_IGN);
+        raise(SIGTERM);
+        _exit(9);
+    }
+    int status;
+    waitpid(pid, &status, 0);
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 9, "SIG_IGN: an ignored signal does nothing");
+    pid = fork();
+    if (pid == 0) {
+        raise(SIGTERM);
+        _exit(9);
+    }
+    waitpid(pid, &status, 0);
+    check(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM, "the default action of SIGTERM ends the child (WTERMSIG)");
+}
+
 extern char** environ;
 
 static void processes(void) {
@@ -236,6 +333,7 @@ int main(int argc, char** argv) {
     threads();
     pipes_and_time();
     processes();
+    signals();
     if (net) network();
     if (!quiet || failed) printf("linuxtest: %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;

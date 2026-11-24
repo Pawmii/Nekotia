@@ -932,6 +932,15 @@ bool deliver(Frame* f) {
         uint32_t sig = uint32_t(__builtin_ctz(pending));
         if (!(__atomic_fetch_and(&p->sig_pending, ~(1u << sig), __ATOMIC_ACQ_REL) & (1u << sig))) continue;  // another thread took it
         uint64_t handler = p->sig_handlers[sig];
+        if (p->linux_abi) {
+            // Linux defaults: SIGCHLD, SIGCONT, SIGURG, SIGWINCH are ignored; stop signals too (no job control).
+            bool ignored_by_default = sig == kSigChld || sig == 18 || sig == 19 || sig == 20 || sig == 21 || sig == 22 ||
+                                      sig == 23 || sig == 28;
+            if (handler == 1 || (handler == 0 && ignored_by_default)) continue;
+            if (handler == 0) exit_current(kKilledBase + sig);
+            if (!linux::deliver(f, sig)) exit_current(kKilledBase + kSigSegv);
+            return true;
+        }
         if (handler == 1 || (handler == 0 && sig == kSigChld)) continue;
         if (handler == 0 || !p->sig_entry) exit_current(kKilledBase + sig);
         SigContext ctx{f->r15, f->r14, f->r13, f->r12, f->r11, f->r10, f->r9, f->r8,

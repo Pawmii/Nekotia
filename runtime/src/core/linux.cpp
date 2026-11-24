@@ -1038,26 +1038,124 @@ int64_t do_futex(uint64_t address, uint64_t op, uint64_t value, uint64_t timeout
 
 // ---------------------------------------------------------------- signals (recorded only)
 
+constexpr uint64_t SA_SIGINFO = 4, SA_RESTORER = 0x04000000, SA_RESTART = 0x10000000, SA_NODEFER = 0x40000000,
+                   SA_RESETHAND = 0x80000000;
+
 int64_t do_sigaction(uint64_t sig, uint64_t act, uint64_t old) {
-    if (sig == 0 || sig > kMaxSignal) return -EINVAL;
+    if (sig == 0 || sig > 64) return -EINVAL;
+    if (sig > kMaxSignal) return 0;  // real-time signals: accepted, never raised here
     Process* p = self();
     struct Action {
         uint64_t handler, flags, restorer, mask;
     } a{};
     if (old) {
-        Action o{p->linux_actions[sig][0], p->linux_actions[sig][1], 0, p->linux_actions[sig][2]};
+        Action o{p->linux_actions[sig][0], p->linux_actions[sig][1], p->linux_actions[sig][2], p->linux_actions[sig][3]};
         if (!put(old, o)) return -EFAULT;
     }
     if (!act) return 0;
     if (sig == kSigKill || sig == 19) return -EINVAL;
     if (!get(act, a)) return -EFAULT;
+    if (a.handler > 1 && (a.handler >= kUserEnd || !(a.flags & SA_RESTORER) || a.restorer >= kUserEnd)) return -EINVAL;
+    sync::ScopedLock guard(proc::detail::g_lock);
     p->linux_actions[sig][0] = a.handler;
     p->linux_actions[sig][1] = a.flags;
-    p->linux_actions[sig][2] = a.mask;
-    // Handlers are not run yet: SIG_IGN is honoured, anything else means the default action.
-    sync::ScopedLock guard(proc::detail::g_lock);
-    p->sig_handlers[sig] = a.handler == 1 ? 1 : 0;
+    p->linux_actions[sig][2] = a.restorer;
+    p->linux_actions[sig][3] = a.mask;
+    p->sig_handlers[sig] = a.handler;  // 0 default, 1 ignore, else a handler (delivered by linux::deliver)
     return 0;
+}
+
+// ---- the signal frame (Linux x86_64 rt_sigframe)
+
+struct SigContext {  // struct sigcontext: the order of glibc/musl's gregs[]
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15, rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip, eflags;
+    uint16_t cs, gs, fs, ss;
+    uint64_t err, trapno, oldmask, cr2, fpstate, reserved[8];
+};
+struct UContext {
+    uint64_t flags, link;
+    uint64_t stack_sp;
+    int32_t stack_flags, pad;
+    uint64_t stack_size;
+    SigContext mcontext;
+    uint64_t sigmask;
+};
+struct SigInfo {
+    int32_t signo, errno_, code, pad;
+    uint8_t rest[112];
+};
+struct SigFrame {
+    uint64_t restorer;  // where the handler returns: sa_restorer (musl's __restore_rt → rt_sigreturn)
+    UContext uc;
+    SigInfo info;
+};
+static_assert(sizeof(SigContext) == 256 && sizeof(UContext) == 304 && sizeof(SigInfo) == 128, "Linux layouts");
+
+// Nekotia's mask: bit n = signal n. Linux's: bit n - 1.
+uint64_t to_linux_mask(uint32_t m) { return uint64_t(m) >> 1; }
+uint32_t from_linux_mask(uint64_t m) { return uint32_t(m << 1) & ~((1u << kSigKill) | (1u << 19)); }
+
+template <typename Frame>
+bool deliver_frame(Frame* f, uint32_t sig) {
+    Process* p = self();
+    sched::Thread* t = sched::current();
+    uint64_t handler = p->linux_actions[sig][0], flags = p->linux_actions[sig][1];
+    if (handler <= 1) return true;
+    auto* fx = reinterpret_cast<uint8_t*>(f) - 512;  // the interrupted code's FPU image (syscall.S / isr.S)
+
+    uint64_t sp = (f->rsp - 128) & ~63ull;  // below the red zone
+    uint64_t fp_at = sp - 512;
+    uint64_t frame_at = ((fp_at - sizeof(SigFrame)) & ~15ull) - 8;  // the handler starts as if just called
+    SigFrame frame{};
+    frame.restorer = p->linux_actions[sig][2];
+    SigContext& c = frame.uc.mcontext;
+    c.r8 = f->r8, c.r9 = f->r9, c.r10 = f->r10, c.r11 = f->r11, c.r12 = f->r12, c.r13 = f->r13, c.r14 = f->r14;
+    c.r15 = f->r15, c.rdi = f->rdi, c.rsi = f->rsi, c.rbp = f->rbp, c.rbx = f->rbx, c.rdx = f->rdx, c.rax = f->rax;
+    c.rcx = f->rcx, c.rsp = f->rsp, c.rip = f->rip, c.eflags = f->rflags, c.cs = 0x23, c.ss = 0x1B;
+    c.fpstate = fp_at;
+    frame.uc.sigmask = to_linux_mask(t->sig_blocked);
+    frame.info.signo = int32_t(sig);
+    frame.info.code = 0;  // SI_USER
+    if (!copy_to_user(reinterpret_cast<void*>(fp_at), fx, 512) ||
+        !copy_to_user(reinterpret_cast<void*>(frame_at), &frame, sizeof(frame)))
+        return false;
+
+    uint32_t block = from_linux_mask(p->linux_actions[sig][3]);
+    if (!(flags & SA_NODEFER)) block |= 1u << sig;
+    t->sig_blocked |= block;
+    if (flags & SA_RESETHAND) {
+        p->linux_actions[sig][0] = 0;
+        p->sig_handlers[sig] = 0;
+    }
+    f->rip = handler;
+    f->rsp = frame_at;
+    f->rdi = sig;
+    f->rsi = frame_at + offsetof(SigFrame, info);
+    f->rdx = frame_at + offsetof(SigFrame, uc);
+    f->rax = 0;
+    f->rflags &= ~0x400ull;  // DF clear for the handler
+    return true;
+}
+
+// rt_sigreturn: rsp points at the ucontext (the handler's ret took the restorer address).
+int64_t do_sigreturn(SyscallFrame* f) {
+    UContext uc;
+    if (!get(f->rsp, uc)) exit_current(kKilledBase + kSigSegv);
+    const SigContext& c = uc.mcontext;
+    if (c.rip >= kUserEnd || c.rsp >= kUserEnd) exit_current(kKilledBase + kSigSegv);
+    f->r8 = c.r8, f->r9 = c.r9, f->r10 = c.r10, f->r11 = c.r11, f->r12 = c.r12, f->r13 = c.r13, f->r14 = c.r14;
+    f->r15 = c.r15, f->rdi = c.rdi, f->rsi = c.rsi, f->rbp = c.rbp, f->rbx = c.rbx, f->rdx = c.rdx, f->rax = c.rax;
+    f->rcx = c.rcx, f->rsp = c.rsp, f->rip = c.rip;
+    f->rflags = (c.eflags & 0xDD5) | 0x202;
+    if (c.fpstate && c.fpstate < kUserEnd) {
+        uint8_t fx[512];
+        if (copy_from_user(fx, reinterpret_cast<void*>(c.fpstate), 512)) {
+            reinterpret_cast<uint32_t*>(fx)[6] &= 0xFFFF;  // MXCSR: no reserved bits (fxrstor would fault)
+            mem::copy(reinterpret_cast<uint8_t*>(f) - 512, fx, 512);
+        }
+    }
+    sched::current()->sig_blocked = from_linux_mask(uc.sigmask);
+    return int64_t(c.rax);
 }
 
 int64_t do_sigprocmask(uint64_t how, uint64_t set, uint64_t old) {
@@ -1316,9 +1414,19 @@ void thread_exiting() {
     t->clear_tid = 0;
 }
 
+bool deliver(SyscallFrame* f, uint32_t sig) { return deliver_frame(f, sig); }
+bool deliver(crash::CpuState* f, uint32_t sig) { return deliver_frame(f, sig); }
+
 uint64_t dispatch(SyscallFrame* f) {
     uint64_t a = f->rdi, b = f->rsi, c = f->rdx, d = f->r10, e = f->r8, g = f->r9;
+    uint64_t number = f->rax;
     int64_t r = -ENOSYS;
+    if (number == 15) {  // rt_sigreturn: the interrupted context comes back whole
+        do_sigreturn(f);
+        check_killed();
+        sig::deliver(f);  // another signal may be waiting
+        return 1;
+    }
     switch (f->rax) {
         case 0: r = do_read(a, b, c); break;
         case 1: r = do_write(a, b, c); break;
@@ -1570,6 +1678,18 @@ uint64_t dispatch(SyscallFrame* f) {
     }
     f->rax = uint64_t(r);
     check_killed();
+    if (r == -EINTR) {
+        // Cut short by a signal whose handler asked for SA_RESTART: the call is made again after the handler.
+        Process* p = self();
+        uint32_t pending = __atomic_load_n(&p->sig_pending, __ATOMIC_ACQUIRE) & ~sched::current()->sig_blocked;
+        if (pending) {
+            uint32_t sig = uint32_t(__builtin_ctz(pending));
+            if (p->linux_actions[sig][0] > 1 && (p->linux_actions[sig][1] & SA_RESTART)) {
+                f->rax = number;
+                f->rip -= 2;  // back onto the syscall instruction
+            }
+        }
+    }
     return sig::deliver(f) ? 1 : 0;
 }
 

@@ -9,6 +9,9 @@
 namespace neko::proc {
 struct SyscallFrame;
 }
+namespace neko::crash {
+struct CpuState;
+}
 
 namespace neko::linux {
 
@@ -18,6 +21,12 @@ uint64_t dispatch(proc::SyscallFrame* f);
 // Random bytes (getrandom, /dev/urandom, AT_RANDOM): ChaCha20 keyed from RDRAND when the CPU has it, else
 // from TSC jitter, re-keyed as it goes.
 void random_bytes(void* out, uint64_t length);
+
+// Signal `sig` reaches a Linux program that has a handler: the Linux signal frame (ucontext, siginfo, FPU
+// state) goes on its stack and the frame returns into the handler. False when it cannot be written (the
+// caller then ends the process). The FPU image is the 512 bytes below the frame (syscall.S, isr.S).
+bool deliver(proc::SyscallFrame* f, uint32_t sig);
+bool deliver(crash::CpuState* f, uint32_t sig);
 
 // A thread of a Linux process ends: its clear_tid word is zeroed and woken (pthread_join waits on it).
 void thread_exiting();
