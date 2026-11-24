@@ -657,7 +657,7 @@ int64_t do_mmap(uint64_t addr, uint64_t length, uint64_t prot, uint64_t flags, i
     if (fixed) {
         // Only inside memory the program already has (a reserved range it wants zeroed or re-filled).
         if (addr < kUserAllocBase || addr + size > self()->alloc_next || (addr & (pmm::kPageSize - 1))) return -ENOMEM;
-        sys::sys_protect(addr, size, (prot & 2 ? 1 : 0) | (prot & 4 ? 2 : 0));
+        sys::sys_protect(addr, size, 1);  // writable while it is filled; the final protection comes at the end
         uint8_t zero[256] = {};
         for (uint64_t at = 0; at < size; at += sizeof(zero))
             copy_to_user(reinterpret_cast<uint8_t*>(addr) + at, zero, size - at < sizeof(zero) ? size - at : sizeof(zero));
@@ -686,7 +686,7 @@ int64_t do_mmap(uint64_t addr, uint64_t length, uint64_t prot, uint64_t flags, i
             return r;
         }
     }
-    if (!(prot & 2) || (prot & 4)) sys::sys_protect(at, size, (prot & 2 ? 1 : 0) | (prot & 4 ? 2 : 0));
+    if (!(prot & 2) || (prot & 4) || fixed) sys::sys_protect(at, size, (prot & 2 ? 1 : 0) | (prot & 4 ? 2 : 0));
     return int64_t(at);
 }
 

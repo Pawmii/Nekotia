@@ -146,7 +146,8 @@ constexpr uint32_t kMaxFiles = 64;         // open file descriptors per process
 
 constexpr uint64_t kUserImageBase = 0x400000;
 constexpr uint64_t kLinuxImageMin = 0x10000;        // Linux binaries: lld puts them at 0x200000
-constexpr uint64_t kLinuxPieBase = 0x40000000;      // where a static-pie Linux binary is loaded
+constexpr uint64_t kLinuxPieBase = 0x40000000;      // where a (static-)pie Linux binary is loaded
+constexpr uint64_t kLinuxInterpBase = 0x00007e0000000000ull;  // the dynamic loader (PT_INTERP), up to 1 GiB
 constexpr uint64_t kLinuxBrkMax = 1ull << 30;       // brk heap size limit
 constexpr uint64_t kUserAllocBase = 0x0000100000000000ull;
 constexpr uint64_t kUserAllocLimit = 0x0000100000000000ull + (1ull << 30);  // 1 GiB per process (reserved, demand paged)

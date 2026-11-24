@@ -198,7 +198,9 @@ $(foreach p,$(USER_PROGRAMS),$(eval $(call user-program,$(p))))
 
 NEKO_CC       := build/sysroot/bin/neko-cc
 LINUX_TESTS   := $(patsubst tests/linux/%.c,%,$(wildcard tests/linux/*.c))
-LINUX_BINS    := $(if $(wildcard $(NEKO_CC)),$(patsubst %,$(BUILD)/linux/%,$(LINUX_TESTS)),)
+LINUX_BINS    := $(if $(wildcard $(NEKO_CC)),$(patsubst %,$(BUILD)/linux/%,$(LINUX_TESTS)) $(BUILD)/linux/dyntest,)
+# Dynamic linking: the loader (musl's libc.so) and the test library go to /lib.
+LINUX_LIBS    := $(if $(wildcard build/sysroot/lib/libc.so),$(BUILD)/linux/lib/ld-musl-x86_64.so.1 $(BUILD)/linux/lib/libnekodyn.so,)
 
 # Ported programs from build/sysroot/bin that go into /bin, and the CA bundle for HTTPS.
 PORT_PROGRAMS := curl netsurf busybox
@@ -214,6 +216,17 @@ ports-all:
 	ports/curl.sh
 	ports/netsurf.sh
 
+$(BUILD)/linux/lib/ld-musl-x86_64.so.1: build/sysroot/lib/libc.so
+	@mkdir -p $(dir $@)
+	llvm-strip -o $@ $<
+
+$(BUILD)/linux/lib/libnekodyn.so: tests/linux/dynamic/nekodyn.c $(wildcard $(NEKO_CC))
+	@mkdir -p $(dir $@)
+	$(NEKO_CC) -O2 -fPIC -shared $< -o $@
+
+$(BUILD)/linux/dyntest: tests/linux/dynamic/dyntest.c $(BUILD)/linux/lib/libnekodyn.so
+	$(NEKO_CC) -O2 -dynamic $< -o $@ -L$(BUILD)/linux/lib -lnekodyn
+
 $(BUILD)/linux/%: tests/linux/%.c $(wildcard $(NEKO_CC))
 	@mkdir -p $(dir $@)
 	$(NEKO_CC) -O2 -Wall $< -o $@ -lpthread
@@ -228,13 +241,14 @@ INITRD_FILES := $(shell find initrd -type f 2>/dev/null)
 
 initrd: $(BUILD)/initrd.tar
 
-$(BUILD)/initrd.tar: $(USER_BINS) $(LINUX_BINS) $(PORT_BINS) $(PORT_CERTS) $(INITRD_FILES) $(FONT)
+$(BUILD)/initrd.tar: $(USER_BINS) $(LINUX_BINS) $(LINUX_LIBS) $(PORT_BINS) $(PORT_CERTS) $(INITRD_FILES) $(FONT)
 	rm -rf $(BUILD)/initrd_root
 	mkdir -p $(BUILD)/initrd_root/bin
 	$(if $(INITRD_FILES),cp -r initrd/. $(BUILD)/initrd_root/)
 	mkdir -p $(BUILD)/initrd_root/usr/share/fonts && cp $(FONT) $(BUILD)/initrd_root/usr/share/fonts/
 	$(if $(USER_BINS),cp $(USER_BINS) $(BUILD)/initrd_root/bin/)
 	$(if $(LINUX_BINS),cp $(LINUX_BINS) $(BUILD)/initrd_root/bin/)
+	$(if $(LINUX_LIBS),mkdir -p $(BUILD)/initrd_root/lib && cp $(LINUX_LIBS) $(BUILD)/initrd_root/lib/)
 	$(foreach b,$(PORT_BINS),llvm-strip -o $(BUILD)/initrd_root/bin/$(notdir $(b)) $(b);)
 	$(if $(PORT_CERTS),mkdir -p $(BUILD)/initrd_root/etc/ssl && cp $(PORT_CERTS) $(BUILD)/initrd_root/etc/ssl/cert.pem)
 	$(if $(PORT_NETSURF_RES),mkdir -p $(BUILD)/initrd_root/usr/share && cp -r $(PORT_NETSURF_RES) $(BUILD)/initrd_root/usr/share/netsurf)

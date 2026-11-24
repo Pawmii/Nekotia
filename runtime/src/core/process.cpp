@@ -81,6 +81,7 @@ constexpr uint64_t kPage = pmm::kPageSize;
 bool add_overflows(uint64_t a, uint64_t b) { return a + b < a; }
 
 constexpr uint32_t kPtInterp = 3, kPtNote = 4, kPtPhdr = 6;
+constexpr uint64_t kMaxProgramSize = 64ull << 20;
 
 // What the loader learnt about an executable.
 struct ElfInfo {
@@ -90,6 +91,8 @@ struct ElfInfo {
     uint64_t phdr;       // address of the program headers in memory (AT_PHDR), 0 if not loaded
     uint16_t phnum;
     uint64_t image_end;  // end of the highest segment (the brk heap starts above)
+    char interp[64];     // PT_INTERP: the dynamic loader to run first ("" = none)
+    uint64_t interp_base;  // where it was loaded (AT_BASE)
 };
 
 // Nekotia programs carry a note "Nekotia" (runtime/user/crt0.S). Old ones have nothing but PT_LOADs.
@@ -111,7 +114,7 @@ bool native_program(const uint8_t* data, const ElfHeader* h, const ProgramHeader
 }
 
 // Checks everything the loader relies on, so loading itself cannot fail on a bad file.
-bool valid_elf(const uint8_t* data, uint64_t size, ElfInfo& info) {
+bool valid_elf(const uint8_t* data, uint64_t size, ElfInfo& info, bool interpreter = false) {
     if (size < sizeof(ElfHeader)) return false;
     auto* h = reinterpret_cast<const ElfHeader*>(data);
     if (h->ident[0] != 0x7F || h->ident[1] != 'E' || h->ident[2] != 'L' || h->ident[3] != 'F') return false;
@@ -123,22 +126,29 @@ bool valid_elf(const uint8_t* data, uint64_t size, ElfInfo& info) {
 
     info = {};
     info.linux_abi = !native_program(data, h, ph, size);
-    if (h->type == 3) {  // static-pie (Linux only); dynamically linked programs need an interpreter we lack
+    if (h->type == 3) {  // position independent (Linux only): a pie program, or the dynamic loader itself
         if (!info.linux_abi) return false;
-        for (uint16_t i = 0; i < h->phnum; ++i)
-            if (ph[i].type == kPtInterp) return false;
-        info.bias = kLinuxPieBase;
+        info.bias = interpreter ? kLinuxInterpBase : kLinuxPieBase;
+    } else if (interpreter) {
+        return false;
     }
-    uint64_t lowest = info.linux_abi ? kLinuxImageMin : kUserImageBase;
+    uint64_t lowest = interpreter ? kLinuxInterpBase : info.linux_abi ? kLinuxImageMin : kUserImageBase;
+    uint64_t highest = interpreter ? kLinuxInterpBase + (1ull << 30) : kUserAllocBase;
     bool entry_ok = false;
     for (uint16_t i = 0; i < h->phnum; ++i) {
         const ProgramHeader& p = ph[i];
-        if (p.type == kPtInterp) return false;
+        if (p.type == kPtInterp) {
+            if (interpreter || !info.linux_abi || p.filesz < 2 || p.filesz > sizeof(info.interp) || p.offset + p.filesz > size)
+                return false;
+            mem::copy(info.interp, data + p.offset, p.filesz);
+            info.interp[p.filesz - 1] = 0;
+            continue;
+        }
         if (p.type == kPtPhdr) info.phdr = p.vaddr + info.bias;
         if (p.type != kPtLoad) continue;
         uint64_t va = p.vaddr + info.bias;
         if (p.filesz > p.memsz || add_overflows(p.offset, p.filesz) || p.offset + p.filesz > size) return false;
-        if (va < lowest || add_overflows(va, p.memsz) || va + p.memsz > kUserAllocBase) return false;
+        if (va < lowest || add_overflows(va, p.memsz) || va + p.memsz > highest) return false;
         if ((p.flags & kPfExecute) && h->entry + info.bias >= va && h->entry + info.bias < va + p.memsz) entry_ok = true;
         if (!info.phdr && h->phoff >= p.offset && h->phoff < p.offset + p.filesz) info.phdr = va + (h->phoff - p.offset);
         if (va + p.memsz > info.image_end) info.image_end = va + p.memsz;
@@ -253,6 +263,23 @@ bool build_linux_stack(Process* p, const char* path, const char* args, const Elf
     return ok;
 }
 
+// A dynamically linked program: its loader (PT_INTERP) goes in too and runs first (AT_BASE says where).
+bool load_interpreter(Process* p, ElfInfo& info, StartInfo& start) {
+    if (!info.interp[0]) return true;
+    uint8_t* data = nullptr;
+    int64_t size = vfs::read_all(info.interp, data, kMaxProgramSize);
+    if (size < 0) return false;
+    ElfInfo li;
+    bool ok = valid_elf(data, uint64_t(size), li, true);
+    StartInfo ls{p, 0, 0, 0, 0};
+    ok = ok && load_image(p, data, li, ls);
+    heap::free(data);
+    if (!ok) return false;
+    info.interp_base = li.bias;
+    start.rip = li.entry;
+    return true;
+}
+
 // The Linux start: rsp → argc, argv[], NULL, envp[], NULL, auxv pairs, AT_NULL; strings and AT_RANDOM above.
 bool build_linux_stack_from(Process* p, const char* path, const ArgBlock& a, const ElfInfo& info, StartInfo& start) {
     uint64_t stack_bytes = mem::align_up(a.used + (a.argc + a.envc) * 8 + 1024, kPage);
@@ -288,7 +315,7 @@ bool build_linux_stack_from(Process* p, const char* path, const ArgBlock& a, con
     aux(4, sizeof(ProgramHeader));  // AT_PHENT
     aux(5, info.phnum);     // AT_PHNUM
     aux(6, kPage);          // AT_PAGESZ
-    aux(7, 0);              // AT_BASE: no interpreter
+    aux(7, info.interp_base);  // AT_BASE: the dynamic loader (0 = none)
     aux(8, 0);              // AT_FLAGS
     aux(9, info.entry);     // AT_ENTRY
     aux(11, 0);             // AT_UID
@@ -440,7 +467,6 @@ const char* base_name(const char* path) {
     return base;
 }
 
-constexpr uint64_t kMaxProgramSize = 64ull << 20;
 
 // g_lock held. Fixes the exit code (first one wins) and ends every thread of p except the caller.
 void terminate_locked(Process* p, int64_t code) {
@@ -514,7 +540,7 @@ int64_t spawn(const char* name, const char* args, bool detached) {
     p->pml4_phys = pmm::virt_to_phys(p->pml4);
     StartInfo start{p, 0, 0, 0, 0};
     p->linux_abi = elf.linux_abi;
-    bool loaded = load_image(p, image, elf, start) &&
+    bool loaded = load_image(p, image, elf, start) && load_interpreter(p, elf, start) &&
                   (elf.linux_abi ? build_linux_stack(p, path, args, elf, start) : build_stack(p, program, args, start));
     heap::free(image);
     if (!loaded) {
@@ -700,7 +726,7 @@ int64_t exec_current(SyscallFrame* f, const char* path, const char* const* argv,
         p->pml4_phys = pmm::virt_to_phys(fresh);
         p->user_pages = 0;
     }
-    bool loaded = fresh && load_image(p, image, elf, start);
+    bool loaded = fresh && load_image(p, image, elf, start) && load_interpreter(p, elf, start);
     if (loaded && elf.linux_abi) {
         loaded = build_linux_stack_from(p, path, *a, elf, start);
     } else if (loaded) {  // a Nekotia program: its arguments as one string

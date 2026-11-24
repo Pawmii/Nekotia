@@ -478,6 +478,13 @@ static void processes(void) {
               WEXITSTATUS(status) == 3,
           "posix_spawn + waitpid");
     check(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD, "waitpid with no children left: ECHILD");
+
+    if (access("/bin/dyntest", F_OK) == 0) {  // built with the dynamic musl (make ports)
+        char* dargs[] = {"dyntest", NULL};
+        check(posix_spawn(&pid, "/bin/dyntest", NULL, NULL, dargs, environ) == 0 && waitpid(pid, &status, 0) == pid &&
+                  WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "dynamic linking: ld-musl, a DT_NEEDED library with TLS, dlopen + dlsym");
+    }
 }
 
 static void network(void) {
