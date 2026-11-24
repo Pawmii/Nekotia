@@ -197,6 +197,8 @@ struct Process {
     uint64_t linux_actions[kMaxSignal + 1][3];  // sigaction as the program set it: handler, flags, mask
     uint32_t umask;
     char exe[64];        // path it was started from (/proc/self/exe)
+    sync::Semaphore child_event;   // a child exited (wait4 for any child)
+    sync::Semaphore* vfork_wake;   // vfork/posix_spawn: the parent sleeps on it until this child execs or exits
 };
 
 // ---- processes
@@ -291,6 +293,9 @@ bool smap_enabled();
 namespace neko::vmm {
 uint64_t* space_create();                       // new PML4 sharing the kernel half; nullptr when out of memory
 void space_destroy(uint64_t* pml4);             // frees every user page and table (must not be active anywhere)
+// fork(): every user page of `from` into the empty space `to` — own pages copied, shared ones (Shared) shared.
+// Own pages copied, or -1 when out of memory (`to` is then partly filled: destroy it).
+int64_t space_copy(uint64_t* from, uint64_t* to);
 bool space_map(uint64_t* pml4, uint64_t virt, uint64_t phys, PageFlags flags);  // user page; false if taken / OOM
 void space_add_flags(uint64_t* pml4, uint64_t virt, PageFlags flags);  // widen a mapped page (segments sharing a page)
 uint64_t space_unmap(uint64_t* pml4, uint64_t virt);          // the frame it had (not freed), or ~0

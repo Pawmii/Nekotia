@@ -6,6 +6,12 @@
 
 namespace neko::proc {
 
+// The Linux layer's process calls (core/process.cpp).
+int64_t fork_current(const SyscallFrame* f, uint64_t stack, bool vfork);  // the child's pid (it returns 0 there)
+int64_t exec_current(SyscallFrame* f, const char* path, const char* const* argv, uint32_t argc, const char* const* envp,
+                     uint32_t envc);  // 0: f now enters the new program (return with iretq)
+int64_t wait_child(int64_t pid, bool nohang, int64_t& code);  // pid reaped, 0 (nohang), or an Error
+
 namespace detail {
 extern sync::SpinLock g_lock;
 extern SyscallHandler g_syscalls[kMaxSyscalls];

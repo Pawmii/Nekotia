@@ -354,6 +354,44 @@ void space_destroy(uint64_t* pml4) {
     --g_table_pages;
 }
 
+int64_t space_copy(uint64_t* from, uint64_t* to) {
+    if (!from || !to) return -1;
+    int64_t copied = 0;
+    for (int i = 0; i < 256; ++i) {
+        if (!(from[i] & kPresent)) continue;
+        uint64_t* pdpt = table(from[i]);
+        for (int j = 0; j < 512; ++j) {
+            if (!(pdpt[j] & kPresent)) continue;
+            uint64_t* pd = table(pdpt[j]);
+            for (int k = 0; k < 512; ++k) {
+                if (!(pd[k] & kPresent)) continue;
+                uint64_t* pt = table(pd[k]);
+                for (int l = 0; l < 512; ++l) {
+                    uint64_t e = pt[l];
+                    if (!(e & kPresent)) continue;
+                    uint64_t virt = (uint64_t(i) << 39) | (uint64_t(j) << 30) | (uint64_t(k) << 21) | (uint64_t(l) << 12);
+                    uint64_t phys = e & kAddress;
+                    if (!(e & kForeign)) {  // its own page: a private copy
+                        void* page = pmm::alloc_page();
+                        if (!page) return -1;
+                        mem::copy(page, pmm::phys_to_virt(phys), kPage);
+                        phys = pmm::virt_to_phys(page);
+                        ++copied;
+                    }
+                    sync::ScopedLock vm_guard(g_vm_lock);
+                    uint64_t* dst = entry_in(to, virt, 0, true, true);
+                    if (!dst) {
+                        if (!(e & kForeign)) pmm::free_page(pmm::phys_to_virt(phys));
+                        return -1;
+                    }
+                    *dst = phys | (e & ~kAddress);
+                }
+            }
+        }
+    }
+    return copied;
+}
+
 bool space_map(uint64_t* pml4, uint64_t virt, uint64_t phys, PageFlags flags) {
     if (virt >= 0x0000800000000000ull) return false;
     sync::ScopedLock vm_guard(g_vm_lock);

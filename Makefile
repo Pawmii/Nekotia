@@ -201,7 +201,7 @@ LINUX_TESTS   := $(patsubst tests/linux/%.c,%,$(wildcard tests/linux/*.c))
 LINUX_BINS    := $(if $(wildcard $(NEKO_CC)),$(patsubst %,$(BUILD)/linux/%,$(LINUX_TESTS)),)
 
 # Ported programs from build/sysroot/bin that go into /bin, and the CA bundle for HTTPS.
-PORT_PROGRAMS := curl netsurf
+PORT_PROGRAMS := curl netsurf busybox
 PORT_BINS     := $(wildcard $(patsubst %,build/sysroot/bin/%,$(PORT_PROGRAMS)))
 PORT_CERTS    := $(wildcard build/sysroot/share/ssl/cert.pem)
 PORT_NETSURF_RES := $(wildcard build/sysroot/share/netsurf)
@@ -210,6 +210,7 @@ ports:
 	ports/musl.sh
 
 ports-all:
+	ports/busybox.sh
 	ports/curl.sh
 	ports/netsurf.sh
 

@@ -11,7 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <spawn.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -156,6 +158,48 @@ static void pipes_and_time(void) {
     check(isatty(1) == 1 || isatty(1) == 0, "isatty answers");
 }
 
+extern char** environ;
+
+static void processes(void) {
+    int global = 5;
+    pid_t pid = fork();
+    if (pid == 0) {
+        global = 99;  // the parent must not see this
+        _exit(7);
+    }
+    int status = 0;
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 7 && global == 5,
+          "fork: the child's exit code, memory not shared");
+
+    int p[2];
+    pipe(p);
+    pid = fork();
+    if (pid == 0) {
+        close(p[0]);
+        write(p[1], "from child", 10);
+        _exit(0);
+    }
+    close(p[1]);
+    char buf[16] = {0};
+    check(read(p[0], buf, 10) == 10 && strcmp(buf, "from child") == 0, "fork: a pipe between parent and child");
+    close(p[0]);
+    waitpid(pid, &status, 0);
+
+    pid = fork();
+    if (pid == 0) {
+        char* args[] = {"/bin/linuxtest", "exit-with", "42", NULL};
+        execve("/bin/linuxtest", args, environ);
+        _exit(1);
+    }
+    check(waitpid(pid, &status, 0) == pid && WEXITSTATUS(status) == 42, "execve: a new program in the child, argv");
+
+    char* args[] = {"linuxtest", "exit-with", "3", NULL};
+    check(posix_spawn(&pid, "/bin/linuxtest", NULL, NULL, args, environ) == 0 && waitpid(pid, &status, 0) == pid &&
+              WEXITSTATUS(status) == 3,
+          "posix_spawn + waitpid");
+    check(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD, "waitpid with no children left: ECHILD");
+}
+
 static void network(void) {
     struct addrinfo hints = {0}, *res = NULL;
     hints.ai_family = AF_INET;
@@ -180,6 +224,7 @@ static void network(void) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 3 && strcmp(argv[1], "exit-with") == 0) return atoi(argv[2]);
     int net = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "net") == 0) net = 1;
@@ -190,6 +235,7 @@ int main(int argc, char** argv) {
     memory();
     threads();
     pipes_and_time();
+    processes();
     if (net) network();
     if (!quiet || failed) printf("linuxtest: %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;

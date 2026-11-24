@@ -35,7 +35,7 @@ using proc::sys::take;
 constexpr int64_t EPERM = 1, ENOENT = 2, EINTR = 4, EIO = 5, ENOEXEC = 8, EBADF = 9, ECHILD = 10, EAGAIN = 11,
                   ENOMEM = 12, EACCES = 13, EFAULT = 14, EBUSY = 16, EEXIST = 17, ENOTDIR = 20, EISDIR = 21,
                   EINVAL = 22, EMFILE = 24, ENOTTY = 25, ESPIPE = 29, EPIPE = 32, ERANGE = 34, ENAMETOOLONG = 36,
-                  ENOSYS = 38, ENOTEMPTY = 39, ENOTSOCK = 88, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95,
+                  ENOSYS = 38, E2BIG = 7, ENOTEMPTY = 39, ENOTSOCK = 88, EPROTONOSUPPORT = 93, EOPNOTSUPP = 95,
                   EAFNOSUPPORT = 97, ENOTCONN = 107, ETIMEDOUT = 110, ECONNREFUSED = 111, EINPROGRESS = 115;
 
 int64_t errno_of(int64_t e) {
@@ -956,8 +956,16 @@ void clone_main(uint64_t arg) {
 int64_t do_clone(SyscallFrame* f, uint64_t flags, uint64_t stack, uint64_t parent_tid, uint64_t child_tid, uint64_t tls) {
     constexpr uint64_t CLONE_VM = 0x100, CLONE_THREAD = 0x10000, CLONE_SETTLS = 0x80000, CLONE_PARENT_SETTID = 0x100000,
                        CLONE_CHILD_CLEARTID = 0x200000, CLONE_CHILD_SETTID = 0x1000000;
-    if (!(flags & CLONE_VM) || !(flags & CLONE_THREAD)) return -ENOSYS;  // fork: not yet
+    constexpr uint64_t CLONE_VFORK = 0x4000;
     if (stack >= kUserEnd || tls >= kUserEnd) return -EINVAL;
+    if (!(flags & CLONE_THREAD)) {
+        // A new process (fork, or posix_spawn's CLONE_VM | CLONE_VFORK): its own copy of the memory. With
+        // CLONE_VFORK the parent waits until the child execs or exits, so sharing would not be noticed.
+        int64_t pid = fork_current(f, stack, flags & CLONE_VFORK);
+        if (pid > 0 && (flags & CLONE_PARENT_SETTID)) put(parent_tid, int32_t(pid));
+        return ret(pid);
+    }
+    if (!(flags & CLONE_VM)) return -EINVAL;
     Process* p = self();
     {
         sync::ScopedLock guard(proc::detail::g_lock);
@@ -1117,13 +1125,66 @@ int64_t do_getrandom(uint64_t buffer, uint64_t length) {
 }
 
 int64_t do_wait4(int64_t pid, uint64_t status_ptr, uint64_t options) {
-    if (pid <= 0) return -ECHILD;  // waiting for "any child" needs fork, which is not there
-    if (options & 1) return 0;     // WNOHANG: cannot tell without waiting; "still running"
-    int64_t code = wait(uint32_t(pid));
-    if (code < 0 && code > kErrBrokenPipe - 1) return ret(code);
-    int32_t status = int32_t((code & 0xFF) << 8);
+    int64_t code = 0;
+    int64_t r = wait_child(pid > 0 ? pid : -1, options & 1, code);  // process groups: any child
+    if (r <= 0) return r == 0 ? 0 : ret(r);
+    // Killed by a signal (128 + n from a fault, kill, Ctrl+C): reported as that signal.
+    int32_t status = code > 128 && code < 128 + 32 ? int32_t(code - 128) : int32_t((code & 0xFF) << 8);
     if (status_ptr && !put(status_ptr, status)) return -EFAULT;
-    return pid;
+    return r;
+}
+
+// execve: path, argv and envp copied into the kernel, then the image is replaced. 1 = enter it (iretq).
+int64_t do_execve(SyscallFrame* f, uint64_t path, uint64_t argv, uint64_t envp, bool& entered) {
+    char p[vfs::kMaxPath];
+    if (int64_t e = path_at(-100, path, p)) return ret(e);
+    if (str::equals(p, "/proc/self/exe")) str::copy(p, self()->exe, sizeof(p));
+    constexpr uint32_t kMax = 256;
+    constexpr uint64_t kBytes = 32 * 1024;
+    auto* buffer = static_cast<char*>(heap::alloc(kBytes));
+    auto* pointers = static_cast<const char**>(heap::alloc(sizeof(char*) * kMax * 2));
+    if (!buffer || !pointers) {
+        heap::free(buffer);
+        heap::free(pointers);
+        return -ENOMEM;
+    }
+    uint64_t used = 0;
+    uint32_t counts[2] = {0, 0};
+    int64_t error = 0;
+    for (int list = 0; list < 2 && !error; ++list) {
+        uint64_t array = list == 0 ? argv : envp;
+        for (uint32_t i = 0; array && !error; ++i) {
+            uint64_t ptr;
+            if (!get(array + i * 8, ptr)) {
+                error = -EFAULT;
+                break;
+            }
+            if (!ptr) break;
+            if (counts[0] + counts[1] >= kMax) {
+                error = -E2BIG;
+                break;
+            }
+            int64_t n = copy_string(reinterpret_cast<const void*>(ptr), buffer + used, kBytes - used);
+            if (n < 0) {
+                error = n == kErrBadArgument ? -E2BIG : -EFAULT;
+                break;
+            }
+            pointers[list * kMax + counts[list]++] = buffer + used;
+            used += uint64_t(n) + 1;
+        }
+    }
+    if (!error) {
+        if (counts[0] == 0) {  // argv[0] at least
+            pointers[0] = p;
+            counts[0] = 1;
+        }
+        int64_t r = exec_current(f, p, pointers, counts[0], pointers + kMax, counts[1]);
+        if (r == 0) entered = true;
+        else error = r == kErrBusy ? -EAGAIN : ret(r);
+    }
+    heap::free(buffer);
+    heap::free(pointers);
+    return error;
 }
 
 int64_t do_readlink(int64_t dirfd, uint64_t path, uint64_t buffer, uint64_t size) {
@@ -1319,8 +1380,17 @@ uint64_t dispatch(SyscallFrame* f) {
         case 54: r = socket_of(a) ? 0 : -ENOTSOCK; break;  // setsockopt: accepted, ignored
         case 55: r = do_sockopt(a, b, c, d, e); break;
         case 56: r = do_clone(f, a, b, c, d, e); break;
-        case 57: case 58: r = -ENOSYS; break;  // fork, vfork
-        case 59: r = -ENOSYS; break;           // execve
+        case 57: r = ret(fork_current(f, 0, false)); break;  // fork
+        case 58: r = ret(fork_current(f, 0, true)); break;   // vfork: a copy, the parent waits for exec/exit
+        case 59: case 322: {                                 // execve, execveat (AT_FDCWD only)
+            bool entered = false;
+            r = f->rax == 59 ? do_execve(f, a, b, c, entered) : do_execve(f, b, c, d, entered);
+            if (entered) {
+                check_killed();
+                return 1;  // every register of the new program, by iretq
+            }
+            break;
+        }
         case 60:  // exit: this thread
             thread_exiting();
             {
