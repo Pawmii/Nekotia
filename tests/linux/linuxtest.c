@@ -8,6 +8,7 @@
 #include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,7 @@
 #include <sys/wait.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/utsname.h>
@@ -255,6 +257,125 @@ static void signals(void) {
     check(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM, "the default action of SIGTERM ends the child (WTERMSIG)");
 }
 
+static int send_fd(int sock, int fd, const char* text) {
+    char control[CMSG_SPACE(sizeof(int))] = {0};
+    struct iovec io = {(void*)text, strlen(text)};
+    struct msghdr m = {0};
+    m.msg_iov = &io;
+    m.msg_iovlen = 1;
+    m.msg_control = control;
+    m.msg_controllen = sizeof control;
+    struct cmsghdr* c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &fd, sizeof(int));
+    return (int)sendmsg(sock, &m, 0);
+}
+
+static int receive_fd(int sock, char* text, size_t size) {
+    char control[CMSG_SPACE(sizeof(int))] = {0};
+    struct iovec io = {text, size};
+    struct msghdr m = {0};
+    m.msg_iov = &io;
+    m.msg_iovlen = 1;
+    m.msg_control = control;
+    m.msg_controllen = sizeof control;
+    ssize_t n = recvmsg(sock, &m, 0);
+    if (n <= 0) return -1;
+    text[n] = 0;
+    struct cmsghdr* c = CMSG_FIRSTHDR(&m);
+    if (!c || c->cmsg_type != SCM_RIGHTS) return -2;
+    int fd;
+    memcpy(&fd, CMSG_DATA(c), sizeof fd);
+    return fd;
+}
+
+static void unix_sockets(void) {
+    int sv[2];
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair(AF_UNIX, SOCK_STREAM)");
+    char buf[64] = {0};
+    check(write(sv[0], "ping", 4) == 4 && read(sv[1], buf, sizeof buf) == 4 && memcmp(buf, "ping", 4) == 0,
+          "AF_UNIX stream: bytes go across");
+    fcntl(sv[1], F_SETFL, O_NONBLOCK);
+    check(read(sv[1], buf, sizeof buf) == -1 && errno == EAGAIN, "non-blocking AF_UNIX read: EAGAIN");
+    struct pollfd pf = {sv[1], POLLIN, 0};
+    write(sv[0], "x", 1);
+    check(poll(&pf, 1, 100) == 1 && (pf.revents & POLLIN), "poll on an AF_UNIX socket");
+    read(sv[1], buf, 1);
+    close(sv[0]);
+    check(read(sv[1], buf, sizeof buf) == 0, "the peer closed: end of stream");
+    close(sv[1]);
+
+    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv);
+    write(sv[0], "one", 3);
+    write(sv[0], "two!", 4);
+    int a = (int)read(sv[1], buf, sizeof buf), b = (int)read(sv[1], buf, sizeof buf);
+    check(a == 3 && b == 4 && memcmp(buf, "two!", 4) == 0, "SOCK_SEQPACKET keeps message boundaries");
+    close(sv[0]);
+    close(sv[1]);
+
+    // A file descriptor through a socket to another process: the child writes into our pipe.
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    int p[2];
+    pipe(p);
+    pid_t pid = fork();
+    if (pid == 0) {
+        char t[32];
+        int fd = receive_fd(sv[1], t, sizeof t - 1);
+        if (fd < 0 || strcmp(t, "here") != 0) _exit(1);
+        write(fd, "via-fd", 6);
+        _exit(0);
+    }
+    send_fd(sv[0], p[1], "here");
+    close(p[1]);
+    memset(buf, 0, sizeof buf);
+    ssize_t n = read(p[0], buf, sizeof buf);
+    int status;
+    waitpid(pid, &status, 0);
+    check(n == 6 && strcmp(buf, "via-fd") == 0 && WEXITSTATUS(status) == 0, "SCM_RIGHTS: a pipe passed to a child");
+    close(p[0]);
+    close(sv[0]);
+    close(sv[1]);
+
+    // A named server and a client in another process: a path, then the abstract namespace.
+    for (int abstract = 0; abstract < 2; abstract++) {
+        struct sockaddr_un addr = {0};
+        addr.sun_family = AF_UNIX;
+        socklen_t len;
+        if (abstract) {
+            memcpy(addr.sun_path, "\0nekotest", 9);
+            len = offsetof(struct sockaddr_un, sun_path) + 9;
+        } else {
+            strcpy(addr.sun_path, "/tmp/test.sock");
+            len = sizeof addr;
+        }
+        int server = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        int ok = bind(server, (struct sockaddr*)&addr, len) == 0 && listen(server, 4) == 0;
+        pid = fork();
+        if (pid == 0) {
+            int c = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (connect(c, (struct sockaddr*)&addr, len) != 0) _exit(2);
+            write(c, "hello server", 12);
+            char r[8] = {0};
+            read(c, r, 2);
+            _exit(strcmp(r, "ok") == 0 ? 0 : 3);
+        }
+        int conn = accept(server, NULL, NULL);
+        memset(buf, 0, sizeof buf);
+        ssize_t got = read(conn, buf, 12);
+        struct ucred cred;
+        socklen_t cl = sizeof cred;
+        int cred_ok = getsockopt(conn, SOL_SOCKET, SO_PEERCRED, &cred, &cl) == 0 && cred.pid == pid;
+        write(conn, "ok", 2);
+        waitpid(pid, &status, 0);
+        check(ok && got == 12 && strcmp(buf, "hello server") == 0 && WEXITSTATUS(status) == 0 && cred_ok,
+              abstract ? "AF_UNIX abstract name: listen/accept/connect, SO_PEERCRED" : "AF_UNIX path: listen/accept/connect, SO_PEERCRED");
+        close(conn);
+        close(server);
+    }
+}
+
 extern char** environ;
 
 static void processes(void) {
@@ -334,6 +455,7 @@ int main(int argc, char** argv) {
     pipes_and_time();
     processes();
     signals();
+    unix_sockets();
     if (net) network();
     if (!quiet || failed) printf("linuxtest: %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;

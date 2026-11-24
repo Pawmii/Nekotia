@@ -22,6 +22,7 @@
 #include <neko/runtime.hpp>
 #include <neko/sched.hpp>
 
+#include "linux_internal.hpp"
 #include "process_internal.hpp"
 
 namespace neko::linux {
@@ -311,7 +312,7 @@ int64_t do_fstat(uint64_t fd, uint64_t out) {
     if (!f) return -EBADF;
     vfs::Stat st;
     int64_t e = vfs::fstat(f, st);
-    bool socket = vfs::socket_context(f) != nullptr;
+    bool socket = vfs::socket_context(f) != nullptr || unix::is_unix(fd);
     vfs::close(f);
     if (e < 0) {  // anonymous objects (urandom, shared memory): a character device
         st = {};
@@ -367,12 +368,16 @@ int64_t do_getdents64(uint64_t fd, uint64_t buffer, uint64_t length) {
     return int64_t(total + used);
 }
 
+int64_t unix_simple(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t flags, bool sending);
+
 int64_t do_read(uint64_t fd, uint64_t buffer, uint64_t length) {
+    if (nonblocking(fd) && unix::is_unix(fd)) return unix_simple(fd, buffer, length, 0, false);
     if (would_block(fd, vfs::kPollIn)) return -EAGAIN;
     return ret(sys::sys_read(fd, buffer, length));
 }
 
 int64_t do_write(uint64_t fd, uint64_t buffer, uint64_t length) {
+    if (nonblocking(fd) && unix::is_unix(fd)) return unix_simple(fd, buffer, length, 0, true);
     if (would_block(fd, vfs::kPollOut)) return -EAGAIN;
     int64_t r = sys::sys_write(fd, buffer, length);
     if (r == kErrBrokenPipe) signal(self()->pid, kSigPipe);  // ignored when the program said SIG_IGN
@@ -736,6 +741,11 @@ int64_t write_address(uint64_t user, uint64_t length_ptr, uint32_t ip, uint16_t 
 }
 
 int64_t do_socket(uint64_t domain, uint64_t type, uint64_t protocol) {
+    if (domain == 1) {  // AF_UNIX: stream, datagram, seqpacket
+        uint64_t kind = type & 0xF;
+        if (kind != 1 && kind != 2 && kind != 5) return -EPROTONOSUPPORT;
+        return ret(unix::create(int(kind), uint32_t(type)));
+    }
     if (domain != 2) return -EAFNOSUPPORT;
     uint64_t kind = type & 0xF;
     if (kind != 1 && kind != 2) return -EPROTONOSUPPORT;
@@ -759,7 +769,134 @@ int64_t ensure_udp(uint64_t fd, uint16_t port) {
     return ret(replace_socket(fd, net_call(43, port), kUdp));
 }
 
+// ---- AF_UNIX (linux_unix.cpp): the name in a sockaddr_un, messages with SCM_RIGHTS
+
+bool unix_name(uint64_t addr, uint64_t length, char* name, uint32_t& n) {
+    if (length < 3 || length > 2 + unix::kMaxName) return false;
+    uint8_t a[2 + unix::kMaxName];
+    if (!copy_from_user(a, reinterpret_cast<void*>(addr), length)) return false;
+    if (a[0] != 1 || a[1] != 0) return false;  // AF_UNIX
+    n = uint32_t(length - 2);
+    mem::copy(name, a + 2, n);
+    if (name[0]) {  // a path: up to its NUL
+        uint32_t k = 0;
+        while (k < n && name[k]) ++k;
+        n = k;
+    }
+    return n > 0;
+}
+
+int64_t unix_address_out(uint64_t addr, uint64_t length_ptr, const char* name, uint32_t n) {
+    if (!addr || !length_ptr) return 0;
+    uint32_t capacity;
+    if (!get(length_ptr, capacity)) return -EFAULT;
+    uint8_t a[2 + unix::kMaxName + 1] = {1, 0};
+    mem::copy(a + 2, name, n);
+    uint32_t total = 2 + n + (n && name[0] ? 1 : 0);
+    if (!copy_to_user(reinterpret_cast<void*>(addr), a, capacity < total ? capacity : total)) return -EFAULT;
+    return put(length_ptr, total) ? 0 : -EFAULT;
+}
+
+struct CmsgHeader {
+    uint64_t length;
+    int32_t level, type;
+};
+
+// sendmsg/recvmsg on an AF_UNIX socket: data from/to every iovec, files in SCM_RIGHTS.
+int64_t unix_message(uint64_t fd, uint64_t msg, uint64_t flags, bool sending) {
+    struct {
+        uint64_t name;
+        uint32_t name_length, pad0;
+        uint64_t iov, iov_count, control, control_length;
+        int32_t flags, pad1;
+    } m;
+    if (!get(msg, m)) return -EFAULT;
+    if (m.iov_count > 1024) return -EINVAL;
+    bool block = !nonblocking(fd) && !(flags & 0x40);  // MSG_DONTWAIT
+    constexpr uint64_t kMax = 128 * 1024;
+    uint64_t total = 0;
+    for (uint64_t i = 0; i < m.iov_count; ++i) {
+        Iovec v;
+        if (!get(m.iov + i * sizeof(Iovec), v)) return -EFAULT;
+        total += v.length;
+    }
+    if (total > kMax) total = kMax;
+    auto* buffer = static_cast<uint8_t*>(heap::alloc(total ? total : 1));
+    if (!buffer) return -ENOMEM;
+    int64_t r;
+    if (sending) {
+        uint64_t at = 0;
+        for (uint64_t i = 0; i < m.iov_count && at < total; ++i) {
+            Iovec v;
+            get(m.iov + i * sizeof(Iovec), v);
+            uint64_t n = v.length < total - at ? v.length : total - at;
+            if (n && !copy_from_user(buffer + at, reinterpret_cast<void*>(v.base), n)) {
+                heap::free(buffer);
+                return -EFAULT;
+            }
+            at += n;
+        }
+        int32_t fds[unix::kMaxFilesPerMessage];
+        uint32_t nfds = 0;
+        for (uint64_t off = 0; m.control && off + sizeof(CmsgHeader) <= m.control_length;) {
+            CmsgHeader h;
+            if (!get(m.control + off, h) || h.length < sizeof(CmsgHeader)) break;
+            if (h.level == 1 && h.type == 1) {  // SOL_SOCKET, SCM_RIGHTS
+                uint32_t count = uint32_t((h.length - sizeof(CmsgHeader)) / 4);
+                for (uint32_t k = 0; k < count && nfds < unix::kMaxFilesPerMessage; ++k)
+                    get(m.control + off + sizeof(CmsgHeader) + k * 4, fds[nfds++]);
+            }
+            off += (h.length + 7) & ~7ull;
+        }
+        r = unix::send_message(fd, buffer, total, fds, nfds, block);
+        if (r == kErrBrokenPipe && !(flags & 0x4000)) signal(self()->pid, kSigPipe);  // unless MSG_NOSIGNAL
+    } else {
+        uint32_t capacity = m.control_length > sizeof(CmsgHeader) ? uint32_t((m.control_length - sizeof(CmsgHeader)) / 4) : 0;
+        if (capacity > unix::kMaxFilesPerMessage) capacity = unix::kMaxFilesPerMessage;
+        int32_t fds[unix::kMaxFilesPerMessage];
+        uint32_t nfds = 0;
+        uint32_t fd_flags = (flags & 0x40000000) ? 0x80000 : 0;  // MSG_CMSG_CLOEXEC
+        r = unix::receive_message(fd, buffer, total, fds, nfds, capacity, fd_flags, block, flags & 2);
+        if (r >= 0) {
+            uint64_t at = 0;
+            for (uint64_t i = 0; i < m.iov_count && at < uint64_t(r); ++i) {
+                Iovec v;
+                get(m.iov + i * sizeof(Iovec), v);
+                uint64_t n = v.length < uint64_t(r) - at ? v.length : uint64_t(r) - at;
+                if (n && !copy_to_user(reinterpret_cast<void*>(v.base), buffer + at, n)) {
+                    r = -EFAULT;
+                    break;
+                }
+                at += n;
+            }
+            uint64_t control_used = 0;
+            if (nfds && m.control) {
+                CmsgHeader h{sizeof(CmsgHeader) + nfds * 4, 1, 1};
+                put(m.control, h);
+                copy_to_user(reinterpret_cast<void*>(m.control + sizeof(CmsgHeader)), fds, nfds * 4);
+                control_used = (h.length + 7) & ~7ull;
+            }
+            put(msg + 40, control_used);  // msg_controllen
+            int32_t no_flags = 0;
+            put(msg + 48, no_flags);
+            if (m.name) {
+                uint32_t two = 2;
+                put(msg + 8, two);
+            }
+        }
+    }
+    heap::free(buffer);
+    return r < 0 ? (r == kErrBusy ? -EAGAIN : ret(r)) : r;
+}
+
 int64_t do_connect(uint64_t fd, uint64_t addr, uint64_t length) {
+    if (unix::is_unix(fd)) {
+        char name[unix::kMaxName];
+        uint32_t n;
+        if (!unix_name(addr, length, name, n)) return -EINVAL;
+        int64_t r = unix::connect(fd, name, n, !nonblocking(fd));
+        return r == kErrNotFound ? -ECONNREFUSED : r == kErrBusy ? -EAGAIN : ret(r);
+    }
     Process::LinuxSocket* s = socket_of(fd);
     if (!s) return -ENOTSOCK;
     uint32_t ip;
@@ -782,6 +919,13 @@ int64_t do_connect(uint64_t fd, uint64_t addr, uint64_t length) {
 }
 
 int64_t do_bind(uint64_t fd, uint64_t addr, uint64_t length) {
+    if (unix::is_unix(fd)) {
+        char name[unix::kMaxName];
+        uint32_t n;
+        if (!unix_name(addr, length, name, n)) return -EINVAL;
+        int64_t r = unix::bind(fd, name, n);
+        return r == kErrExists ? -98 /* EADDRINUSE */ : ret(r);
+    }
     Process::LinuxSocket* s = socket_of(fd);
     if (!s) return -ENOTSOCK;
     uint32_t ip;
@@ -793,6 +937,7 @@ int64_t do_bind(uint64_t fd, uint64_t addr, uint64_t length) {
 }
 
 int64_t do_listen(uint64_t fd) {
+    if (unix::is_unix(fd)) return ret(unix::listen(fd));
     Process::LinuxSocket* s = socket_of(fd);
     if (!s) return -ENOTSOCK;
     if (s->kind != kTcpNew) return -EINVAL;
@@ -804,6 +949,11 @@ int64_t do_listen(uint64_t fd) {
 }
 
 int64_t do_accept(uint64_t fd, uint64_t addr, uint64_t length_ptr, uint64_t flags) {
+    if (unix::is_unix(fd)) {
+        int64_t r = unix::accept(fd, uint32_t(flags), !nonblocking(fd));
+        if (r >= 0) unix_address_out(addr, length_ptr, "", 0);
+        return r == kErrBusy ? -EAGAIN : ret(r);
+    }
     Process::LinuxSocket* s = socket_of(fd);
     if (!s || s->kind != kTcp) return -EINVAL;
     if (would_block(fd, vfs::kPollIn)) return -EAGAIN;
@@ -827,6 +977,33 @@ int64_t do_accept(uint64_t fd, uint64_t addr, uint64_t length_ptr, uint64_t flag
         }
     }
     return made;
+}
+
+int64_t unix_simple(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t flags, bool sending) {
+    // send/recv (no control data) on an AF_UNIX socket, through the message path.
+    struct {
+        uint64_t name;
+        uint32_t name_length, pad0;
+        uint64_t iov, iov_count, control, control_length;
+        int32_t flags, pad1;
+    } m{};
+    (void)m;
+    bool block = !nonblocking(fd) && !(flags & 0x40);
+    uint64_t total = length > 128 * 1024 ? 128 * 1024 : length;
+    auto* data = static_cast<uint8_t*>(heap::alloc(total ? total : 1));
+    if (!data) return -ENOMEM;
+    int64_t r;
+    if (sending) {
+        r = copy_from_user(data, reinterpret_cast<void*>(buffer), total) ? unix::send_message(fd, data, total, nullptr, 0, block)
+                                                                        : kErrBadAddress;
+        if (r == kErrBrokenPipe && !(flags & 0x4000)) signal(self()->pid, kSigPipe);
+    } else {
+        uint32_t nfds = 0;
+        r = unix::receive_message(fd, data, total, nullptr, nfds, 0, 0, block, flags & 2);
+        if (r > 0 && !copy_to_user(reinterpret_cast<void*>(buffer), data, uint64_t(r))) r = kErrBadAddress;
+    }
+    heap::free(data);
+    return r == kErrBusy ? -EAGAIN : ret(r);
 }
 
 int64_t do_sendto(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t addr, uint64_t addr_length) {
@@ -887,6 +1064,7 @@ struct MsgHeader {
 };
 
 int64_t do_msg(uint64_t fd, uint64_t msg, uint64_t flags, bool sending) {
+    if (unix::is_unix(fd)) return unix_message(fd, msg, flags, sending);
     MsgHeader m;
     if (!get(msg, m)) return -EFAULT;
     if (m.iov_count == 0) return 0;
@@ -909,6 +1087,18 @@ int64_t do_msg(uint64_t fd, uint64_t msg, uint64_t flags, bool sending) {
 }
 
 int64_t do_sockopt(uint64_t fd, uint64_t level, uint64_t name, uint64_t value, uint64_t length_ptr) {
+    if (unix::is_unix(fd)) {
+        if (!value || !length_ptr) return 0;
+        if (level == 1 && name == 17) {  // SO_PEERCRED: pid, uid, gid
+            uint32_t pid = 0;
+            unix::peer_credentials(fd, pid);
+            uint32_t cred[3] = {pid, 0, 0}, twelve = 12;
+            return copy_to_user(reinterpret_cast<void*>(value), cred, 12) && put(length_ptr, twelve) ? 0 : -EFAULT;
+        }
+        int32_t v = level == 1 && (name == 7 || name == 8) ? 256 * 1024 : 0;
+        uint32_t four = 4;
+        return put(value, v) && put(length_ptr, four) ? 0 : -EFAULT;
+    }
     Process::LinuxSocket* s = socket_of(fd);
     if (!s) return -ENOTSOCK;
     if (!value || !length_ptr) return 0;
@@ -920,6 +1110,12 @@ int64_t do_sockopt(uint64_t fd, uint64_t level, uint64_t name, uint64_t value, u
 }
 
 int64_t do_sockname(uint64_t fd, uint64_t addr, uint64_t length_ptr, bool peer) {
+    if (unix::is_unix(fd)) {
+        char name[unix::kMaxName];
+        uint32_t n = 0;
+        unix::name_of(fd, peer, name, n);
+        return unix_address_out(addr, length_ptr, name, n);
+    }
     Process::LinuxSocket* s = socket_of(fd);
     if (!s) return -ENOTSOCK;
     if (peer && !s->connected) return -ENOTCONN;
@@ -1386,6 +1582,11 @@ int64_t do_clock_sleep(uint64_t clock, uint64_t flags, uint64_t request, uint64_
 
 }  // namespace
 
+void set_fd_flags(int64_t fd, uint32_t flags) {
+    if (fd < 0 || fd >= int64_t(kMaxFiles)) return;
+    self()->fd_flags[fd] = uint8_t(((flags & 0x800) ? kNonBlock : 0) | ((flags & 0x80000) ? kCloexec : 0));
+}
+
 // ---------------------------------------------------------------- public
 
 void random_bytes(void* out, uint64_t length) {
@@ -1472,11 +1673,25 @@ uint64_t dispatch(SyscallFrame* f) {
         case 41: r = do_socket(a, b, c); break;
         case 42: r = do_connect(a, b, c); break;
         case 43: r = do_accept(a, b, c, 0); break;
-        case 44: r = do_sendto(a, b, c, e, g); break;
-        case 45: r = do_recvfrom(a, b, c, d, e, g); break;
+        case 44: r = unix::is_unix(a) ? unix_simple(a, b, c, d, true) : do_sendto(a, b, c, e, g); break;
+        case 45: r = unix::is_unix(a) ? unix_simple(a, b, c, d, false) : do_recvfrom(a, b, c, d, e, g); break;
         case 46: r = do_msg(a, b, c, true); break;
         case 47: r = do_msg(a, b, c, false); break;
+        case 53: {  // socketpair
+            if (a != 1) {
+                r = -EOPNOTSUPP;
+                break;
+            }
+            int32_t fds[2];
+            r = ret(unix::pair(int(b & 0xF), uint32_t(b), fds));
+            if (r == 0 && !copy_to_user(reinterpret_cast<void*>(d), fds, 8)) r = -EFAULT;
+            break;
+        }
         case 48: {
+            if (unix::is_unix(a)) {
+                r = ret(unix::shutdown(a, int(b)));
+                break;
+            }
             Process::LinuxSocket* s = socket_of(a);
             r = !s ? -ENOTSOCK : s->kind != kTcp ? 0 : (b >= 1 ? ret(net_call(48, a)) : 0);
             break;
@@ -1485,7 +1700,7 @@ uint64_t dispatch(SyscallFrame* f) {
         case 50: r = do_listen(a); break;
         case 51: r = do_sockname(a, b, c, false); break;
         case 52: r = do_sockname(a, b, c, true); break;
-        case 54: r = socket_of(a) ? 0 : -ENOTSOCK; break;  // setsockopt: accepted, ignored
+        case 54: r = socket_of(a) || unix::is_unix(a) ? 0 : -ENOTSOCK; break;  // setsockopt: accepted, ignored
         case 55: r = do_sockopt(a, b, c, d, e); break;
         case 56: r = do_clone(f, a, b, c, d, e); break;
         case 57: r = ret(fork_current(f, 0, false)); break;  // fork
