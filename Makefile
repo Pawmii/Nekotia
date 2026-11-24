@@ -83,7 +83,7 @@ HOST_FLAGS := $(COMMON_FLAGS) -O1 -DNEKO_HOSTED=1 $(HOST_SAN)
 KERNEL_OBJS := $(patsubst %,$(BUILD)/kernel/%.o,$(KERNEL_SRCS) $(KERNEL_ASM)) $(BUILD)/kernel/gen.o
 HOST_OBJS   := $(patsubst %,$(BUILD)/host/%.o,$(HOST_SRCS) $(CORE_ASM)) $(BUILD)/host/gen.o
 
-.PHONY: ports
+.PHONY: ports ports-all
 .PHONY: all kernel gen check test-nekoc test-lsp test-debug host run-host iso run run-uefi run-desktop debug test doctor tools clean vscode-ext user initrd
 
 all: kernel
@@ -200,8 +200,16 @@ NEKO_CC       := build/sysroot/bin/neko-cc
 LINUX_TESTS   := $(patsubst tests/linux/%.c,%,$(wildcard tests/linux/*.c))
 LINUX_BINS    := $(if $(wildcard $(NEKO_CC)),$(patsubst %,$(BUILD)/linux/%,$(LINUX_TESTS)),)
 
+# Ported programs from build/sysroot/bin that go into /bin, and the CA bundle for HTTPS.
+PORT_PROGRAMS := curl netsurf
+PORT_BINS     := $(wildcard $(patsubst %,build/sysroot/bin/%,$(PORT_PROGRAMS)))
+PORT_CERTS    := $(wildcard build/sysroot/share/ssl/cert.pem)
+
 ports:
 	ports/musl.sh
+
+ports-all:
+	ports/curl.sh
 
 $(BUILD)/linux/%: tests/linux/%.c $(wildcard $(NEKO_CC))
 	@mkdir -p $(dir $@)
@@ -217,13 +225,15 @@ INITRD_FILES := $(shell find initrd -type f 2>/dev/null)
 
 initrd: $(BUILD)/initrd.tar
 
-$(BUILD)/initrd.tar: $(USER_BINS) $(LINUX_BINS) $(INITRD_FILES) $(FONT)
+$(BUILD)/initrd.tar: $(USER_BINS) $(LINUX_BINS) $(PORT_BINS) $(PORT_CERTS) $(INITRD_FILES) $(FONT)
 	rm -rf $(BUILD)/initrd_root
 	mkdir -p $(BUILD)/initrd_root/bin
 	$(if $(INITRD_FILES),cp -r initrd/. $(BUILD)/initrd_root/)
 	mkdir -p $(BUILD)/initrd_root/usr/share/fonts && cp $(FONT) $(BUILD)/initrd_root/usr/share/fonts/
 	$(if $(USER_BINS),cp $(USER_BINS) $(BUILD)/initrd_root/bin/)
 	$(if $(LINUX_BINS),cp $(LINUX_BINS) $(BUILD)/initrd_root/bin/)
+	$(foreach b,$(PORT_BINS),llvm-strip -o $(BUILD)/initrd_root/bin/$(notdir $(b)) $(b);)
+	$(if $(PORT_CERTS),mkdir -p $(BUILD)/initrd_root/etc/ssl && cp $(PORT_CERTS) $(BUILD)/initrd_root/etc/ssl/cert.pem)
 	tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf $@ -C $(BUILD)/initrd_root .
 	@echo "initrd: $@ ($$(du -h $@ | cut -f1), $$(tar -tf $@ | wc -l) entries)"
 
@@ -373,4 +383,4 @@ vscode-ext:
 clean:
 	rm -rf $(BUILD)
 
--include $(shell find $(BUILD) -name '*.d' 2>/dev/null)
+-include $(shell find $(BUILD) -path $(BUILD)/ports -prune -o -path $(BUILD)/sysroot -prune -o -name '*.d' -type f -print 2>/dev/null)

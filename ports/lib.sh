@@ -34,3 +34,14 @@ unpack() {
 
 # done NAME: mark a port as installed
 mark() { touch "$SYSROOT/.port-$1"; }
+
+# autotools CONFIGURE-ARGS…: a cross build of the unpacked package in the current directory.
+autotools() {
+    ./configure --host=x86_64-linux-musl --prefix="$SYSROOT" --disable-shared --enable-static \
+        CPPFLAGS="-I$SYSROOT/include" LDFLAGS="-L$SYSROOT/lib" CFLAGS="-O2" "$@" >configure.out 2>&1 ||
+        { tail -30 configure.out; tail -40 config.log 2>/dev/null; exit 1; }
+    make -j"$JOBS" >make.out 2>&1 || { tail -40 make.out; exit 1; }
+    make install >/dev/null 2>&1 || make install
+}
+
+need() { [ -f "$SYSROOT/.port-$1" ] || "$(dirname "$0")/$1.sh"; }
