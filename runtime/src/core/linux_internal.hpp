@@ -3,7 +3,13 @@
 
 #include <neko/types.hpp>
 
+namespace neko::vfs {
+struct File;
+}
+
 namespace neko::linux {
+
+uint64_t realtime_ms();  // CLOCK_REALTIME in ms (the RTC at boot + the timer)
 
 void set_fd_flags(int64_t fd, uint32_t flags);  // Linux SOCK_NONBLOCK / SOCK_CLOEXEC (= O_NONBLOCK / O_CLOEXEC)
 
@@ -25,5 +31,24 @@ int64_t receive_message(uint64_t fd, uint8_t* data, uint64_t length, int32_t* fd
 bool peer_credentials(uint64_t fd, uint32_t& pid);
 bool name_of(uint64_t fd, bool peer, char* out, uint32_t& length);
 }  // namespace unix
+
+namespace events {
+struct __attribute__((packed)) EpollEvent {
+    uint32_t events;
+    uint64_t data;
+};
+int64_t eventfd(uint64_t initial, uint32_t flags);
+int64_t timerfd_create(int clock, uint32_t flags);
+int64_t timerfd_settime(uint64_t fd, bool absolute, uint64_t value_ms, uint64_t interval_ms, uint64_t& old_value_ms,
+                        uint64_t& old_interval_ms);
+int64_t timerfd_gettime(uint64_t fd, uint64_t& value_ms, uint64_t& interval_ms);
+uint64_t poll_timeout_cap(vfs::File* f, uint64_t timeout_ms);  // a wait on f must end by its timer's expiry
+int64_t memfd_create(uint32_t flags);
+bool memfd_truncate(uint64_t fd, uint64_t size, int64_t& result);  // false: not a memfd
+bool memfd_size_of(vfs::File* f, uint64_t& size);
+int64_t epoll_create(uint32_t flags);
+int64_t epoll_ctl(uint64_t epfd, int op, int32_t fd, uint32_t events, uint64_t data);
+int64_t epoll_wait(uint64_t epfd, EpollEvent* out, uint32_t max, uint64_t timeout_ms);
+}  // namespace events
 
 }  // namespace neko::linux

@@ -149,6 +149,8 @@ void stir() {
 
 uint64_t g_realtime_base_ms = 0;  // RTC at boot, in ms since 1970 (local time, as QEMU gives it)
 
+}  // namespace
+
 uint64_t realtime_ms() {
     if (!g_realtime_base_ms && proc::detail::g_syscalls[49]) {
         int64_t now = proc::detail::g_syscalls[49](0, 0, 0, 0, 0, 0);  // kernel/Drivers/Rtc.neko: seconds since 1970
@@ -156,6 +158,8 @@ uint64_t realtime_ms() {
     }
     return g_realtime_base_ms + time::uptime_ms();
 }
+
+namespace {
 
 struct Timespec {
     int64_t sec, nsec;
@@ -313,7 +317,15 @@ int64_t do_fstat(uint64_t fd, uint64_t out) {
     vfs::Stat st;
     int64_t e = vfs::fstat(f, st);
     bool socket = vfs::socket_context(f) != nullptr || unix::is_unix(fd);
+    uint64_t memfd_size;
+    bool memfd = events::memfd_size_of(f, memfd_size);
     vfs::close(f);
+    if (memfd) {  // a regular file to the program
+        st = {};
+        st.type = vfs::Type::File;
+        st.size = memfd_size;
+        return put(out, convert(st, false)) ? 0 : -EFAULT;
+    }
     if (e < 0) {  // anonymous objects (urandom, shared memory): a character device
         st = {};
         st.type = vfs::Type::Device;
@@ -373,7 +385,8 @@ int64_t unix_simple(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t flag
 int64_t do_read(uint64_t fd, uint64_t buffer, uint64_t length) {
     if (nonblocking(fd) && unix::is_unix(fd)) return unix_simple(fd, buffer, length, 0, false);
     if (would_block(fd, vfs::kPollIn)) return -EAGAIN;
-    return ret(sys::sys_read(fd, buffer, length));
+    int64_t r = sys::sys_read(fd, buffer, length);
+    return r == kErrBusy ? -EAGAIN : ret(r);  // eventfd/timerfd that cannot block
 }
 
 int64_t do_write(uint64_t fd, uint64_t buffer, uint64_t length) {
@@ -537,6 +550,7 @@ int64_t poll_fds(const int32_t* fds, const int16_t* events, int16_t* revents, ui
             continue;
         }
         files[n] = f;
+        timeout_ms = events::poll_timeout_cap(f, timeout_ms);  // timerfds: nothing else wakes us when they fire
         wanted[n] = ((events[i] & (POLLIN | POLLPRI | 0x40)) ? vfs::kPollIn : 0) | ((events[i] & (POLLOUT | 0x100)) ? vfs::kPollOut : 0);
         index[n++] = i;
     }
@@ -1744,7 +1758,11 @@ uint64_t dispatch(SyscallFrame* f) {
             do_close(uint64_t(fd));
             break;
         }
-        case 77: r = ret(sys::sys_truncate(a, b)); break;
+        case 77: {
+            int64_t m;
+            r = events::memfd_truncate(a, b, m) ? ret(m) : ret(sys::sys_truncate(a, b));
+            break;
+        }
         case 78: r = -ENOSYS; break;  // getdents (old): musl uses getdents64
         case 79: {
             int64_t n = sys::sys_getcwd(a, b);
@@ -1847,7 +1865,50 @@ uint64_t dispatch(SyscallFrame* f) {
             r = put(c, mask) ? 8 : -EFAULT;
             break;
         }
-        case 213: case 291: r = -ENOSYS; break;  // epoll_create, epoll_create1
+        case 213: r = ret(events::epoll_create(0)); break;
+        case 291: r = ret(events::epoll_create(uint32_t(a))); break;
+        case 233: {  // epoll_ctl
+            if (d) {
+                events::EpollEvent ev;
+                r = get(d, ev) ? ret(events::epoll_ctl(a, int(b), int32_t(c), ev.events, ev.data)) : -EFAULT;
+            } else {
+                r = b == 2 ? ret(events::epoll_ctl(a, int(b), int32_t(c), 0, 0)) : -EFAULT;
+            }
+            break;
+        }
+        case 232: case 281: {  // epoll_wait, epoll_pwait (the mask is not applied)
+            uint32_t max = uint32_t(c) > 256 ? 256 : uint32_t(c);
+            events::EpollEvent ev[256];
+            int64_t n = events::epoll_wait(a, ev, max ? max : 1, int32_t(d) < 0 ? ~0ull : uint64_t(int32_t(d)));
+            if (n > 0 && !copy_to_user(reinterpret_cast<void*>(b), ev, uint64_t(n) * sizeof(events::EpollEvent))) n = kErrBadAddress;
+            r = ret(n);
+            break;
+        }
+        case 283: r = ret(events::timerfd_create(int(a), uint32_t(b))); break;
+        case 286: {  // timerfd_settime(fd, flags, new, old)
+            Timespec v[4];
+            if (!copy_from_user(v, reinterpret_cast<void*>(c), sizeof(Timespec) * 2)) {
+                r = -EFAULT;
+                break;
+            }
+            uint64_t interval = ms_of(v[0]), value = ms_of(v[1]);
+            if ((b & 1) && value) value = uint64_t(v[1].sec) * 1000 + uint64_t(v[1].nsec) / 1000000;  // absolute
+            uint64_t ov = 0, oi = 0;
+            r = ret(events::timerfd_settime(a, b & 1, value, interval, ov, oi));
+            if (r == 0 && d) {
+                Timespec o[2] = {{int64_t(oi / 1000), int64_t(oi % 1000) * 1000000}, {int64_t(ov / 1000), int64_t(ov % 1000) * 1000000}};
+                if (!copy_to_user(reinterpret_cast<void*>(d), o, sizeof(o))) r = -EFAULT;
+            }
+            break;
+        }
+        case 287: {
+            uint64_t v = 0, i = 0;
+            r = ret(events::timerfd_gettime(a, v, i));
+            Timespec o[2] = {{int64_t(i / 1000), int64_t(i % 1000) * 1000000}, {int64_t(v / 1000), int64_t(v % 1000) * 1000000}};
+            if (r == 0 && !copy_to_user(reinterpret_cast<void*>(b), o, sizeof(o))) r = -EFAULT;
+            break;
+        }
+        case 319: r = ret(events::memfd_create(uint32_t(b))); break;
         case 217: r = do_getdents64(a, b, c); break;
         case 218:
             sched::current()->clear_tid = a;
@@ -1883,7 +1944,8 @@ uint64_t dispatch(SyscallFrame* f) {
         case 273: r = 0; break;                            // set_robust_list
         case 280: r = 0; break;                            // utimensat
         case 288: r = do_accept(a, b, c, d); break;        // accept4
-        case 290: case 284: r = -ENOSYS; break;            // eventfd
+        case 284: r = ret(events::eventfd(a, 0)); break;
+        case 290: r = ret(events::eventfd(a, uint32_t(b))); break;
         case 292: r = do_dup3(a, b, c); break;
         case 293: r = do_pipe(a, b); break;
         case 302: r = do_rlimit(b, d); break;  // prlimit64

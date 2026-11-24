@@ -14,7 +14,10 @@
 #include <string.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -376,6 +379,65 @@ static void unix_sockets(void) {
     }
 }
 
+static void event_objects(void) {
+    int efd = eventfd(0, EFD_NONBLOCK);
+    uint64_t v = 3;
+    check(write(efd, &v, 8) == 8 && write(efd, &v, 8) == 8 && read(efd, &v, 8) == 8 && v == 6, "eventfd: writes add up, a read takes all");
+    check(read(efd, &v, 8) == -1 && errno == EAGAIN, "eventfd: empty and non-blocking: EAGAIN");
+
+    int tfd = timerfd_create(CLOCK_MONOTONIC, 0);
+    struct itimerspec its = {{0, 0}, {0, 30 * 1000000}};
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    timerfd_settime(tfd, 0, &its, NULL);
+    check(read(tfd, &v, 8) == 8 && v == 1, "timerfd: one expiration");
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
+    check(ms >= 25 && ms < 300, "timerfd: after about 30 ms");
+
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    int p[2];
+    pipe(p);
+    struct epoll_event ev = {EPOLLIN, {.u64 = 77}}, out[4];
+    epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev);
+    ev.data.u64 = 88;
+    epoll_ctl(ep, EPOLL_CTL_ADD, tfd, &ev);
+    check(epoll_wait(ep, out, 4, 0) == 0, "epoll_wait: nothing ready yet");
+    write(p[1], "e", 1);
+    int n = epoll_wait(ep, out, 4, 100);
+    check(n == 1 && out[0].data.u64 == 77 && (out[0].events & EPOLLIN), "epoll_wait: the pipe, with its data");
+    char c;
+    read(p[0], &c, 1);
+    its.it_value.tv_nsec = 20 * 1000000;
+    timerfd_settime(tfd, 0, &its, NULL);
+    n = epoll_wait(ep, out, 4, 1000);
+    check(n == 1 && out[0].data.u64 == 88, "epoll_wait wakes for a timerfd");
+    close(ep);
+    close(tfd);
+    close(efd);
+    close(p[0]);
+    close(p[1]);
+
+    int m = memfd_create("buffer", MFD_CLOEXEC);
+    check(m >= 0 && ftruncate(m, 3 * 4096) == 0, "memfd_create + ftruncate");
+    char* map = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0);
+    strcpy(map + 5000, "shared!");
+    pid_t pid = fork();
+    if (pid == 0) {
+        char* again = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0);
+        _exit(strcmp(again + 5000, "shared!") == 0 && (strcpy(again + 9000, "back"), 1) ? 0 : 1);
+    }
+    int status;
+    waitpid(pid, &status, 0);
+    struct stat st;
+    char text[8] = {0};
+    pread(m, text, 4, 9000);
+    check(WEXITSTATUS(status) == 0 && strcmp(map + 9000, "back") == 0 && strcmp(text, "back") == 0 && fstat(m, &st) == 0 &&
+              st.st_size == 3 * 4096,
+          "memfd: MAP_SHARED between processes, read() sees the same bytes");
+    close(m);
+}
+
 extern char** environ;
 
 static void processes(void) {
@@ -456,6 +518,7 @@ int main(int argc, char** argv) {
     processes();
     signals();
     unix_sockets();
+    event_objects();
     if (net) network();
     if (!quiet || failed) printf("linuxtest: %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
