@@ -19,6 +19,7 @@ public static unsafe class Rtc
 
     public static bool Valid => _valid;
 
+    [BootStep(BootPhase.Core, 5)]
     public static void Init()
     {
         DateTime a = default, b = default;

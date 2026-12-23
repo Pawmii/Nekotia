@@ -161,23 +161,24 @@ def main():
     check(caps.get("renameProvider") and caps.get("semanticTokensProvider"), "initialize: capabilities")
     s.notify("initialized", {})
 
-    kernel = "kernel/Kernel.neko"
+    kernel = "kernel/Boot/BootVolume.neko"
     ksrc = text(kernel)
     s.notify("textDocument/didOpen", {"textDocument": {"uri": uri(kernel), "languageId": "nekotia", "version": 1, "text": ksrc}})
 
     # hover on Log.Info: C# signature, XML summary, C++ name
-    h = s.request("textDocument/hover", {"textDocument": {"uri": uri(kernel)}, "position": pos_of(ksrc, "Log.Info(", 5)})
+    info_log = 'Log.Info("disk: /dev/vda was empty'
+    h = s.request("textDocument/hover", {"textDocument": {"uri": uri(kernel)}, "position": pos_of(ksrc, info_log, 5)})
     v = h["contents"]["value"] if h else ""
     check("Log.Info(string text)" in v and "::neko::log::info" in v, "hover: signature and the C++ name of a [Native] method", v[:200])
 
     # definition: the C# declaration and the C++ implementation
-    d = s.request("textDocument/definition", {"textDocument": {"uri": uri(kernel)}, "position": pos_of(ksrc, "Log.Info(", 5)})
+    d = s.request("textDocument/definition", {"textDocument": {"uri": uri(kernel)}, "position": pos_of(ksrc, info_log, 5)})
     files = [os.path.relpath(x["uri"][7:], ROOT) for x in d or []]
     check("sdk/Nekotia.Sdk/Hal/Log.cs" in files, "definition: the C# declaration", str(files))
     check(any(f.startswith("runtime/") for f in files), "definition: the C++ runtime function behind [Native]", str(files))
 
     # completion after `Log.`
-    edited = ksrc.replace("Log.Info(\"disk: /dev/vda was empty", "Log.\n            Log.Info(\"disk: /dev/vda was empty", 1)
+    edited = ksrc.replace(info_log, "Log.\n        " + info_log, 1)
     s.notify("textDocument/didChange", {"textDocument": {"uri": uri(kernel), "version": 2}, "contentChanges": [{"text": edited}]})
     c = s.request("textDocument/completion", {"textDocument": {"uri": uri(kernel)}, "position": pos_of(edited, "Log.\n", 4)})
     labels = {i["label"] for i in (c or {}).get("items", [])}
@@ -190,7 +191,7 @@ def main():
     check(diags == [], "diagnostics: cleared when the error is fixed")
 
     # nekoc's own diagnostics (the supported subset), not only Roslyn's
-    bad = ksrc.replace("static void StartNetwork()\n    {", "static void StartNetwork()\n    {\n        object boxed = 1;", 1)
+    bad = ksrc.replace("public static void Mount()\n    {", "public static void Mount()\n    {\n        object boxed = 1;", 1)
     s.notify("textDocument/didChange", {"textDocument": {"uri": uri(kernel), "version": 4}, "contentChanges": [{"text": bad}]})
     diags = s.diagnostics_for(uri(kernel), want=lambda d: any(x.get("source") == "nekoc" for x in d))
     check(diags is not None, "diagnostics: nekoc's subset checks (NEKOxxxx) in the editor", str(diags)[:200])
@@ -223,11 +224,11 @@ def main():
     check(len(edits) >= 2 and all(lines_src[e["range"]["start"]["line"]][e["range"]["start"]["character"]:e["range"]["end"]["character"]] == "i"
                                   for e in edits), ".neko: rename edits only the variable", str(edits)[:200])
 
-    # rename across files: a method declared in one file and called in another
-    p = pos_of(ksrc, "StartNetwork()", 2)
-    r = s.request("textDocument/rename", {"textDocument": {"uri": uri(kernel)}, "position": p, "newName": "BringUpNetwork"})
-    edits = (r or {}).get("changes", {}).get(uri(kernel), [])
-    check(len(edits) == ksrc.count("StartNetwork("), "rename: declaration and calls", str(edits)[:200])
+    # Rename a helper and its call site.
+    p = pos_of(ksrc, "void ReportMount(", len("void "))
+    r = s.request("textDocument/rename", {"textDocument": {"uri": uri(kernel)}, "position": p, "newName": "LogMount"})
+    edits = (r or {}).get("changes", {})
+    check(len(edits.get(uri(kernel), [])) == 2, "rename: declaration and calls", str(edits)[:200])
 
     # rename an SDK member used by the kernel and by user programs
     log = "sdk/Nekotia.Sdk/Hal/Log.cs"
@@ -242,7 +243,8 @@ def main():
     check("Dmesg" in names and "Run" in names, "outline: methods of a .neko class", str(names[:10]))
     ws = s.request("workspace/symbol", {"query": "StopBootCap"})
     check(any(x["name"] == "StopBootCapture" for x in ws or []), "workspace symbols")
-    sh = s.request("textDocument/signatureHelp", {"textDocument": {"uri": uri(kernel)}, "position": pos_of(ksrc, "Fat.Mount(dev, ", 15)})
+    mount_call = "Fat.Mount(deviceName, "
+    sh = s.request("textDocument/signatureHelp", {"textDocument": {"uri": uri(kernel)}, "position": pos_of(ksrc, mount_call, len(mount_call))})
     check(sh and sh["activeParameter"] == 1 and "Mount" in sh["signatures"][sh["activeSignature"]]["label"], "signature help: active parameter",
           str(sh)[:200])
 

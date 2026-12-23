@@ -69,6 +69,7 @@ sealed partial class CppEmitter
             FindEntry();
             FindIrqHandlers();
             FindSyscalls();
+            FindBootSteps();
         }
 
         var header = new CodeWriter();
@@ -267,7 +268,7 @@ sealed partial class CppEmitter
     void RejectKernelOnly()
     {
         foreach (var m in AllTypes().SelectMany(t => t.GetMembers().OfType<IMethodSymbol>()))
-            foreach (var name in new[] { "KernelEntry", "Irq", "Syscall" })
+            foreach (var name in new[] { "KernelEntry", "Irq", "Syscall", "BootStep" })
                 if (Symbols.Has(m, name))
                     _diag.Error("NEKO0004", $"[{name}] is kernel-only and cannot be used in a user program (\"target\": \"user\")", m.Locations.FirstOrDefault());
     }
@@ -693,6 +694,11 @@ sealed partial class CppEmitter
             {
                 case IMethodSymbol { MethodKind: MethodKind.Ordinary } m when Symbols.NativeName(m) is null:
                 {
+                    if (SymbolEqualityComparer.Default.Equals(m, _bootRunner))
+                    {
+                        EmitBootRunner(w);
+                        break;
+                    }
                     var impl = m.PartialImplementationPart ?? m;
                     if (impl.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is not BaseMethodDeclarationSyntax syntax)
                         continue;

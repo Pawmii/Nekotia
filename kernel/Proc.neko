@@ -18,6 +18,7 @@ namespace Nekotia.OS;
 
 public static unsafe class Proc
 {
+    [BootStep(BootPhase.Core, 20)]
     public static void Init()
     {
         Vfs.CreateDirectory("/proc");

@@ -34,6 +34,7 @@ public static unsafe class Mouse
     /// Enables the auxiliary port and its interrupt, resets the mouse to defaults and turns streaming on.
     /// Quietly does nothing without an i8042 or without a mouse on it (a few attempts: the controller
     /// sometimes still has bytes in flight from the firmware).
+    [BootStep(BootPhase.Input, 30)]
     public static void Init()
     {
         string why = null;

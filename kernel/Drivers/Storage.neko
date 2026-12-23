@@ -13,6 +13,7 @@ public static unsafe class Storage
     public static ulong Mounted, Unmounted;
 
     /// Mounts what was plugged in before the kernel got here, then follows hot plug.
+    [BootStep(BootPhase.Storage, 20)]
     public static void Init()
     {
         Vfs.CreateDirectory("/media");

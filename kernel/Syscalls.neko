@@ -28,6 +28,7 @@ public static unsafe class Syscalls
     static Mutex _reading;  // one program reads the keyboard at a time
 
     /// Hooks the keyboard up to reads of /dev/console (fd 0 of programs the kernel starts).
+    [BootStep(BootPhase.Console, 10)]
     public static void Init() => Vfs.SetConsoleReader(&ConsoleRead);
 
     /// Reads of /dev/console, cooked like a terminal: the program gets whole lines (with the final '\n') once

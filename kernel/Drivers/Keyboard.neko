@@ -47,6 +47,7 @@ public static unsafe class Keyboard
     public static ulong DroppedKeys => _dropped;
 
     /// Drains whatever the controller buffered before the driver was ready.
+    [BootStep(BootPhase.Input, 20)]
     public static void Init()
     {
         Usb.SetKeyboardSink(&Feed);   // USB keyboards arrive as the same scancodes

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""nekoc tests: tests/nekoc/*.cs|*.neko are compiled as small user programs.
+"""nekoc tests: tests/nekoc/*.cs|*.neko are compiled as small programs. Files ending in .kernel.cs target the kernel.
 
   - `// error NEKOxxxx` on a line: nekoc must report exactly that code on exactly that line
     (and nothing else in the file);
@@ -29,8 +29,15 @@ def run(name):
     path = os.path.join(ROOT, "tests/nekoc", name)
     work = os.path.join(ROOT, "build/nekoc-tests", os.path.splitext(name)[0])
     os.makedirs(work, exist_ok=True)
-    config = {"name": "t", "target": "user", "output": os.path.join(work, "gen"),
-              "sources": [os.path.join(ROOT, s) for s in SDK] + [path], "defines": ["NEKOTIA", "NEKOTIA_USER"]}
+    kernel = name.endswith(".kernel.cs")
+    sources = ["sdk/Nekotia.Sdk"] if kernel else SDK
+    config = {
+        "name": "t",
+        "target": "kernel" if kernel else "user",
+        "output": os.path.join(work, "gen"),
+        "sources": [os.path.join(ROOT, source) for source in sources] + [path],
+        "defines": ["NEKOTIA"] if kernel else ["NEKOTIA", "NEKOTIA_USER"],
+    }
     with open(os.path.join(work, "nekotia.json"), "w") as f:
         json.dump(config, f)
     expected = set()
