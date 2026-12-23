@@ -67,12 +67,12 @@ check(csFunction('Nekotia::OS::Kernel::MountDisk()::$_1::operator()() const') ==
     if (!launch.success) return finish(s);
     await waitEvent((e) => e.event === 'initialized');
 
-    const kernel = path.join(root, 'kernel/Kernel.cs');
-    const kline = lineOf('kernel/Kernel.cs', 'Log.Info($"disk: /dev/vda (FAT32) mounted');
+    const kernel = path.join(root, 'kernel/Kernel.neko');
+    const kline = lineOf('kernel/Kernel.neko', 'Log.Info($"disk: /dev/vda (FAT32) mounted');
     const shell = path.join(root, 'kernel/Shell/Shell.neko');
     const sline = lineOf('kernel/Shell/Shell.neko', 'Log.StopBootCapture();');
     const b1 = await request('setBreakpoints', { source: { path: kernel }, breakpoints: [{ line: kline }] });
-    check(b1.success && b1.body.breakpoints[0].verified, 'breakpoint in a .cs file is verified', JSON.stringify(b1.body || b1.message));
+    check(b1.success && b1.body.breakpoints[0].verified, 'breakpoint in Kernel.neko is verified', JSON.stringify(b1.body || b1.message));
     const b2 = await request('setBreakpoints', { source: { path: shell }, breakpoints: [{ line: sline }] });
     check(b2.success && b2.body.breakpoints[0].verified, 'breakpoint in a .neko file is verified', JSON.stringify(b2.body || b2.message));
     const fb = await request('setFunctionBreakpoints', { breakpoints: [{ name: 'Commands.Dmesg' }] });
@@ -82,12 +82,12 @@ check(csFunction('Nekotia::OS::Kernel::MountDisk()::$_1::operator()() const') ==
     await request('configurationDone', {});
 
     let st = await stopped(120000);
-    check(st.body.reason === 'breakpoint', 'stops at the .cs breakpoint', JSON.stringify(st.body));
+    check(st.body.reason === 'breakpoint', 'stops at the Kernel.neko breakpoint', JSON.stringify(st.body));
     const threads = await request('threads', {});
     check(threads.body.threads.length === 4 && threads.body.threads[0].name === 'CPU 0', 'threads are the 4 CPUs', JSON.stringify(threads.body));
     let stack = await request('stackTrace', { threadId: st.body.threadId });
     let top = stack.body.stackFrames[0];
-    check(top.name === 'Kernel.MountDisk' && top.source.path === kernel && top.line === kline, 'top frame: Kernel.MountDisk at the C# line', JSON.stringify(top));
+    check(top.name === 'Kernel.MountDisk' && top.source.path === kernel && top.line === kline, 'top frame: Kernel.MountDisk at the .neko line', JSON.stringify(top));
     check(stack.body.stackFrames.some((f) => f.name === 'Kernel.Start'), 'the stack reaches Kernel.Start', stack.body.stackFrames.map((f) => f.name).join(' < '));
 
     const scopes = await request('scopes', { frameId: top.id });

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for `nekoc lsp`: a scripted editor session over stdio against the real sources.
 
-Edits happen only in the server's memory (didOpen/didChange), never on disk.
+Source edits use editor overlays. File rename tests use a temporary project.
 Usage: tests/lsp/run.py [path/to/nekoc.dll]
 """
 import json
@@ -10,6 +10,8 @@ import subprocess
 import sys
 import threading
 import queue
+import tempfile
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 NEKOC = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "build/tools/nekoc/nekoc.dll")
@@ -115,16 +117,53 @@ def check(cond, name, detail=""):
         print(f"  FAIL  {name}" + (f"  — {detail}" if detail else ""))
 
 
+def test_file_rename():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "nekotia.json").write_text('{"sources":["src"]}')
+        (root / "src").mkdir()
+        old = root / "src/Kernel.cs"
+        new = old.with_suffix(".neko")
+        src = "public static class Kernel { public static void Run() {} }"
+        old.write_text(src)
+        s = Server()
+        s.request("initialize", {"rootUri": root.as_uri()})
+        s.notify("initialized", {})
+        s.notify("textDocument/didOpen", {"textDocument": {"uri": old.as_uri(), "version": 1, "text": src}})
+        # Ensure the server has loaded the original tree before the filesystem changes.
+        s.request("textDocument/documentSymbol", {"textDocument": {"uri": old.as_uri()}})
+        new.write_text(src)
+        # The editor can open the new path before the watcher fires and close the old one afterwards.
+        s.notify("textDocument/didOpen", {"textDocument": {"uri": new.as_uri(), "version": 1, "text": "\n" + src}})
+        target = {"textDocument": {"uri": new.as_uri()}, "position": {"line": 1, "character": src.index("Kernel")}}
+        check(bool(s.request("textDocument/hover", target)), "rename: new path is available before the watcher fires")
+        s.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": new.as_uri(), "type": 1}]})
+        # Simulate a slow move: diagnostics for two copies may already be visible before the delete.
+        duplicate = s.diagnostics_for(new.as_uri(), timeout=10, want=lambda ds: any(d["code"] == "CS0101" for d in ds))
+        old.unlink()
+        s.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": old.as_uri(), "type": 3}]})
+        s.notify("textDocument/didClose", {"textDocument": {"uri": old.as_uri()}})
+        cleared = s.diagnostics_for(new.as_uri(), timeout=10, want=lambda ds: not ds)
+        check(duplicate and cleared == [], "rename: stale duplicate class diagnostics are cleared")
+        defs = s.request("textDocument/definition", target)
+        check(len(defs or []) == 1 and defs[0]["uri"] == new.as_uri() and defs[0]["range"]["start"] == target["position"],
+              "rename: only the new declaration remains, with unsaved edits", str(defs))
+        s.request("shutdown", None)
+        s.notify("exit", None)
+        s.p.wait(timeout=10)
+
+
 def main():
+    test_file_rename()
     s = Server()
     init = s.request("initialize", {"processId": None, "rootUri": "file://" + ROOT, "capabilities": {}})
     caps = init["capabilities"]
     check(caps.get("renameProvider") and caps.get("semanticTokensProvider"), "initialize: capabilities")
     s.notify("initialized", {})
 
-    kernel = "kernel/Kernel.cs"
+    kernel = "kernel/Kernel.neko"
     ksrc = text(kernel)
-    s.notify("textDocument/didOpen", {"textDocument": {"uri": uri(kernel), "languageId": "csharp", "version": 1, "text": ksrc}})
+    s.notify("textDocument/didOpen", {"textDocument": {"uri": uri(kernel), "languageId": "nekotia", "version": 1, "text": ksrc}})
 
     # hover on Log.Info: C# signature, XML summary, C++ name
     h = s.request("textDocument/hover", {"textDocument": {"uri": uri(kernel)}, "position": pos_of(ksrc, "Log.Info(", 5)})

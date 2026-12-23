@@ -138,14 +138,6 @@ function debugKernel() {
 
 // ---------------------------------------------------------------- language server
 
-/** .cs files go to the server too unless the C# extension already serves them (setting: auto). */
-function serverTakesCsharp() {
-    const mode = config().get('languageServer.csharpFiles');
-    if (mode === 'always') return true;
-    if (mode === 'never') return false;
-    return !vscode.extensions.getExtension('ms-dotnettools.csharp');
-}
-
 function startLanguageServer() {
     const root = workspaceRoot();
     if (!root || !config().get('languageServer.enabled')) return false;
@@ -154,7 +146,10 @@ function startLanguageServer() {
         output.appendLine(`nekoc lsp: ${nekoc.dll} is not built yet — run \`make tools\`; the server starts by itself afterwards.`);
         return false;
     }
-    const csharp = serverTakesCsharp();
+    const mode = config().get('languageServer.csharpFiles');
+    // Keep unsaved .cs edits in sync even when the C# extension handles ordinary C# symbols.
+    const csharpDefinitionsOnly = mode === 'auto' && !!vscode.extensions.getExtension('ms-dotnettools.csharp');
+    const csharp = mode !== 'never' && !csharpDefinitionsOnly;
     const inRoot = (uri) => uri.scheme === 'file' && uri.fsPath.startsWith(root + path.sep) && !uri.fsPath.startsWith(path.join(root, 'build') + path.sep);
     lsp = new LspClient({
         command: nekoc.dotnet,
@@ -163,13 +158,16 @@ function startLanguageServer() {
         root,
         output,
         diagnostics: lspDiagnostics,
-        wantsDocument: (doc) => inRoot(doc.uri) && (doc.languageId === 'nekotia' || (csharp && doc.languageId === 'csharp')),
+        wantsDocument: (doc) => inRoot(doc.uri) && (doc.languageId === 'nekotia' || (mode !== 'never' && doc.languageId === 'csharp')),
         // With the C# extension, Roslyn's own errors in .cs files are already shown: keep only nekoc's.
         filterDiagnostic: (uri, d) => csharp || !uri.fsPath.endsWith('.cs') || d.source === 'nekoc',
     });
     const selector = [{ language: 'nekotia', scheme: 'file' }];
     if (csharp) selector.push({ language: 'csharp', scheme: 'file' });
-    lsp.start().then(() => lsp && lsp.register(selector)).catch((e) => output.appendLine(`nekoc lsp: ${e.message}`));
+    const client = lsp;
+    client.start().then(() => {
+        if (lsp === client) client.register(selector, csharpDefinitionsOnly);
+    }).catch((e) => output.appendLine(`nekoc lsp: ${e.message}`));
     diagnostics.clear();   // the CLI check's results are superseded
     return true;
 }
