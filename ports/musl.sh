@@ -2,7 +2,9 @@
 # musl 1.2.5, the C library of every Linux port; built with clang. Static by default; libc.so doubles as the
 # dynamic loader /lib/ld-musl-x86_64.so.1 for programs linked with `-dynamic` (wrapper flag) or -shared libraries.
 . "$(dirname "$0")/lib.sh"
-fetch https://musl.libc.org/releases/musl-1.2.5.tar.gz a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
+fetch https://musl.libc.org/releases/musl-1.2.5.tar.gz a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4 \
+    https://sources.buildroot.net/musl/musl-1.2.5.tar.gz \
+    https://sources.openwrt.org/musl-1.2.5.tar.gz
 unpack musl-1.2.5.tar.gz musl
 cd "$WORK/musl"
 CC=clang AR=llvm-ar RANLIB=llvm-ranlib CFLAGS="--target=x86_64-linux-musl -O2" \

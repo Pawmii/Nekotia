@@ -15,15 +15,24 @@ export PKG_CONFIG_LIBDIR="$SYSROOT/lib/pkgconfig" PKG_CONFIG_SYSROOT_DIR=
 HOSTTOOLS=$PORTS/host
 export PATH="$SYSROOT/bin:$HOSTTOOLS/bin:$PATH"
 
-# fetch URL SHA256 → $SRC/<file>
+# fetch URL SHA256 [MIRROR ...] → $SRC/<file>
 fetch() {
-    local url=$1 sum=$2 file=$SRC/$(basename "$1")
-    if [ ! -f "$file" ]; then
-        echo "ports: downloading $url"
-        curl -sSL --fail -o "$file.part" "$url"
-        mv "$file.part" "$file"
+    local primary=$1 sum=$2 file=$SRC/$(basename "$1") url
+    shift 2
+    if [ -f "$file" ] && echo "$sum  $file" | sha256sum -c --quiet -; then
+        return 0
     fi
-    echo "$sum  $file" | sha256sum -c --quiet - || { echo "ports: checksum mismatch for $file"; exit 1; }
+    for url in "$primary" "$@"; do
+        echo "ports: downloading $url"
+        if curl -fsSL --connect-timeout 10 -o "$file.part" "$url" &&
+           echo "$sum  $file.part" | sha256sum -c --quiet -; then
+            mv "$file.part" "$file"
+            return 0
+        fi
+        rm -f "$file.part"
+    done
+    echo "ports: could not download a verified copy of $primary" >&2
+    return 1
 }
 
 # unpack FILE DIR → a fresh $WORK/DIR
