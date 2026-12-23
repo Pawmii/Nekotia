@@ -6,9 +6,11 @@ Editor support for the [Nekotia](../../README.md) OS project.
 
 - **`.neko` language** — C# highlighting plus the Nekotia sugar: `asm { }` blocks with
   instruction/register highlighting, `defer`, `unless`, `loop`, `for T i in a..b`, `@entry` / `@packed` / `@native(...)` / `@irq(n)`.
+- **Go to Definition** with Ctrl+click (Cmd+click on macOS) or F12. In `kernel/Kernel.neko`, click
+  `Shell` or `Run` in `Shell.Run()` to open the class or method in `kernel/Shell/Shell.neko`.
+  For `[Native]` methods, the results also include the C++ implementation.
 - **Language server** (`nekoc lsp`, started automatically): completion, hover with XML docs, signature help,
-  go to definition — for `[Native]` methods also into the C++ runtime (F12 on `Mutex.Lock()` opens
-  `Mutex::lock()` in `sync.cpp`), find references and rename across the kernel, the SDK and user programs,
+  find references and rename across the kernel, the SDK and user programs,
   outline, workspace symbols, semantic highlighting (`[Native]` calls stand out), live diagnostics from Roslyn
   and from nekoc itself (`NEKO0xxx`: the supported C# subset) — all of it in `.neko` files too.
 - **"C++" lens** above every method: opens the C++ nekoc generated for it.
@@ -26,8 +28,8 @@ Editor support for the [Nekotia](../../README.md) OS project.
 ## Install
 
 ```sh
-make vscode-ext          # builds build/vscode-nekotia-<version>.vsix
-code --install-extension build/vscode-nekotia-0.3.0.vsix
+make tools vscode-ext    # builds nekoc and the extension
+code --install-extension build/vscode-nekotia-0.3.1.vsix
 ```
 
 Then reload the window (Ctrl+Shift+P → "Developer: Reload Window").
@@ -39,7 +41,7 @@ The language server is nekoc itself: `make tools`. After every `make tools` the 
 | Setting | Default | |
 |---|---|---|
 | `nekotia.languageServer.enabled` | `true` | run `nekoc lsp` |
-| `nekotia.languageServer.csharpFiles` | `auto` | serve `.cs` too: `auto` = only without the C# extension (nekoc's own errors are shown in `.cs` either way) |
+| `nekotia.languageServer.csharpFiles` | `auto` | With the C# extension, `auto` keeps jumps from `.cs` to `.neko` and nekoc diagnostics. Otherwise it enables all features in `.cs`. |
 | `nekotia.codeLens` | `true` | the "C++" lens |
 | `nekotia.debug.traceGdb` | `false` | log the debugger's gdb/MI traffic to the Nekotia output |
 | `nekotia.checkOnSave` | `true` | without the server: run `nekoc check` on save |

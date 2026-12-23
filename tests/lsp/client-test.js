@@ -7,6 +7,7 @@ const Module = require('module');
 
 const root = path.resolve(__dirname, '..', '..');
 const providers = {};
+const selectors = {};
 const diagnostics = new Map();
 
 class Range { constructor(a, b, c, d) { this.start = { line: a, character: b }; this.end = { line: c, character: d }; } }
@@ -39,7 +40,7 @@ const vscode = {
     languages: {},
 };
 for (const kind of ['CompletionItem', 'Hover', 'Definition', 'Reference', 'Rename', 'DocumentSymbol', 'SignatureHelp', 'DocumentSemanticTokens', 'CodeLens'])
-    vscode.languages[`register${kind}Provider`] = (sel, p) => { providers[kind] = p; return { dispose() {} }; };
+    vscode.languages[`register${kind}Provider`] = (sel, p) => { selectors[kind] = sel; providers[kind] = p; return { dispose() {} }; };
 vscode.languages.registerWorkspaceSymbolProvider = (p) => { providers.WorkspaceSymbol = p; return { dispose() {} }; };
 
 const load = Module._load;
@@ -69,7 +70,9 @@ function check(cond, name, detail) {
         wantsDocument: () => true, filterDiagnostic: () => true,
     });
     await client.start();
-    client.register([{ language: 'nekotia' }]);
+    client.register([{ language: 'nekotia' }], true); // auto with the C# extension installed
+    const matchesCs = (s) => s.language === 'csharp' && s.scheme === 'file';
+    check(selectors.Definition.some(matchesCs) && !selectors.Hover.some(matchesCs), 'auto adds only definition support for C#');
     const neko = doc('kernel/Shell/Commands.neko', 'nekotia');
     client.didOpen(neko);
 
@@ -79,6 +82,25 @@ function check(cond, name, detail) {
     const defs = await providers.Definition.provideDefinition(neko, pos(neko.text, 'Log.Read(', 5));
     check(defs.length >= 2 && defs.every((d) => d.uri instanceof Uri && d.range instanceof Range)
         && defs.some((d) => d.uri.fsPath.endsWith('log.cpp')), 'definition → Locations, C# and C++');
+
+    const caller = doc('sdk/Nekotia.Sdk/Hal/Log.cs', 'csharp');
+    const shell = doc('kernel/Shell/Shell.neko', 'nekotia');
+    client.didOpen(caller);
+    const edited = caller.text + '\nstatic class Caller { static void Start() { Nekotia.OS.Shell.Run(); Log.StopBootCapture(); } }';
+    client.didChange({ document: { uri: caller.uri, version: 2, getText: () => edited } });
+    for (const [name, declaration] of [['Shell', 'class Shell'], ['Run', 'void Run']]) {
+        const click = pos(edited, 'Shell.Run()', 'Shell.Run()'.indexOf(name) + 1);
+        const targets = await providers.Definition.provideDefinition(caller, click);
+        const expected = pos(shell.text, declaration, declaration.indexOf(name));
+        const target = targets[0];
+        check(targets.length === 1 && target.uri.fsPath === shell.uri.fsPath
+            && target.range.start.line === expected.line && target.range.start.character === expected.character
+            && target.range.end.line === expected.line && target.range.end.character === expected.character + name.length,
+            `definition from edited .cs → exact ${name} declaration in .neko`);
+    }
+    const csOnly = await providers.Definition.provideDefinition(caller, pos(edited, 'Log.StopBootCapture()', 1));
+    check(csOnly.length === 0, 'auto leaves ordinary C# definitions to the C# extension');
+    client.didClose(caller);
 
     const items = await providers.CompletionItem.provideCompletionItems(neko, pos(neko.text, 'Log.Read(', 4), { onCancellationRequested() {} });
     check(items.some((i) => i.label === 'Read' && i.kind === 2), 'completion → CompletionItems with VS Code kinds (method = 2)');

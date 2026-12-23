@@ -1,6 +1,7 @@
 // UDP sockets: a port, and a queue of up to 8 received datagrams with their sender.
 using Nekotia;
 using Nekotia.Hal;
+using Nekotia.IO;
 using Nekotia.Mem;
 using Nekotia.Processes;
 using Nekotia.Threading;
@@ -186,10 +187,19 @@ public static unsafe class Udp
             Memory.Copy(d->Data, p + 8, (nuint)d->Length);
             s->Count++;
             s->Ready.Signal();
+            Vfs.Notify();
             return true;
         }
         NoListener++;
         return false;
+    }
+
+    /// A datagram is waiting (poll()).
+    public static bool HasData(int socket)
+    {
+        lock (Stack.Lock) {
+            return socket >= 0 && socket < Sockets && Table[socket].Used && Table[socket].Count > 0;
+        }
     }
 
     /// Closes every socket of process `pid` (when it exits).

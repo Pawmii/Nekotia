@@ -85,7 +85,7 @@ public sealed partial class LanguageServer
             {
                 var path = PathOf(p!["textDocument"]!["uri"]!);
                 _ws!.Close(path);
-                Touched(path);
+                Touched(path, refresh: true);
                 return null;
             }
             case "textDocument/didSave": return null;
@@ -93,8 +93,7 @@ public sealed partial class LanguageServer
                 foreach (var change in p!["changes"]!.AsArray())
                 {
                     var path = PathOf(change!["uri"]!);
-                    _ws!.FileChanged(path);
-                    Touched(path);
+                    Touched(path, refresh: true);
                 }
                 return null;
             case "textDocument/completion": return Completion(p!);
@@ -153,8 +152,14 @@ public sealed partial class LanguageServer
 
     // ---------------------------------------------------------------- diagnostics
 
-    void Touched(string path)
+    void Touched(string path, bool refresh = false)
     {
+        if (refresh)
+        {
+            // A deletion removes the path from Files, but its former projects still need diagnostics.
+            _dirty.UnionWith(_ws!.LoadedProjects.Where(p => p.Files.Contains(path)));
+            _ws.FileChanged(path);
+        }
         foreach (var p in _ws!.LoadedProjects)
             if (p.Files.Contains(path))
                 _dirty.Add(p);

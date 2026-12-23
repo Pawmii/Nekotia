@@ -19,7 +19,7 @@ public static unsafe class Kernel
         IntegrationTests = arguments.Test;
 
         InitializeCoreServices();
-        RunRequestedTests();
+        RunSelfTests(arguments.SkipSelfTests);
         InitializeInteractiveServices();
         BootSession.Run(arguments);
     }
@@ -33,16 +33,16 @@ public static unsafe class Kernel
         BootServices.Run(BootPhase.Core);
     }
 
-    static void RunRequestedTests()
+    static void RunSelfTests(bool skipSelfTests)
     {
         if (IntegrationTests)
         {
             int failures = SelfTest.Run(true);
             Power.TestExit(failures == 0 ? (byte)0 : (byte)1);
         }
-
-        if (Info->Hosted)
+        else if (!skipSelfTests)
         {
+            Splash.Step("Self tests", 70);
             SelfTest.Run(false);
         }
     }
@@ -52,7 +52,7 @@ public static unsafe class Kernel
         Splash.Step("Disks", 86);
         BootServices.Run(BootPhase.Storage);
 
-        Splash.Step("Keyboard, mouse and clock", 95);
+        Splash.Step("Keyboard and mouse", 95);
         BootSession.ShowMessageOfTheDay();
         BootServices.Run(BootPhase.Input);
     }

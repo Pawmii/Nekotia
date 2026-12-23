@@ -127,6 +127,7 @@ bool is_stack_guard(uint64_t) { return false; }
 Stats stats() { return Stats{}; }
 uint64_t* space_create() { return nullptr; }
 void space_destroy(uint64_t*) {}
+int64_t space_copy(uint64_t*, uint64_t*) { return -1; }
 bool space_map(uint64_t*, uint64_t, uint64_t, PageFlags) { return false; }
 void space_add_flags(uint64_t*, uint64_t, PageFlags) {}
 uint64_t space_translate(uint64_t*, uint64_t) { return ~0ull; }
@@ -175,6 +176,8 @@ void enable_smep_smap() {}
 bool smep_enabled() { return false; }
 bool smap_enabled() { return false; }
 }  // namespace neko::arch
+
+extern "C" [[noreturn]] void neko_enter_user_frame(const void*) { neko::panic("user mode is not available in host mode"); }
 
 namespace {
 // Heap growth in host mode: extra malloc'd arenas (not adjacent, which the heap handles).

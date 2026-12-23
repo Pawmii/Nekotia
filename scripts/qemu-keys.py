@@ -11,6 +11,8 @@ session.txt, one command per line:
     shot out.ppm          screendump (PPM)
     mouse 640 400         move the pointer to a screen position (absolute: needs a tablet, e.g. virtio-tablet-pci)
     move 10 -5            move it relatively (PS/2 or USB mouse)
+    goto 640 400          put the pointer at a screen position with small relative steps (mouse_move goes to
+                          the PS/2 mouse, which loses big jumps): to the top-left corner first, then there
     click                 left button down and up (`click right`, `down`, `up` for dragging)
     hmp info …            any other monitor command
     quit                  stop QEMU (also done at the end)
@@ -38,9 +40,9 @@ def main():
         s.send((c + '\n').encode())
         time.sleep(0.06)
         try:
-            s.recv(65536)
+            return s.recv(65536).decode(errors='replace')
         except (BlockingIOError, socket.timeout):
-            pass
+            return ''
 
     def typ(text):
         for ch in text:
@@ -70,6 +72,14 @@ def main():
             cmd(f'mouse_move {arg}')
         elif op == 'move':
             cmd(f'mouse_move {arg}')
+        elif op == 'goto':
+            x, y = (int(v) for v in arg.split())
+            for _ in range(40):
+                cmd('mouse_move -100 -100')
+            while x > 0 or y > 0:
+                dx, dy = min(x, 50), min(y, 50)
+                cmd(f'mouse_move {dx} {dy}')
+                x, y = x - dx, y - dy
         elif op in ('click', 'down', 'up'):
             mask = {'left': 1, 'right': 2, 'middle': 4}[arg or 'left']
             if op in ('click', 'down'):
@@ -79,7 +89,7 @@ def main():
             if op in ('click', 'up'):
                 cmd('mouse_button 0')
         elif op == 'hmp':
-            cmd(arg)
+            print(cmd(arg), flush=True)  # the monitor's answer (info mice, info status…)
         elif op == 'quit':
             break
     cmd('quit')

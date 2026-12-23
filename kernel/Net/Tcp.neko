@@ -22,6 +22,7 @@
 // sleep with the lock released; every state change wakes them (Notify) and they look again.
 using Nekotia;
 using Nekotia.Hal;
+using Nekotia.IO;
 using Nekotia.Mem;
 using Nekotia.Processes;
 using Nekotia.Threading;
@@ -127,6 +128,36 @@ public static unsafe class Tcp
         while (c->Waiters > 0) {
             c->Waiters--;
             c->Event.Signal();
+        }
+        Vfs.Notify();   // poll() on a socket looks again
+    }
+
+    /// For poll(): 1 readable (data, the peer's FIN, a reset, a connection to accept), 2 room to send, 4 gone.
+    public static uint Readiness(int h)
+    {
+        lock (Stack.Lock) {
+            TcpConnection* c = Get(h);
+            if (c == null)
+                return 4;
+            uint r = 0;
+            if (c->State == TcpState.Listen) {
+                for int i in 0..Connections {
+                    TcpConnection* x = &Table[i];
+                    if (x->Used && x->Parent == h && !x->Accepted && x->State != TcpState.SynReceived)
+                        r |= 1;
+                }
+                return r;
+            }
+            bool receiving = c->State == TcpState.Established || c->State == TcpState.FinWait1 || c->State == TcpState.FinWait2
+                             || c->State == TcpState.SynReceived || c->State == TcpState.SynSent;
+            if (c->ReceiveCount > 0 || c->Reset || !receiving)
+                r |= 1;
+            bool sending = c->State == TcpState.Established || c->State == TcpState.CloseWait;
+            if (sending && !c->FinQueued && c->SendCount < BufferSize)
+                r |= 2;
+            if (c->Reset || (!receiving && !sending))
+                r |= 4;
+            return r;
         }
     }
 

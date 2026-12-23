@@ -59,6 +59,7 @@ struct Thread {
     Priority base_priority;   // `priority` may be raised above it while it holds a mutex others wait for
     uint32_t mutexes_held;
     uint64_t fs_base;     // user programs: their thread-local block (set_tls)
+    uint64_t clear_tid;   // Linux programs: set_tid_address — zeroed and futex-woken when the thread ends
     // A Blocked thread with a deadline (block_until): also on the timed list, woken by the timer if nobody else does.
     uint64_t deadline;
     Thread* timed_next;

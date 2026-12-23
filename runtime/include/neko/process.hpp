@@ -142,11 +142,15 @@ constexpr int64_t kExitInterrupted = 130;  // Ctrl+C
 constexpr int64_t kExitKilled = 137;       // kill
 constexpr int64_t kExitBrokenPipe = 141;   // wrote to a pipe without readers (like SIGPIPE)
 constexpr uint32_t kMaxThreads = 64;       // per process
-constexpr uint32_t kMaxFiles = 32;         // open file descriptors per process
+constexpr uint32_t kMaxFiles = 64;         // open file descriptors per process
 
 constexpr uint64_t kUserImageBase = 0x400000;
+constexpr uint64_t kLinuxImageMin = 0x10000;        // Linux binaries: lld puts them at 0x200000
+constexpr uint64_t kLinuxPieBase = 0x40000000;      // where a (static-)pie Linux binary is loaded
+constexpr uint64_t kLinuxInterpBase = 0x00007e0000000000ull;  // the dynamic loader (PT_INTERP), up to 1 GiB
+constexpr uint64_t kLinuxBrkMax = 1ull << 30;       // brk heap size limit
 constexpr uint64_t kUserAllocBase = 0x0000100000000000ull;
-constexpr uint64_t kUserAllocLimit = 0x0000100000000000ull + (256ull << 20);  // 256 MiB per process
+constexpr uint64_t kUserAllocLimit = 0x0000100000000000ull + (1ull << 30);  // 1 GiB per process (reserved, demand paged)
 constexpr uint64_t kUserMapBase = 0x0000200000000000ull;              // mmap()ed objects
 constexpr uint64_t kUserMapLimit = kUserMapBase + (64ull << 30);
 constexpr uint32_t kMaxMappings = 32;      // per process
@@ -185,6 +189,17 @@ struct Process {
     vfs::Node* cwd;      // working directory
     sync::Semaphore exited;  // signalled once the address space is gone
     Process* next;
+    // Linux programs (core/linux.cpp): static musl/glibc binaries without Nekotia's ELF note.
+    bool linux_abi;
+    uint64_t brk_start, brk_end;  // brk() heap: [brk_start, brk_end) is reserved (demand paged)
+    uint8_t fd_flags[kMaxFiles];  // per fd: 1 O_NONBLOCK, 2 FD_CLOEXEC
+    uint32_t dir_index[kMaxFiles];  // getdents position per fd
+    struct LinuxSocket { uint8_t kind; uint8_t connected; uint16_t port; uint32_t ip; } sockets[kMaxFiles];
+    uint64_t linux_actions[kMaxSignal + 1][4];  // sigaction as the program set it: handler, flags, restorer, mask
+    uint32_t umask;
+    char exe[64];        // path it was started from (/proc/self/exe)
+    sync::Semaphore child_event;   // a child exited (wait4 for any child)
+    sync::Semaphore* vfork_wake;   // vfork/posix_spawn: the parent sleeps on it until this child execs or exits
 };
 
 // ---- processes
@@ -279,6 +294,9 @@ bool smap_enabled();
 namespace neko::vmm {
 uint64_t* space_create();                       // new PML4 sharing the kernel half; nullptr when out of memory
 void space_destroy(uint64_t* pml4);             // frees every user page and table (must not be active anywhere)
+// fork(): every user page of `from` into the empty space `to` — own pages copied, shared ones (Shared) shared.
+// Own pages copied, or -1 when out of memory (`to` is then partly filled: destroy it).
+int64_t space_copy(uint64_t* from, uint64_t* to);
 bool space_map(uint64_t* pml4, uint64_t virt, uint64_t phys, PageFlags flags);  // user page; false if taken / OOM
 void space_add_flags(uint64_t* pml4, uint64_t virt, PageFlags flags);  // widen a mapped page (segments sharing a page)
 uint64_t space_unmap(uint64_t* pml4, uint64_t virt);          // the frame it had (not freed), or ~0

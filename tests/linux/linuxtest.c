@@ -1,0 +1,532 @@
+// linuxtest — a static Linux (musl) program that exercises Nekotia's Linux compatibility layer
+// (runtime/src/core/linux.cpp). Built by the Makefile with build/sysroot/bin/neko-cc; the kernel self test
+// runs it and expects exit code 0. Usage: linuxtest [net]   (net: also DNS + HTTP to example.com)
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/timerfd.h>
+#include <sys/wait.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/utsname.h>
+#include <time.h>
+#include <unistd.h>
+
+static int passed, failed, quiet;
+
+static void check(int ok, const char* what) {
+    if (ok) {
+        passed++;
+        if (!quiet) printf("  ok    %s\n", what);
+    } else {
+        failed++;
+        printf("  FAIL  %s (errno %d: %s)\n", what, errno, strerror(errno));
+    }
+}
+
+static int counter;
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void* worker(void* arg) {
+    for (int i = 0; i < 10000; i++) {
+        pthread_mutex_lock(&lock);
+        counter++;
+        pthread_mutex_unlock(&lock);
+    }
+    return (void*)((long)arg * 2);
+}
+
+static __thread int tls_value = 7;
+
+static void* tls_worker(void* arg) {
+    (void)arg;
+    tls_value = 99;  // its own copy
+    return (void*)(long)tls_value;
+}
+
+static void files(void) {
+    mkdir("/tmp/lx", 0755);
+    int fd = open("/tmp/lx/a.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check(fd >= 0, "open(O_CREAT)");
+    check(write(fd, "hello linux\n", 12) == 12, "write");
+    close(fd);
+    FILE* f = fopen("/tmp/lx/a.txt", "r");
+    char line[64] = {0};
+    check(f && fgets(line, sizeof line, f) && strcmp(line, "hello linux\n") == 0, "fopen + fgets read it back");
+    if (f) fclose(f);
+    struct stat st;
+    check(stat("/tmp/lx/a.txt", &st) == 0 && st.st_size == 12 && S_ISREG(st.st_mode), "stat: size and S_ISREG");
+    check(stat("/tmp/lx", &st) == 0 && S_ISDIR(st.st_mode), "stat: a directory");
+    check(stat("/nope", &st) == -1 && errno == ENOENT, "stat of a missing file: ENOENT");
+    DIR* d = opendir("/tmp/lx");
+    int found = 0;
+    struct dirent* e;
+    while (d && (e = readdir(d)))
+        if (strcmp(e->d_name, "a.txt") == 0 && e->d_type == DT_REG) found = 1;
+    if (d) closedir(d);
+    check(found, "opendir/readdir finds the file");
+    check(rename("/tmp/lx/a.txt", "/tmp/lx/b.txt") == 0 && access("/tmp/lx/b.txt", F_OK) == 0, "rename + access");
+    fd = open("/tmp/lx/b.txt", O_RDONLY);
+    char buf[5] = {0};
+    check(pread(fd, buf, 4, 6) == 4 && memcmp(buf, "linu", 4) == 0 && lseek(fd, 0, SEEK_CUR) == 0, "pread keeps the offset");
+    void* m = mmap(NULL, 12, PROT_READ, MAP_PRIVATE, fd, 0);
+    check(m != MAP_FAILED && memcmp(m, "hello", 5) == 0, "mmap of a file");
+    close(fd);
+    check(unlink("/tmp/lx/b.txt") == 0 && rmdir("/tmp/lx") == 0, "unlink + rmdir");
+    char cwd[128];
+    check(chdir("/etc") == 0 && getcwd(cwd, sizeof cwd) && strcmp(cwd, "/etc") == 0, "chdir + getcwd");
+    chdir("/");
+}
+
+static void memory(void) {
+    char* big = malloc(8 << 20);
+    check(big != NULL, "malloc 8 MiB");
+    if (big) {
+        memset(big, 0x5A, 8 << 20);
+        check(big[(8 << 20) - 1] == 0x5A, "touch all of it");
+        free(big);
+    }
+    void* small[1000];
+    for (int i = 0; i < 1000; i++) small[i] = malloc(16 + i);
+    for (int i = 0; i < 1000; i++) free(small[i]);
+    check(1, "1000 small allocations (brk heap)");
+    char* p = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(p != MAP_FAILED && p[12345] == 0, "anonymous mmap is zeroed");
+    if (p != MAP_FAILED) check(munmap(p, 1 << 20) == 0, "munmap");
+}
+
+static void threads(void) {
+    pthread_t t[4];
+    for (long i = 0; i < 4; i++) pthread_create(&t[i], NULL, worker, (void*)i);
+    long sum = 0;
+    for (int i = 0; i < 4; i++) {
+        void* r;
+        pthread_join(t[i], &r);
+        sum += (long)r;
+    }
+    check(counter == 40000 && sum == 12, "4 threads, a mutex, join with results");
+    pthread_t u;
+    void* r;
+    pthread_create(&u, NULL, tls_worker, NULL);
+    pthread_join(u, &r);
+    check((long)r == 99 && tls_value == 7, "thread-local storage per thread");
+}
+
+static void pipes_and_time(void) {
+    int p[2];
+    check(pipe(p) == 0, "pipe");
+    struct pollfd pf = {p[0], POLLIN, 0};
+    check(poll(&pf, 1, 0) == 0, "poll: an empty pipe is not readable");
+    write(p[1], "x", 1);
+    check(poll(&pf, 1, 100) == 1 && (pf.revents & POLLIN), "poll: readable after a write");
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    char c;
+    read(p[0], &c, 1);
+    check(read(p[0], &c, 1) == -1 && errno == EAGAIN, "non-blocking read: EAGAIN");
+    fd_set rs;
+    FD_ZERO(&rs);
+    FD_SET(p[0], &rs);
+    struct timeval tv = {0, 20000};
+    check(select(p[0] + 1, &rs, NULL, NULL, &tv) == 0, "select times out");
+    close(p[0]);
+    close(p[1]);
+
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    usleep(50000);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
+    check(ms >= 45 && ms < 500, "usleep(50 ms) and CLOCK_MONOTONIC");
+    time_t now = time(NULL);
+    check(now > 1700000000, "time(): the RTC date");
+    struct utsname u;
+    check(uname(&u) == 0 && strcmp(u.machine, "x86_64") == 0, "uname");
+    unsigned char rnd[32] = {0};
+    int fd = open("/dev/urandom", O_RDONLY);
+    check(fd >= 0 && read(fd, rnd, 32) == 32 && (rnd[0] | rnd[1] | rnd[2] | rnd[3]), "/dev/urandom");
+    close(fd);
+    check(isatty(1) == 1 || isatty(1) == 0, "isatty answers");
+}
+
+static volatile sig_atomic_t got_signal;
+static volatile double handler_math;
+
+static void on_usr1(int sig) {
+    got_signal = sig;
+    handler_math = 1.0;
+    for (int i = 0; i < 100; i++) handler_math = handler_math * 1.5 + 0.25;  // clobbers the FPU registers
+}
+
+struct interrupter {
+    int fd;
+    int write_after;
+};
+
+static void* interrupt_later(void* arg) {
+    struct interrupter* it = arg;
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &s, NULL);  // the main thread must be the one that takes it
+    usleep(50000);
+    kill(getpid(), SIGUSR1);
+    if (it->write_after) {
+        usleep(50000);
+        write(it->fd, "z", 1);
+    }
+    return NULL;
+}
+
+static void signals(void) {
+    struct sigaction sa = {0};
+    sa.sa_handler = on_usr1;
+    sigaction(SIGUSR1, &sa, NULL);
+    double before = 3.25;
+    got_signal = 0;
+    raise(SIGUSR1);
+    double after = before * 2;
+    check(got_signal == SIGUSR1 && handler_math > 1e10 && after == 6.5, "a signal handler runs; the FPU state survives it");
+
+    sigset_t s, old;
+    sigemptyset(&s);
+    sigaddset(&s, SIGUSR1);
+    got_signal = 0;
+    sigprocmask(SIG_BLOCK, &s, &old);
+    raise(SIGUSR1);
+    int blocked_ok = got_signal == 0;
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    check(blocked_ok && got_signal == SIGUSR1, "sigprocmask holds a signal back until it is unblocked");
+
+    int p[2];
+    pipe(p);
+    struct interrupter it = {p[1], 0};
+    pthread_t t;
+    pthread_create(&t, NULL, interrupt_later, &it);
+    char c;
+    errno = 0;
+    ssize_t n = read(p[0], &c, 1);
+    pthread_join(t, NULL);
+    check(n == -1 && errno == EINTR, "a blocking read cut short by a signal: EINTR");
+
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGUSR1, &sa, NULL);
+    it.write_after = 1;
+    got_signal = 0;
+    pthread_create(&t, NULL, interrupt_later, &it);
+    n = read(p[0], &c, 1);
+    pthread_join(t, NULL);
+    check(n == 1 && c == 'z' && got_signal == SIGUSR1, "SA_RESTART: the read goes on after the handler");
+    close(p[0]);
+    close(p[1]);
+
+    sa.sa_flags = SA_RESETHAND;
+    sigaction(SIGUSR1, &sa, NULL);
+    raise(SIGUSR1);
+    struct sigaction now;
+    sigaction(SIGUSR1, NULL, &now);
+    check(now.sa_handler == SIG_DFL, "SA_RESETHAND: back to the default after one signal");
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGTERM, SIG_IGN);
+        raise(SIGTERM);
+        _exit(9);
+    }
+    int status;
+    waitpid(pid, &status, 0);
+    check(WIFEXITED(status) && WEXITSTATUS(status) == 9, "SIG_IGN: an ignored signal does nothing");
+    pid = fork();
+    if (pid == 0) {
+        raise(SIGTERM);
+        _exit(9);
+    }
+    waitpid(pid, &status, 0);
+    check(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM, "the default action of SIGTERM ends the child (WTERMSIG)");
+}
+
+static int send_fd(int sock, int fd, const char* text) {
+    char control[CMSG_SPACE(sizeof(int))] = {0};
+    struct iovec io = {(void*)text, strlen(text)};
+    struct msghdr m = {0};
+    m.msg_iov = &io;
+    m.msg_iovlen = 1;
+    m.msg_control = control;
+    m.msg_controllen = sizeof control;
+    struct cmsghdr* c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &fd, sizeof(int));
+    return (int)sendmsg(sock, &m, 0);
+}
+
+static int receive_fd(int sock, char* text, size_t size) {
+    char control[CMSG_SPACE(sizeof(int))] = {0};
+    struct iovec io = {text, size};
+    struct msghdr m = {0};
+    m.msg_iov = &io;
+    m.msg_iovlen = 1;
+    m.msg_control = control;
+    m.msg_controllen = sizeof control;
+    ssize_t n = recvmsg(sock, &m, 0);
+    if (n <= 0) return -1;
+    text[n] = 0;
+    struct cmsghdr* c = CMSG_FIRSTHDR(&m);
+    if (!c || c->cmsg_type != SCM_RIGHTS) return -2;
+    int fd;
+    memcpy(&fd, CMSG_DATA(c), sizeof fd);
+    return fd;
+}
+
+static void unix_sockets(void) {
+    int sv[2];
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair(AF_UNIX, SOCK_STREAM)");
+    char buf[64] = {0};
+    check(write(sv[0], "ping", 4) == 4 && read(sv[1], buf, sizeof buf) == 4 && memcmp(buf, "ping", 4) == 0,
+          "AF_UNIX stream: bytes go across");
+    fcntl(sv[1], F_SETFL, O_NONBLOCK);
+    check(read(sv[1], buf, sizeof buf) == -1 && errno == EAGAIN, "non-blocking AF_UNIX read: EAGAIN");
+    struct pollfd pf = {sv[1], POLLIN, 0};
+    write(sv[0], "x", 1);
+    check(poll(&pf, 1, 100) == 1 && (pf.revents & POLLIN), "poll on an AF_UNIX socket");
+    read(sv[1], buf, 1);
+    close(sv[0]);
+    check(read(sv[1], buf, sizeof buf) == 0, "the peer closed: end of stream");
+    close(sv[1]);
+
+    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv);
+    write(sv[0], "one", 3);
+    write(sv[0], "two!", 4);
+    int a = (int)read(sv[1], buf, sizeof buf), b = (int)read(sv[1], buf, sizeof buf);
+    check(a == 3 && b == 4 && memcmp(buf, "two!", 4) == 0, "SOCK_SEQPACKET keeps message boundaries");
+    close(sv[0]);
+    close(sv[1]);
+
+    // A file descriptor through a socket to another process: the child writes into our pipe.
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    int p[2];
+    pipe(p);
+    pid_t pid = fork();
+    if (pid == 0) {
+        char t[32];
+        int fd = receive_fd(sv[1], t, sizeof t - 1);
+        if (fd < 0 || strcmp(t, "here") != 0) _exit(1);
+        write(fd, "via-fd", 6);
+        _exit(0);
+    }
+    send_fd(sv[0], p[1], "here");
+    close(p[1]);
+    memset(buf, 0, sizeof buf);
+    ssize_t n = read(p[0], buf, sizeof buf);
+    int status;
+    waitpid(pid, &status, 0);
+    check(n == 6 && strcmp(buf, "via-fd") == 0 && WEXITSTATUS(status) == 0, "SCM_RIGHTS: a pipe passed to a child");
+    close(p[0]);
+    close(sv[0]);
+    close(sv[1]);
+
+    // A named server and a client in another process: a path, then the abstract namespace.
+    for (int abstract = 0; abstract < 2; abstract++) {
+        struct sockaddr_un addr = {0};
+        addr.sun_family = AF_UNIX;
+        socklen_t len;
+        if (abstract) {
+            memcpy(addr.sun_path, "\0nekotest", 9);
+            len = offsetof(struct sockaddr_un, sun_path) + 9;
+        } else {
+            strcpy(addr.sun_path, "/tmp/test.sock");
+            len = sizeof addr;
+        }
+        int server = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        int ok = bind(server, (struct sockaddr*)&addr, len) == 0 && listen(server, 4) == 0;
+        pid = fork();
+        if (pid == 0) {
+            int c = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (connect(c, (struct sockaddr*)&addr, len) != 0) _exit(2);
+            write(c, "hello server", 12);
+            char r[8] = {0};
+            read(c, r, 2);
+            _exit(strcmp(r, "ok") == 0 ? 0 : 3);
+        }
+        int conn = accept(server, NULL, NULL);
+        memset(buf, 0, sizeof buf);
+        ssize_t got = read(conn, buf, 12);
+        struct ucred cred;
+        socklen_t cl = sizeof cred;
+        int cred_ok = getsockopt(conn, SOL_SOCKET, SO_PEERCRED, &cred, &cl) == 0 && cred.pid == pid;
+        write(conn, "ok", 2);
+        waitpid(pid, &status, 0);
+        check(ok && got == 12 && strcmp(buf, "hello server") == 0 && WEXITSTATUS(status) == 0 && cred_ok,
+              abstract ? "AF_UNIX abstract name: listen/accept/connect, SO_PEERCRED" : "AF_UNIX path: listen/accept/connect, SO_PEERCRED");
+        close(conn);
+        close(server);
+    }
+}
+
+static void event_objects(void) {
+    int efd = eventfd(0, EFD_NONBLOCK);
+    uint64_t v = 3;
+    check(write(efd, &v, 8) == 8 && write(efd, &v, 8) == 8 && read(efd, &v, 8) == 8 && v == 6, "eventfd: writes add up, a read takes all");
+    check(read(efd, &v, 8) == -1 && errno == EAGAIN, "eventfd: empty and non-blocking: EAGAIN");
+
+    int tfd = timerfd_create(CLOCK_MONOTONIC, 0);
+    struct itimerspec its = {{0, 0}, {0, 30 * 1000000}};
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    timerfd_settime(tfd, 0, &its, NULL);
+    check(read(tfd, &v, 8) == 8 && v == 1, "timerfd: one expiration");
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
+    check(ms >= 25 && ms < 300, "timerfd: after about 30 ms");
+
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    int p[2];
+    pipe(p);
+    struct epoll_event ev = {EPOLLIN, {.u64 = 77}}, out[4];
+    epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev);
+    ev.data.u64 = 88;
+    epoll_ctl(ep, EPOLL_CTL_ADD, tfd, &ev);
+    check(epoll_wait(ep, out, 4, 0) == 0, "epoll_wait: nothing ready yet");
+    write(p[1], "e", 1);
+    int n = epoll_wait(ep, out, 4, 100);
+    check(n == 1 && out[0].data.u64 == 77 && (out[0].events & EPOLLIN), "epoll_wait: the pipe, with its data");
+    char c;
+    read(p[0], &c, 1);
+    its.it_value.tv_nsec = 20 * 1000000;
+    timerfd_settime(tfd, 0, &its, NULL);
+    n = epoll_wait(ep, out, 4, 1000);
+    check(n == 1 && out[0].data.u64 == 88, "epoll_wait wakes for a timerfd");
+    close(ep);
+    close(tfd);
+    close(efd);
+    close(p[0]);
+    close(p[1]);
+
+    int m = memfd_create("buffer", MFD_CLOEXEC);
+    check(m >= 0 && ftruncate(m, 3 * 4096) == 0, "memfd_create + ftruncate");
+    char* map = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0);
+    strcpy(map + 5000, "shared!");
+    pid_t pid = fork();
+    if (pid == 0) {
+        char* again = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0);
+        _exit(strcmp(again + 5000, "shared!") == 0 && (strcpy(again + 9000, "back"), 1) ? 0 : 1);
+    }
+    int status;
+    waitpid(pid, &status, 0);
+    struct stat st;
+    char text[8] = {0};
+    pread(m, text, 4, 9000);
+    check(WEXITSTATUS(status) == 0 && strcmp(map + 9000, "back") == 0 && strcmp(text, "back") == 0 && fstat(m, &st) == 0 &&
+              st.st_size == 3 * 4096,
+          "memfd: MAP_SHARED between processes, read() sees the same bytes");
+    close(m);
+}
+
+extern char** environ;
+
+static void processes(void) {
+    int global = 5;
+    pid_t pid = fork();
+    if (pid == 0) {
+        global = 99;  // the parent must not see this
+        _exit(7);
+    }
+    int status = 0;
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 7 && global == 5,
+          "fork: the child's exit code, memory not shared");
+
+    int p[2];
+    pipe(p);
+    pid = fork();
+    if (pid == 0) {
+        close(p[0]);
+        write(p[1], "from child", 10);
+        _exit(0);
+    }
+    close(p[1]);
+    char buf[16] = {0};
+    check(read(p[0], buf, 10) == 10 && strcmp(buf, "from child") == 0, "fork: a pipe between parent and child");
+    close(p[0]);
+    waitpid(pid, &status, 0);
+
+    pid = fork();
+    if (pid == 0) {
+        char* args[] = {"/bin/linuxtest", "exit-with", "42", NULL};
+        execve("/bin/linuxtest", args, environ);
+        _exit(1);
+    }
+    check(waitpid(pid, &status, 0) == pid && WEXITSTATUS(status) == 42, "execve: a new program in the child, argv");
+
+    char* args[] = {"linuxtest", "exit-with", "3", NULL};
+    check(posix_spawn(&pid, "/bin/linuxtest", NULL, NULL, args, environ) == 0 && waitpid(pid, &status, 0) == pid &&
+              WEXITSTATUS(status) == 3,
+          "posix_spawn + waitpid");
+    check(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD, "waitpid with no children left: ECHILD");
+
+    if (access("/bin/dyntest", F_OK) == 0) {  // built with the dynamic musl (make ports)
+        char* dargs[] = {"dyntest", NULL};
+        check(posix_spawn(&pid, "/bin/dyntest", NULL, NULL, dargs, environ) == 0 && waitpid(pid, &status, 0) == pid &&
+                  WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "dynamic linking: ld-musl, a DT_NEEDED library with TLS, dlopen + dlsym");
+    }
+}
+
+static void network(void) {
+    struct addrinfo hints = {0}, *res = NULL;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    int e = getaddrinfo("example.com", "80", &hints, &res);
+    check(e == 0 && res, "getaddrinfo(example.com): DNS over UDP");
+    if (e) {
+        printf("        %s\n", gai_strerror(e));
+        return;
+    }
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    check(s >= 0 && connect(s, res->ai_addr, res->ai_addrlen) == 0, "TCP connect");
+    const char* req = "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n";
+    check(send(s, req, strlen(req), 0) == (ssize_t)strlen(req), "send");
+    char buf[512] = {0};
+    struct pollfd pf = {s, POLLIN, 0};
+    check(poll(&pf, 1, 5000) == 1, "poll: the answer arrives");
+    ssize_t n = recv(s, buf, sizeof buf - 1, 0);
+    check(n > 12 && strncmp(buf, "HTTP/1.", 7) == 0, "recv: an HTTP response");
+    close(s);
+    freeaddrinfo(res);
+}
+
+int main(int argc, char** argv) {
+    if (argc == 3 && strcmp(argv[1], "exit-with") == 0) return atoi(argv[2]);
+    int net = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "net") == 0) net = 1;
+        if (strcmp(argv[i], "-q") == 0) quiet = 1;
+    }
+    if (!quiet) printf("linuxtest: %s\n", argv[0]);
+    files();
+    memory();
+    threads();
+    pipes_and_time();
+    processes();
+    signals();
+    unix_sockets();
+    event_objects();
+    if (net) network();
+    if (!quiet || failed) printf("linuxtest: %d passed, %d failed\n", passed, failed);
+    return failed ? 1 : 0;
+}

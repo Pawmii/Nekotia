@@ -121,32 +121,30 @@ public sealed class Workspace
 
     public void SetText(string path, string text)
     {
-        _open[path] = text;
-        Update(path, text);
+        if (_open.TryAdd(path, text))
+            FileChanged(path);   // didOpen can arrive before the file creation notification
+        else
+        {
+            _open[path] = text;
+            Update(path, text);
+        }
     }
 
-    public void Close(string path)
-    {
-        _open.Remove(path);
-        if (File.Exists(path))
-            Update(path, File.ReadAllText(path));
-    }
+    public void Close(string path) => _open.Remove(path);
 
-    /// <summary>A file changed on disk (saved elsewhere, created, deleted): reread unless the editor owns it.</summary>
+    /// <summary>Reconcile project membership with disk, keeping any unsaved editor text.</summary>
     public void FileChanged(string path)
     {
-        if (_open.ContainsKey(path))
-            return;
         bool exists = File.Exists(path);
+        _open.TryGetValue(path, out var text);
         foreach (var p in _projects)
         {
-            bool belongs = exists && BelongsTo(p, path);
-            if (belongs && !p.Files.Contains(path))
+            if (exists && !p.Files.Contains(path) && BelongsTo(p, path))
             {
                 p.Files.Add(path);
                 if (p.Loaded)
                 {
-                    var doc = Document.Create(path, File.ReadAllText(path), Driver.ParseOptions(p.Config));
+                    var doc = Document.Create(path, text ??= File.ReadAllText(path), Driver.ParseOptions(p.Config));
                     p.Documents[path] = doc;
                     p.Compilation = p.Compilation!.AddSyntaxTrees(doc.Tree);
                     p.Version++;
@@ -158,8 +156,8 @@ public sealed class Workspace
                 p.Version++;
             }
         }
-        if (exists)
-            Update(path, File.ReadAllText(path));
+        if (exists && _projects.Any(p => p.Loaded && p.Files.Contains(path)))
+            Update(path, text ?? File.ReadAllText(path));
     }
 
     static bool BelongsTo(Project p, string path)

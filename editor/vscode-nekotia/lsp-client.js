@@ -1,6 +1,6 @@
 // A small Language Server Protocol client for `nekoc lsp` — plain JavaScript, no npm packages.
 //
-// It starts the server, keeps it in sync with the open .neko (and, without the C# extension, .cs) files,
+// It starts the server, keeps it in sync with the open .neko and .cs files,
 // forwards file changes, and registers VS Code providers that turn LSP requests and answers into
 // VS Code objects: completion, hover, go to definition (into the C++ runtime for [Native]), references,
 // rename, outline, workspace symbols, signature help, semantic highlighting and "C++" code lenses.
@@ -170,7 +170,8 @@ class LspClient {
 
     // ------------------------------------------------------------ providers
 
-    register(selector) {
+    register(selector, csharpDefinitionsOnly = false) {
+        const definitionSelector = csharpDefinitionsOnly ? [...selector, { language: 'csharp', scheme: 'file' }] : selector;
         const at = (doc, pos) => ({ textDocument: { uri: doc.uri.toString() }, position: { line: pos.line, character: pos.character } });
         const docOnly = (doc) => ({ textDocument: { uri: doc.uri.toString() } });
         const safe = (f) => async (...a) => {
@@ -203,8 +204,14 @@ class LspClient {
                     return new vscode.Hover(new vscode.MarkdownString(r.contents.value), r.range && range(r.range));
                 }),
             }),
-            L.registerDefinitionProvider(selector, {
-                provideDefinition: safe(async (doc, pos, token) => locations(await this.request('textDocument/definition', at(doc, pos), token))),
+            L.registerDefinitionProvider(definitionSelector, {
+                provideDefinition: safe(async (doc, pos, token) => {
+                    if (!this.wantsDocument(doc)) return undefined;
+                    const defs = locations(await this.request('textDocument/definition', at(doc, pos), token));
+                    // The C# extension already supplies .cs declarations, but may only see generated .neko.g.cs.
+                    return csharpDefinitionsOnly && doc.languageId === 'csharp'
+                        ? defs.filter((d) => d.uri.fsPath.endsWith('.neko')) : defs;
+                }),
             }),
             L.registerReferenceProvider(selector, {
                 provideReferences: safe(async (doc, pos, ctx, token) => locations(await this.request('textDocument/references',

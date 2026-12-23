@@ -2,7 +2,7 @@
   "name": "vscode-nekotia",
   "displayName": "Nekotia",
   "description": "Nekotia OS tooling: .neko syntax (C# + kernel sugar), nekoc diagnostics, build / QEMU commands, jump to generated C++.",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "publisher": "nekotia",
   "license": "MIT",
   "engines": {
@@ -239,7 +239,7 @@
           ],
           "default": "auto",
           "enumDescriptions": [
-            "Serve .cs files only when the C# extension is not installed (nekoc's own diagnostics are shown either way)",
+            "With the C# extension installed, provide navigation from .cs to .neko and nekoc diagnostics. Otherwise provide all features in .cs files.",
             "Always serve .cs files too (features may be duplicated with the C# extension)",
             "Only .neko files"
           ],

@@ -83,6 +83,7 @@ HOST_FLAGS := $(COMMON_FLAGS) -O1 -DNEKO_HOSTED=1 $(HOST_SAN)
 KERNEL_OBJS := $(patsubst %,$(BUILD)/kernel/%.o,$(KERNEL_SRCS) $(KERNEL_ASM)) $(BUILD)/kernel/gen.o
 HOST_OBJS   := $(patsubst %,$(BUILD)/host/%.o,$(HOST_SRCS) $(CORE_ASM)) $(BUILD)/host/gen.o
 
+.PHONY: ports ports-all
 .PHONY: all kernel gen check test-nekoc test-lsp test-debug host run-host iso run run-uefi run-desktop debug test doctor tools clean vscode-ext user initrd
 
 all: kernel
@@ -190,6 +191,47 @@ $(BUILD)/user/bin/$(1): $(BUILD)/user/$(1)/gen.o $(USER_RT_OBJS) runtime/user/li
 endef
 $(foreach p,$(USER_PROGRAMS),$(eval $(call user-program,$(p))))
 
+# ---------------------------------------------------------------- Linux programs
+#
+# Static Linux binaries run through the kernel's Linux layer (runtime/src/core/linux.cpp). They need the musl
+# toolchain from `make ports` (ports/musl.sh → build/sysroot); without it they are simply left out.
+
+NEKO_CC       := build/sysroot/bin/neko-cc
+LINUX_TESTS   := $(patsubst tests/linux/%.c,%,$(wildcard tests/linux/*.c))
+LINUX_BINS    := $(if $(wildcard $(NEKO_CC)),$(patsubst %,$(BUILD)/linux/%,$(LINUX_TESTS)) $(BUILD)/linux/dyntest,)
+# Dynamic linking: the loader (musl's libc.so) and the test library go to /lib.
+LINUX_LIBS    := $(if $(wildcard build/sysroot/lib/libc.so),$(BUILD)/linux/lib/ld-musl-x86_64.so.1 $(BUILD)/linux/lib/libnekodyn.so,)
+
+# Ported programs from build/sysroot/bin that go into /bin, and the CA bundle for HTTPS.
+PORT_PROGRAMS := curl netsurf busybox
+PORT_BINS     := $(wildcard $(patsubst %,build/sysroot/bin/%,$(PORT_PROGRAMS)))
+PORT_CERTS    := $(wildcard build/sysroot/share/ssl/cert.pem)
+PORT_NETSURF_RES := $(wildcard build/sysroot/share/netsurf)
+
+ports:
+	ports/musl.sh
+
+ports-all:
+	ports/busybox.sh
+	ports/curl.sh
+	ports/netsurf.sh
+
+$(BUILD)/linux/lib/ld-musl-x86_64.so.1: build/sysroot/lib/libc.so
+	@mkdir -p $(dir $@)
+	llvm-strip -o $@ $<
+
+$(BUILD)/linux/lib/libnekodyn.so: tests/linux/dynamic/nekodyn.c $(wildcard $(NEKO_CC))
+	@mkdir -p $(dir $@)
+	$(NEKO_CC) -O2 -fPIC -shared $< -o $@
+
+$(BUILD)/linux/dyntest: tests/linux/dynamic/dyntest.c $(BUILD)/linux/lib/libnekodyn.so
+	$(NEKO_CC) -O2 -dynamic $< -o $@ -L$(BUILD)/linux/lib -lnekodyn
+
+$(BUILD)/linux/%: tests/linux/%.c $(wildcard $(NEKO_CC))
+	@mkdir -p $(dir $@)
+	$(NEKO_CC) -O2 -Wall $< -o $@ -lpthread
+	llvm-strip $@
+
 # ---------------------------------------------------------------- initrd
 #
 # A ustar archive, loaded by Limine as a module (boot/limine.conf) and unpacked into the VFS at boot:
@@ -199,12 +241,17 @@ INITRD_FILES := $(shell find initrd -type f 2>/dev/null)
 
 initrd: $(BUILD)/initrd.tar
 
-$(BUILD)/initrd.tar: $(USER_BINS) $(INITRD_FILES) $(FONT)
+$(BUILD)/initrd.tar: $(USER_BINS) $(LINUX_BINS) $(LINUX_LIBS) $(PORT_BINS) $(PORT_CERTS) $(INITRD_FILES) $(FONT)
 	rm -rf $(BUILD)/initrd_root
 	mkdir -p $(BUILD)/initrd_root/bin
 	$(if $(INITRD_FILES),cp -r initrd/. $(BUILD)/initrd_root/)
 	mkdir -p $(BUILD)/initrd_root/usr/share/fonts && cp $(FONT) $(BUILD)/initrd_root/usr/share/fonts/
 	$(if $(USER_BINS),cp $(USER_BINS) $(BUILD)/initrd_root/bin/)
+	$(if $(LINUX_BINS),cp $(LINUX_BINS) $(BUILD)/initrd_root/bin/)
+	$(if $(LINUX_LIBS),mkdir -p $(BUILD)/initrd_root/lib && cp $(LINUX_LIBS) $(BUILD)/initrd_root/lib/)
+	$(foreach b,$(PORT_BINS),llvm-strip -o $(BUILD)/initrd_root/bin/$(notdir $(b)) $(b);)
+	$(if $(PORT_CERTS),mkdir -p $(BUILD)/initrd_root/etc/ssl && cp $(PORT_CERTS) $(BUILD)/initrd_root/etc/ssl/cert.pem)
+	$(if $(PORT_NETSURF_RES),mkdir -p $(BUILD)/initrd_root/usr/share && cp -r $(PORT_NETSURF_RES) $(BUILD)/initrd_root/usr/share/netsurf)
 	tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf $@ -C $(BUILD)/initrd_root .
 	@echo "initrd: $@ ($$(du -h $@ | cut -f1), $$(tar -tf $@ | wc -l) entries)"
 
@@ -354,4 +401,4 @@ vscode-ext:
 clean:
 	rm -rf $(BUILD)
 
--include $(shell find $(BUILD) -name '*.d' 2>/dev/null)
+-include $(shell find $(BUILD) -path $(BUILD)/ports -prune -o -path $(BUILD)/sysroot -prune -o -name '*.d' -type f -print 2>/dev/null)

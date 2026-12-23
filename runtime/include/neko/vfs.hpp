@@ -108,7 +108,8 @@ int64_t pipe(File*& read_end, File*& write_end);
 // must not block (it may run while a process is being torn down).
 using SocketIo = int64_t (*)(void* context, uint8_t* buffer, uint64_t length);
 using SocketClose = void (*)(void* context);
-void set_socket_callbacks(SocketIo read, SocketIo write, SocketClose close);
+using SocketPoll = uint32_t (*)(void* context);  // kPollIn | kPollOut | kPollHup ready now
+void set_socket_callbacks(SocketIo read, SocketIo write, SocketClose close, SocketPoll poll);
 File* open_socket(void* context);   // read + write; nullptr when out of memory
 void* socket_context(File* f);      // the context of a socket file, nullptr for anything else
 void close(File* f);

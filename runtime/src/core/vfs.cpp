@@ -826,6 +826,7 @@ const DeviceOps kNoOps = {};
 
 SocketIo g_socket_read = nullptr, g_socket_write = nullptr;
 SocketClose g_socket_close = nullptr;
+SocketPoll g_socket_poll = nullptr;
 
 int64_t socket_read(void* context, uint64_t, void* buffer, uint64_t length) {
     return g_socket_read ? g_socket_read(context, static_cast<uint8_t*>(buffer), length) : kErrNotSupported;
@@ -836,15 +837,17 @@ int64_t socket_write(void* context, uint64_t, const void* buffer, uint64_t lengt
 void socket_close(void* context, uint32_t) {
     if (g_socket_close) g_socket_close(context);
 }
+uint32_t socket_poll(void* context, uint32_t) { return g_socket_poll ? g_socket_poll(context) : kPollIn | kPollOut; }
 
-const DeviceOps kSocketOps = {socket_read, socket_write, nullptr, socket_close, nullptr, nullptr, nullptr, nullptr, nullptr};
+const DeviceOps kSocketOps = {socket_read, socket_write, nullptr, socket_close, nullptr, nullptr, socket_poll, nullptr, nullptr};
 
 }  // namespace
 
-void set_socket_callbacks(SocketIo read, SocketIo write, SocketClose close) {
+void set_socket_callbacks(SocketIo read, SocketIo write, SocketClose close, SocketPoll poll) {
     g_socket_read = read;
     g_socket_write = write;
     g_socket_close = close;
+    g_socket_poll = poll;
 }
 
 File* open_socket(void* context) {

@@ -15,13 +15,16 @@
 //   wait   — the parent collects the exit code and the Process record is freed
 #include <neko/ipc.hpp>
 #include <neko/process.hpp>
+#include <neko/linux.hpp>
 #include <neko/runtime.hpp>
 #include <neko/vfs.hpp>
+
+#include "process_internal.hpp"
 
 extern "C" uint64_t neko_user_copy(void* dst, const void* src, uint64_t length);  // syscall.S: 0 or -1 on #PF
 
 namespace neko::proc {
-namespace {
+namespace detail {
 
 // ---------------------------------------------------------------- process table
 
@@ -77,25 +80,81 @@ constexpr uint64_t kPage = pmm::kPageSize;
 
 bool add_overflows(uint64_t a, uint64_t b) { return a + b < a; }
 
+constexpr uint32_t kPtInterp = 3, kPtNote = 4, kPtPhdr = 6;
+constexpr uint64_t kMaxProgramSize = 64ull << 20;
+
+// What the loader learnt about an executable.
+struct ElfInfo {
+    bool linux_abi;      // no Nekotia note: a Linux program (core/linux.cpp)
+    uint64_t bias;       // added to every address (static-pie)
+    uint64_t entry;      // with the bias
+    uint64_t phdr;       // address of the program headers in memory (AT_PHDR), 0 if not loaded
+    uint16_t phnum;
+    uint64_t image_end;  // end of the highest segment (the brk heap starts above)
+    char interp[64];     // PT_INTERP: the dynamic loader to run first ("" = none)
+    uint64_t interp_base;  // where it was loaded (AT_BASE)
+};
+
+// Nekotia programs carry a note "Nekotia" (runtime/user/crt0.S). Old ones have nothing but PT_LOADs.
+bool native_program(const uint8_t* data, const ElfHeader* h, const ProgramHeader* ph, uint64_t size) {
+    bool only_loads = true;
+    for (uint16_t i = 0; i < h->phnum; ++i) {
+        const ProgramHeader& p = ph[i];
+        if (p.type != kPtLoad) only_loads = false;
+        if (p.type != kPtNote || p.filesz < 20 || p.offset + p.filesz > size) continue;
+        for (uint64_t at = p.offset; at + 12 <= p.offset + p.filesz;) {
+            uint32_t namesz, descsz;
+            mem::copy(&namesz, data + at, 4);
+            mem::copy(&descsz, data + at + 4, 4);
+            if (namesz == 8 && at + 12 + 8 <= size && mem::compare(data + at + 12, "Nekotia", 8) == 0) return true;
+            at += 12 + mem::align_up(namesz, 4) + mem::align_up(descsz, 4);
+        }
+    }
+    return only_loads;
+}
+
 // Checks everything the loader relies on, so loading itself cannot fail on a bad file.
-bool valid_elf(const uint8_t* data, uint64_t size) {
+bool valid_elf(const uint8_t* data, uint64_t size, ElfInfo& info, bool interpreter = false) {
     if (size < sizeof(ElfHeader)) return false;
     auto* h = reinterpret_cast<const ElfHeader*>(data);
     if (h->ident[0] != 0x7F || h->ident[1] != 'E' || h->ident[2] != 'L' || h->ident[3] != 'F') return false;
     if (h->ident[4] != 2 || h->ident[5] != 1) return false;  // 64-bit, little endian
-    if (h->type != 2 || h->machine != 62) return false;      // ET_EXEC, x86_64 (static, not PIE)
+    if ((h->type != 2 && h->type != 3) || h->machine != 62) return false;  // ET_EXEC or ET_DYN, x86_64
     if (h->phentsize != sizeof(ProgramHeader) || h->phnum == 0 || h->phnum > 64) return false;
     if (h->phoff > size || h->phoff + uint64_t(h->phnum) * sizeof(ProgramHeader) > size) return false;
-
-    bool entry_ok = false;
     auto* ph = reinterpret_cast<const ProgramHeader*>(data + h->phoff);
+
+    info = {};
+    info.linux_abi = !native_program(data, h, ph, size);
+    if (h->type == 3) {  // position independent (Linux only): a pie program, or the dynamic loader itself
+        if (!info.linux_abi) return false;
+        info.bias = interpreter ? kLinuxInterpBase : kLinuxPieBase;
+    } else if (interpreter) {
+        return false;
+    }
+    uint64_t lowest = interpreter ? kLinuxInterpBase : info.linux_abi ? kLinuxImageMin : kUserImageBase;
+    uint64_t highest = interpreter ? kLinuxInterpBase + (1ull << 30) : kUserAllocBase;
+    bool entry_ok = false;
     for (uint16_t i = 0; i < h->phnum; ++i) {
         const ProgramHeader& p = ph[i];
+        if (p.type == kPtInterp) {
+            if (interpreter || !info.linux_abi || p.filesz < 2 || p.filesz > sizeof(info.interp) || p.offset + p.filesz > size)
+                return false;
+            mem::copy(info.interp, data + p.offset, p.filesz);
+            info.interp[p.filesz - 1] = 0;
+            continue;
+        }
+        if (p.type == kPtPhdr) info.phdr = p.vaddr + info.bias;
         if (p.type != kPtLoad) continue;
+        uint64_t va = p.vaddr + info.bias;
         if (p.filesz > p.memsz || add_overflows(p.offset, p.filesz) || p.offset + p.filesz > size) return false;
-        if (p.vaddr < kUserImageBase || add_overflows(p.vaddr, p.memsz) || p.vaddr + p.memsz > kUserAllocBase) return false;
-        if ((p.flags & kPfExecute) && h->entry >= p.vaddr && h->entry < p.vaddr + p.memsz) entry_ok = true;
+        if (va < lowest || add_overflows(va, p.memsz) || va + p.memsz > highest) return false;
+        if ((p.flags & kPfExecute) && h->entry + info.bias >= va && h->entry + info.bias < va + p.memsz) entry_ok = true;
+        if (!info.phdr && h->phoff >= p.offset && h->phoff < p.offset + p.filesz) info.phdr = va + (h->phoff - p.offset);
+        if (va + p.memsz > info.image_end) info.image_end = va + p.memsz;
     }
+    info.entry = h->entry + info.bias;
+    info.phnum = h->phnum;
     return entry_ok;
 }
 
@@ -138,7 +197,7 @@ struct StartInfo {
     uint64_t rip, rsp, arg0, arg1;
 };
 
-bool load_image(Process* p, const uint8_t* data, StartInfo& start) {
+bool load_image(Process* p, const uint8_t* data, const ElfInfo& info, StartInfo& start) {
     auto* h = reinterpret_cast<const ElfHeader*>(data);
     auto* ph = reinterpret_cast<const ProgramHeader*>(data + h->phoff);
     for (uint16_t i = 0; i < h->phnum; ++i) {
@@ -147,12 +206,137 @@ bool load_image(Process* p, const uint8_t* data, StartInfo& start) {
         vmm::PageFlags flags = vmm::PageFlags::None;
         if (s.flags & kPfWrite) flags = flags | vmm::PageFlags::Write;
         if (s.flags & kPfExecute) flags = flags | vmm::PageFlags::Execute;
-        uint64_t start = mem::align_down(s.vaddr, kPage);
-        uint64_t end = mem::align_up(s.vaddr + s.memsz, kPage);
+        uint64_t va = s.vaddr + info.bias;
+        uint64_t start = mem::align_down(va, kPage);
+        uint64_t end = mem::align_up(va + s.memsz, kPage);
         if (!map_pages(p, start, end, flags)) return false;
-        poke(p->pml4, s.vaddr, data + s.offset, s.filesz);  // the rest (.bss) stays zero
+        poke(p->pml4, va, data + s.offset, s.filesz);  // the rest (.bss) stays zero
     }
-    start.rip = h->entry;
+    start.rip = info.entry;
+    return true;
+}
+
+// Arguments and environment of a new Linux program: NUL-separated strings, argv first.
+struct ArgBlock {
+    static constexpr uint32_t kMaxStrings = 256;
+    static constexpr uint64_t kMaxBytes = 32 * 1024;
+    char strings[kMaxBytes];
+    uint64_t offsets[kMaxStrings];
+    uint32_t argc, envc;
+    uint64_t used;
+    bool add(const char* s, uint64_t n) {
+        if (argc + envc >= kMaxStrings || used + n + 1 > kMaxBytes) return false;
+        offsets[argc + envc] = used;
+        mem::copy(strings + used, s, n);
+        strings[used + n] = 0;
+        used += n + 1;
+        return true;
+    }
+};
+
+const char* const kLinuxEnvironment[] = {"PATH=/bin", "HOME=/home/neko", "TERM=vt100", "USER=neko",
+                                         "LANG=C.UTF-8", "SSL_CERT_FILE=/etc/ssl/cert.pem", nullptr};
+
+bool build_linux_stack_from(Process* p, const char* path, const ArgBlock& a, const ElfInfo& info, StartInfo& start);
+
+// The Linux start from Nekotia's spawn(): argv[0] = the path, `args` split at spaces, the default environment.
+bool build_linux_stack(Process* p, const char* path, const char* args, const ElfInfo& info, StartInfo& start) {
+    auto* a = static_cast<ArgBlock*>(heap::alloc_zeroed(sizeof(ArgBlock)));
+    if (!a) return false;
+    bool ok = a->add(path, str::length(path));
+    a->argc = 1;
+    for (const char* s = args; ok && s && *s;) {
+        while (*s == ' ') ++s;
+        if (!*s) break;
+        const char* e = s;
+        while (*e && *e != ' ') ++e;
+        ok = a->add(s, uint64_t(e - s));
+        ++a->argc;
+        s = e;
+    }
+    for (const char* const* e = kLinuxEnvironment; ok && *e; ++e) {
+        ok = a->add(*e, str::length(*e));
+        ++a->envc;
+    }
+    ok = ok && build_linux_stack_from(p, path, *a, info, start);
+    heap::free(a);
+    return ok;
+}
+
+// A dynamically linked program: its loader (PT_INTERP) goes in too and runs first (AT_BASE says where).
+bool load_interpreter(Process* p, ElfInfo& info, StartInfo& start) {
+    if (!info.interp[0]) return true;
+    uint8_t* data = nullptr;
+    int64_t size = vfs::read_all(info.interp, data, kMaxProgramSize);
+    if (size < 0) return false;
+    ElfInfo li;
+    bool ok = valid_elf(data, uint64_t(size), li, true);
+    StartInfo ls{p, 0, 0, 0, 0};
+    ok = ok && load_image(p, data, li, ls);
+    heap::free(data);
+    if (!ok) return false;
+    info.interp_base = li.bias;
+    start.rip = li.entry;
+    return true;
+}
+
+// The Linux start: rsp → argc, argv[], NULL, envp[], NULL, auxv pairs, AT_NULL; strings and AT_RANDOM above.
+bool build_linux_stack_from(Process* p, const char* path, const ArgBlock& a, const ElfInfo& info, StartInfo& start) {
+    uint64_t stack_bytes = mem::align_up(a.used + (a.argc + a.envc) * 8 + 1024, kPage);
+    if (stack_bytes < kUserStackMapped) stack_bytes = kUserStackMapped;
+    if (!map_pages(p, kUserStackTop - stack_bytes, kUserStackTop, vmm::PageFlags::Write)) return false;
+    const char* strings = a.strings;
+    const uint64_t* offsets = a.offsets;
+    uint32_t argc = a.argc, envc = a.envc;
+    uint64_t used = a.used;
+    uint64_t strings_at = mem::align_down(kUserStackTop - used, 16);
+    poke(p->pml4, strings_at, strings, used);
+    uint8_t random[16];
+    for (int i = 0; i < 16; i += 8) {
+        uint64_t r = linux_random64();
+        mem::copy(random + i, &r, 8);
+    }
+    uint64_t random_at = strings_at - 16;
+    poke(p->pml4, random_at, random, 16);
+
+    auto* words = static_cast<uint64_t*>(heap::alloc((ArgBlock::kMaxStrings + 4 + 2 * 18) * 8));
+    if (!words) return false;
+    uint32_t n = 0;
+    words[n++] = argc;
+    for (uint32_t i = 0; i < argc; ++i) words[n++] = strings_at + offsets[i];
+    words[n++] = 0;
+    for (uint32_t i = 0; i < envc; ++i) words[n++] = strings_at + offsets[argc + i];
+    words[n++] = 0;
+    auto aux = [&](uint64_t key, uint64_t value) {
+        words[n++] = key;
+        words[n++] = value;
+    };
+    aux(3, info.phdr);      // AT_PHDR
+    aux(4, sizeof(ProgramHeader));  // AT_PHENT
+    aux(5, info.phnum);     // AT_PHNUM
+    aux(6, kPage);          // AT_PAGESZ
+    aux(7, info.interp_base);  // AT_BASE: the dynamic loader (0 = none)
+    aux(8, 0);              // AT_FLAGS
+    aux(9, info.entry);     // AT_ENTRY
+    aux(11, 0);             // AT_UID
+    aux(12, 0);             // AT_EUID
+    aux(13, 0);             // AT_GID
+    aux(14, 0);             // AT_EGID
+    aux(16, 0);             // AT_HWCAP
+    aux(17, 100);           // AT_CLKTCK
+    aux(23, 0);             // AT_SECURE
+    aux(25, random_at);     // AT_RANDOM
+    aux(31, strings_at);    // AT_EXECFN
+    aux(0, 0);              // AT_NULL
+    uint64_t words_at = mem::align_down(random_at - n * 8, 16);
+    poke(p->pml4, words_at, words, n * 8);
+    heap::free(words);
+    start.rsp = words_at;
+    start.arg0 = 0;
+    start.arg1 = 0;
+    // brk heap: above the image, a gap left for safety.
+    p->brk_start = p->brk_end = mem::align_up(info.image_end, kPage) + 16 * kPage;
+    str::copy(p->exe, path, sizeof(p->exe));
     return true;
 }
 
@@ -283,7 +467,6 @@ const char* base_name(const char* path) {
     return base;
 }
 
-constexpr uint64_t kMaxProgramSize = 64ull << 20;
 
 // g_lock held. Fixes the exit code (first one wins) and ends every thread of p except the caller.
 void terminate_locked(Process* p, int64_t code) {
@@ -307,7 +490,8 @@ void terminate_locked(Process* p, int64_t code) {
     for (uint32_t i = 0; i < ctx.n; ++i) sched::interrupt(list[i]);
 }
 
-}  // namespace
+}  // namespace detail
+using namespace detail;
 
 // ---------------------------------------------------------------- processes
 
@@ -335,7 +519,8 @@ int64_t spawn(const char* name, const char* args, bool detached) {
     if (size == kErrIsDirectory || size == kErrNotSupported) return kErrBadExecutable;
     if (size < 0) return size;
     const char* program = base_name(path);
-    if (!valid_elf(image, uint64_t(size))) {
+    ElfInfo elf;
+    if (!valid_elf(image, uint64_t(size), elf)) {
         heap::free(image);
         return kErrBadExecutable;
     }
@@ -354,7 +539,9 @@ int64_t spawn(const char* name, const char* args, bool detached) {
     }
     p->pml4_phys = pmm::virt_to_phys(p->pml4);
     StartInfo start{p, 0, 0, 0, 0};
-    bool loaded = load_image(p, image, start) && build_stack(p, program, args, start);
+    p->linux_abi = elf.linux_abi;
+    bool loaded = load_image(p, image, elf, start) && load_interpreter(p, elf, start) &&
+                  (elf.linux_abi ? build_linux_stack(p, path, args, elf, start) : build_stack(p, program, args, start));
     heap::free(image);
     if (!loaded) {
         release(p);
@@ -387,6 +574,263 @@ int64_t spawn(const char* name, const char* args, bool detached) {
     }
     p->thread_id = tid;  // informational; the thread may already be running (or gone, if detached)
     return pid;
+}
+
+// ---------------------------------------------------------------- fork, exec, wait (the Linux layer's)
+
+namespace {
+
+struct ForkStart {
+    SyscallFrame frame;
+    uint64_t fs_base;
+};
+
+void fork_main(uint64_t arg) {
+    auto* s = reinterpret_cast<ForkStart*>(arg);
+    SyscallFrame frame = s->frame;
+    sched::Thread* t = sched::current();
+    t->fs_base = s->fs_base;
+#if !NEKO_HOSTED
+    __asm__ volatile("wrmsr" : : "c"(0xC0000100u), "a"(uint32_t(s->fs_base)), "d"(uint32_t(s->fs_base >> 32)));
+#endif
+    heap::free(s);
+    check_killed();
+    __asm__ volatile("fxrstor %0" : : "m"(g_clean_fpu));
+    neko_enter_user_frame(&frame);
+}
+
+}  // namespace
+
+int64_t fork_current(const SyscallFrame* f, uint64_t stack, bool vfork) {
+    Process* parent = current();
+    auto* p = static_cast<Process*>(heap::alloc_zeroed(sizeof(Process)));
+    auto* start = static_cast<ForkStart*>(heap::alloc(sizeof(ForkStart)));
+    if (!p || !start) {
+        heap::free(p);
+        heap::free(start);
+        return kErrNoMemory;
+    }
+    p->pml4 = vmm::space_create();
+    if (!p->pml4 || vmm::space_copy(parent->pml4, p->pml4) < 0) {
+        if (p->pml4) vmm::space_destroy(p->pml4);
+        heap::free(p);
+        heap::free(start);
+        return kErrNoMemory;
+    }
+    p->pml4_phys = pmm::virt_to_phys(p->pml4);
+    {
+        sync::ScopedLock guard(parent->lock);
+        for (uint32_t i = 0; i < kMaxFiles; ++i) p->files[i] = vfs::dup(parent->files[i]);
+        mem::copy(p->fd_flags, parent->fd_flags, sizeof(p->fd_flags));
+        mem::copy(p->dir_index, parent->dir_index, sizeof(p->dir_index));
+        mem::copy(p->sockets, parent->sockets, sizeof(p->sockets));
+        p->alloc_next = parent->alloc_next;
+        p->user_pages = parent->user_pages;
+        mem::copy(p->holes, parent->holes, sizeof(p->holes));
+        p->hole_count = parent->hole_count;
+        for (uint32_t i = 0; i < parent->map_count; ++i) {
+            p->maps[i] = parent->maps[i];
+            p->maps[i].file = vfs::dup(parent->maps[i].file);
+        }
+        p->map_count = parent->map_count;
+    }
+    p->cwd = vfs::cwd_retain();
+    mem::copy(p->name, parent->name, sizeof(p->name));
+    mem::copy(p->sig_handlers, parent->sig_handlers, sizeof(p->sig_handlers));
+    mem::copy(p->linux_actions, parent->linux_actions, sizeof(p->linux_actions));
+    p->sig_entry = parent->sig_entry;
+    p->linux_abi = parent->linux_abi;
+    p->brk_start = parent->brk_start;
+    p->brk_end = parent->brk_end;
+    p->umask = parent->umask;
+    mem::copy(p->exe, parent->exe, sizeof(p->exe));
+    p->parent = parent->pid;
+    p->started_ms = time::uptime_ms();
+    p->threads = 1;
+    sync::Semaphore done{};
+    if (vfork) p->vfork_wake = &done;
+
+    start->frame = *f;
+    start->frame.rax = 0;
+    if (stack) start->frame.rsp = stack;
+    start->fs_base = sched::current()->fs_base;
+    init_clean_fpu();
+    {
+        sync::ScopedLock guard(g_lock);
+        p->pid = g_next_pid++;
+        p->next = g_processes;
+        g_processes = p;
+        ++g_count;
+    }
+    uint32_t pid = p->pid;
+    uint32_t tid = sched::spawn_for(p, reinterpret_cast<const char*>(p->name), &fork_main, reinterpret_cast<uint64_t>(start));
+    if (!tid) {
+        heap::free(start);
+        {
+            sync::ScopedLock guard(g_lock);
+            unlink_locked(p);
+        }
+        release(p);
+        return kErrNoMemory;
+    }
+    p->thread_id = tid;
+    if (vfork) done.wait();  // until the child execs or exits: it may be using our stack
+    return pid;
+}
+
+int64_t exec_current(SyscallFrame* f, const char* path, const char* const* argv, uint32_t argc, const char* const* envp,
+                     uint32_t envc) {
+    Process* p = current();
+    {
+        sync::ScopedLock guard(g_lock);
+        if (p->threads > 1) return kErrBusy;  // other threads would have to be ended first: not supported yet
+    }
+    uint8_t* image = nullptr;
+    int64_t size = vfs::read_all(path, image, kMaxProgramSize);
+    if (size == kErrIsDirectory || size == kErrNotSupported) return kErrBadExecutable;
+    if (size < 0) return size;
+    ElfInfo elf;
+    if (!valid_elf(image, uint64_t(size), elf)) {
+        heap::free(image);
+        return kErrBadExecutable;
+    }
+    auto* a = static_cast<ArgBlock*>(heap::alloc_zeroed(sizeof(ArgBlock)));
+    if (!a) {
+        heap::free(image);
+        return kErrNoMemory;
+    }
+    bool ok = true;
+    for (uint32_t i = 0; ok && i < argc; ++i) {  // add() places string n at argc + envc: count as we go
+        ok = a->add(argv[i], str::length(argv[i]));
+        ++a->argc;
+    }
+    for (uint32_t i = 0; ok && i < envc; ++i) {
+        ok = a->add(envp[i], str::length(envp[i]));
+        ++a->envc;
+    }
+    if (!ok) {
+        heap::free(a);
+        heap::free(image);
+        return kErrLimit;
+    }
+
+    // The new address space is built aside; only when it is complete does the old one go.
+    uint64_t* old_pml4 = p->pml4;
+    uint64_t old_phys = p->pml4_phys, old_pages = p->user_pages, old_alloc = p->alloc_next;
+    uint64_t old_brk_start = p->brk_start, old_brk_end = p->brk_end;
+    uint64_t* fresh = vmm::space_create();
+    StartInfo start{p, 0, 0, 0, 0};
+    if (fresh) {
+        sync::ScopedLock guard(p->lock);
+        p->pml4 = fresh;
+        p->pml4_phys = pmm::virt_to_phys(fresh);
+        p->user_pages = 0;
+    }
+    bool loaded = fresh && load_image(p, image, elf, start) && load_interpreter(p, elf, start);
+    if (loaded && elf.linux_abi) {
+        loaded = build_linux_stack_from(p, path, *a, elf, start);
+    } else if (loaded) {  // a Nekotia program: its arguments as one string
+        char args[512];
+        uint64_t n = 0;
+        for (uint32_t i = 1; i < argc && n + 2 < sizeof(args); ++i) {
+            if (i > 1) args[n++] = ' ';
+            for (const char* c = argv[i]; *c && n + 1 < sizeof(args); ++c) args[n++] = *c;
+        }
+        args[n] = 0;
+        loaded = build_stack(p, base_name(path), args, start);
+    }
+    heap::free(a);
+    heap::free(image);
+    if (!loaded) {
+        sync::ScopedLock guard(p->lock);
+        p->pml4 = old_pml4, p->pml4_phys = old_phys, p->user_pages = old_pages;
+        p->alloc_next = old_alloc, p->brk_start = old_brk_start, p->brk_end = old_brk_end;
+        if (fresh) vmm::space_destroy(fresh);
+        return kErrNoMemory;
+    }
+#if !NEKO_HOSTED
+    __asm__ volatile("mov %0, %%cr3" : : "r"(p->pml4_phys) : "memory");
+#endif
+    vmm::space_destroy(old_pml4);
+
+    // What does not survive exec: mappings, the memory bookkeeping, close-on-exec files, handlers.
+    vfs::File* to_close[kMaxFiles + kMaxMappings];
+    uint32_t closing = 0;
+    {
+        sync::ScopedLock guard(p->lock);
+        for (uint32_t i = 0; i < p->map_count; ++i) to_close[closing++] = p->maps[i].file;
+        p->map_count = 0;
+        p->hole_count = 0;
+        p->alloc_next = kUserAllocBase;
+        for (uint32_t i = 0; i < kMaxFiles; ++i) {
+            if (p->files[i] && (p->fd_flags[i] & 2)) {
+                to_close[closing++] = p->files[i];
+                p->files[i] = nullptr;
+                p->sockets[i] = {};
+            }
+            p->fd_flags[i] &= ~2;
+            p->dir_index[i] = 0;
+        }
+    }
+    for (uint32_t i = 0; i < closing; ++i) vfs::close(to_close[i]);
+    for (uint32_t s = 0; s <= kMaxSignal; ++s) {
+        if (p->sig_handlers[s] != 1) p->sig_handlers[s] = 0;  // handlers go, "ignore" stays
+        if (p->linux_actions[s][0] != 1) p->linux_actions[s][0] = 0;
+    }
+    p->sig_entry = 0;
+    p->linux_abi = elf.linux_abi;
+    copy_name(p->name, base_name(path));
+    str::copy(p->exe, path, sizeof(p->exe));
+    sched::Thread* t = sched::current();
+    t->fs_base = 0;
+    t->clear_tid = 0;
+
+    // Into the new program: every register cleared (rdi/rsi = argc/argv for Nekotia programs), a clean FPU.
+    mem::set(f, 0, sizeof(uint64_t) * 15);
+    f->rip = start.rip;
+    f->rsp = start.rsp;
+    f->rdi = start.arg0;
+    f->rsi = start.arg1;
+    f->rflags = 0x202;
+    init_clean_fpu();
+    mem::copy(reinterpret_cast<uint8_t*>(f) - 512, g_clean_fpu, 512);  // the FPU image syscall.S restores
+    if (sync::Semaphore* w = p->vfork_wake) {
+        p->vfork_wake = nullptr;
+        w->signal();
+    }
+    return 0;
+}
+
+int64_t wait_child(int64_t pid, bool nohang, int64_t& code) {
+    Process* me = current();
+    for (;;) {
+        Process* done = nullptr;
+        bool any = false;
+        {
+            sync::ScopedLock guard(g_lock);
+            for (Process* q = g_processes; q; q = q->next) {
+                if (q->parent != me->pid || q->detached || q->waited) continue;
+                if (pid > 0 && q->pid != uint32_t(pid)) continue;
+                any = true;
+                if (q->state == State::Exited) {
+                    done = q;
+                    break;
+                }
+            }
+            if (done) {
+                unlink_locked(done);
+                code = done->exit_code;
+            }
+        }
+        if (done) {
+            int64_t id = done->pid;
+            heap::free(done);
+            return id;
+        }
+        if (!any) return kErrNotChild;
+        if (nohang) return 0;
+        if (me->child_event.wait_for(200) < 0) return kErrInterrupted;  // a child exiting signals it
+    }
 }
 
 int64_t wait(uint32_t pid) {
@@ -499,7 +943,7 @@ int64_t signal(uint32_t pid, uint32_t sig) {
     return 0;
 }
 
-namespace {
+namespace sig {
 
 // Rewrites the frame of the thread about to return to ring 3 so that it enters the runtime's signal
 // trampoline with (sig, handler), the interrupted context saved on its stack. True when it did.
@@ -514,6 +958,15 @@ bool deliver(Frame* f) {
         uint32_t sig = uint32_t(__builtin_ctz(pending));
         if (!(__atomic_fetch_and(&p->sig_pending, ~(1u << sig), __ATOMIC_ACQ_REL) & (1u << sig))) continue;  // another thread took it
         uint64_t handler = p->sig_handlers[sig];
+        if (p->linux_abi) {
+            // Linux defaults: SIGCHLD, SIGCONT, SIGURG, SIGWINCH are ignored; stop signals too (no job control).
+            bool ignored_by_default = sig == kSigChld || sig == 18 || sig == 19 || sig == 20 || sig == 21 || sig == 22 ||
+                                      sig == 23 || sig == 28;
+            if (handler == 1 || (handler == 0 && ignored_by_default)) continue;
+            if (handler == 0) exit_current(kKilledBase + sig);
+            if (!linux::deliver(f, sig)) exit_current(kKilledBase + kSigSegv);
+            return true;
+        }
         if (handler == 1 || (handler == 0 && sig == kSigChld)) continue;
         if (handler == 0 || !p->sig_entry) exit_current(kKilledBase + sig);
         SigContext ctx{f->r15, f->r14, f->r13, f->r12, f->r11, f->r10, f->r9, f->r8,
@@ -554,7 +1007,8 @@ bool sys_sigreturn(SyscallFrame* f) {
     return true;
 }
 
-}  // namespace
+}  // namespace sig
+using namespace sig;
 
 void deliver_signals(crash::CpuState* f) { deliver(f); }
 
@@ -569,6 +1023,10 @@ void thread_freed(sched::Thread* t) {
     vmm::space_destroy(p->pml4);
     p->pml4 = nullptr;
     close_files(p);
+    if (sync::Semaphore* w = p->vfork_wake) {  // a vfork child that exits without exec: the parent goes on
+        p->vfork_wake = nullptr;
+        w->signal();
+    }
     bool free_now;
     {
         sync::ScopedLock guard(g_lock);
@@ -580,6 +1038,9 @@ void thread_freed(sched::Thread* t) {
         p->user_pages = 0;
         free_now = p->detached;
         if (free_now) unlink_locked(p);
+        if (p->parent)
+            for (Process* q = g_processes; q; q = q->next)
+                if (q->pid == p->parent) q->child_event.signal();  // wait4(-1) looks again
         // Children nobody will wait for any more: running ones are freed when they exit,
         // finished ones right now (below).
         for (Process* q = g_processes; q; q = q->next) {
@@ -687,6 +1148,7 @@ void populate(Process* p, uint64_t address, uint64_t length) {
 
 bool reserved(Process* p, uint64_t v) {
     if (v >= kUserStackTop - kUserStackSize && v < kUserStackTop) return true;
+    if (v >= p->brk_start && v < mem::align_up(p->brk_end, kPage)) return true;  // Linux brk heap
     if (v < kUserAllocBase || v >= p->alloc_next) return false;
     for (uint32_t i = 0; i < p->hole_count; ++i)
         if (v >= p->holes[i].start && v < p->holes[i].start + p->holes[i].size) return false;  // given back
@@ -756,7 +1218,7 @@ int64_t copy_string(const void* user, char* out, uint64_t capacity) {
 
 // ---------------------------------------------------------------- system calls
 
-namespace {
+namespace sys {
 
 // ---- file descriptors
 
@@ -769,13 +1231,16 @@ vfs::File* take(uint64_t fd) {
 }
 
 // Puts `f` in the lowest free slot at or above `from`; the fd, or kErrTooManyFiles (f is closed then).
-int64_t install(vfs::File* f, uint32_t from = 0) {
+int64_t install(vfs::File* f, uint32_t from) {
     Process* p = current();
     {
         sync::ScopedLock guard(p->lock);
         for (uint32_t i = from; i < kMaxFiles; ++i) {
             if (!p->files[i]) {
                 p->files[i] = f;
+                p->fd_flags[i] = 0;  // Linux per-fd state starts fresh
+                p->dir_index[i] = 0;
+                p->sockets[i] = {};
                 return i;
             }
         }
@@ -866,7 +1331,7 @@ int64_t sys_open(uint64_t path, uint64_t flags) {
     vfs::File* f;
     int64_t e = vfs::open(p, uint32_t(flags), f);
     if (e < 0) return e;
-    return install(f);
+    return install(f, 0);
 }
 
 int64_t sys_close(uint64_t fd) {
@@ -935,7 +1400,7 @@ int64_t sys_rename(uint64_t from, uint64_t to) {
 
 int64_t sys_dup(uint64_t fd) {
     vfs::File* f = take(fd);
-    return f ? install(f) : kErrBadFd;
+    return f ? install(f, 0) : kErrBadFd;
 }
 
 int64_t sys_dup2(uint64_t fd, uint64_t target) {
@@ -952,6 +1417,8 @@ int64_t sys_dup2(uint64_t fd, uint64_t target) {
         sync::ScopedLock guard(p->lock);
         old = p->files[target];
         p->files[target] = f;
+        p->fd_flags[target] = 0;
+        p->dir_index[target] = 0;
     }
     vfs::close(old);
     return int64_t(target);
@@ -977,12 +1444,12 @@ int64_t sys_pipe(uint64_t out) {
     if (!check_write(reinterpret_cast<void*>(out), 8)) return kErrBadAddress;
     vfs::File *r, *w;
     if (int64_t e = vfs::pipe(r, w)) return e;
-    int64_t rfd = install(r);
+    int64_t rfd = install(r, 0);
     if (rfd < 0) {
         vfs::close(w);
         return rfd;
     }
-    int64_t wfd = install(w);
+    int64_t wfd = install(w, 0);
     if (wfd < 0) {
         sys_close(uint64_t(rfd));
         return wfd;
@@ -1218,7 +1685,7 @@ int64_t sys_ioctl(uint64_t fd, uint64_t request, uint64_t arg) {
 
 // ---- shared memory and channels (neko/ipc.hpp)
 
-int64_t install_new(int64_t e, vfs::File* f) { return e < 0 ? e : install(f); }
+int64_t install_new(int64_t e, vfs::File* f) { return e < 0 ? e : install(f, 0); }
 
 int64_t sys_shm_create(uint64_t bytes) {
     vfs::File* f;
@@ -1272,7 +1739,7 @@ int64_t sys_ipc_recv(uint64_t fd, uint64_t out, uint64_t capacity, uint64_t fd_o
     vfs::close(f);
     int32_t new_fd = -1;
     if (attached) {
-        int64_t e = install(attached);  // closes it when the table is full
+        int64_t e = install(attached, 0);  // closes it when the table is full
         if (e < 0) return e;
         new_fd = int32_t(e);
     }
@@ -1281,7 +1748,8 @@ int64_t sys_ipc_recv(uint64_t fd, uint64_t out, uint64_t capacity, uint64_t fd_o
     return r;
 }
 
-}  // namespace
+}  // namespace sys
+using namespace sys;
 
 int64_t install_file(vfs::File* f) {
     if (!f) return kErrNoMemory;
@@ -1289,7 +1757,7 @@ int64_t install_file(vfs::File* f) {
         vfs::close(f);
         return kErrNoSyscall;
     }
-    return install(f);
+    return install(f, 0);
 }
 
 void* socket_of(int64_t fd) {
@@ -1300,7 +1768,7 @@ void* socket_of(int64_t fd) {
     return context;
 }
 
-namespace {
+namespace sys {
 int64_t remove_op(const char* p) { return vfs::remove(p); }
 int64_t chdir_op(const char* p) { return vfs::chdir(p); }
 
@@ -1360,7 +1828,7 @@ int64_t sys_thread_create(uint64_t rip, uint64_t stack_top, uint64_t arg) {
     return tid;
 }
 
-}  // namespace
+}  // namespace sys
 
 }  // namespace neko::proc
 
@@ -1370,13 +1838,18 @@ extern "C" uint64_t neko_syscall_dispatch(neko::proc::SyscallFrame* f) {
     using namespace neko;
     using namespace neko::proc;
     int64_t r = kErrNoSyscall;
-    if (f->rax == uint64_t(Syscall::SigReturn)) {
+    if (f->rax == uint64_t(Syscall::SigReturn) && !(current() && current()->linux_abi)) {
         sys_sigreturn(f);
         check_killed();
         deliver(f);   // another signal may be waiting
         return 1;
     }
     if (f->rip >= kUserEnd) exit_current(kErrBadAddress);  // sysret to a non-canonical rip would fault in ring 0
+    if (Process* p = current(); p && p->linux_abi) {
+        // Nekotia's own calls at 0x4E00 + n (a Linux program talking the window protocol, ports/netsurf/nekotia.c).
+        if (f->rax >= 0x4E00 && f->rax < 0x4E00 + 128) f->rax -= 0x4E00;
+        else return linux::dispatch(f);
+    }
     switch (Syscall(f->rax)) {
         case Syscall::Exit: exit_current(int64_t(f->rdi));
         case Syscall::Write:
@@ -1445,3 +1918,5 @@ extern "C" uint64_t neko_syscall_dispatch(neko::proc::SyscallFrame* f) {
     check_killed();
     return deliver(f) ? 1 : 0;
 }
+
+template bool neko::proc::sig::deliver<neko::proc::SyscallFrame>(neko::proc::SyscallFrame* f);

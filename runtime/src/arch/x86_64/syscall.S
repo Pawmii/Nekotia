@@ -153,3 +153,30 @@ neko_user_copy_fixup:
 .size neko_user_copy, . - neko_user_copy
 
 .section .note.GNU-stack, "", @progbits
+
+/* neko_enter_user_frame(frame) — ring 3 with every register from a SyscallFrame (a thread made by the
+   Linux clone(): it continues where its parent made the call, with rax = 0 and its own stack). */
+.section .text
+.global neko_enter_user_frame
+.type neko_enter_user_frame, @function
+neko_enter_user_frame:
+    cli
+    movq %rdi, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rbp
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rbx
+    popq %rax
+    swapgs                     /* rip, cs, rflags, rsp, ss: an iretq frame */
+    iretq
+.size neko_enter_user_frame, . - neko_enter_user_frame

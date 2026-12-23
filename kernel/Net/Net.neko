@@ -10,6 +10,7 @@
 // IPv4 addresses are uints in host order (10.0.2.15 = 0x0A00020F); on the wire, big-endian.
 using Nekotia;
 using Nekotia.Hal;
+using Nekotia.IO;
 using Nekotia.Mem;
 using Nekotia.Net;
 using Nekotia.Threading;
@@ -62,11 +63,35 @@ public static unsafe class Stack
             WriteIp(ref message, Gateway);
             message.Write(" (DHCP)");
             Log.Info($"{buffer}");
+            WriteResolvConf();
         }
         else
         {
             Log.Warn("net: eth0 is up, but no DHCP server answered (`dhcp` tries again)");
         }
+    }
+
+    // Linux programs use musl's resolver, which reads the DNS server from this file.
+    static void WriteResolvConf()
+    {
+        if (Dns == 0)
+        {
+            return;
+        }
+
+        byte* buffer = stackalloc byte[64];
+        Text message = new Text(buffer, 64);
+        message.Write("nameserver ");
+        WriteIp(ref message, Dns);
+        message.Write("\n");
+
+        OpenFile* file = null;
+        if (Vfs.Open("/etc/resolv.conf", Vfs.Write | Vfs.Create | Vfs.Truncate, out file) < 0)
+        {
+            return;
+        }
+        Vfs.WriteFile(file, buffer, Str.Length(buffer));
+        Vfs.Close(file);
     }
 
     static void Init()
