@@ -70,7 +70,7 @@ check(csFunction('Nekotia::OS::Kernel::MountDisk()::$_1::operator()() const') ==
 
     const bootVolume = 'kernel/Boot/BootVolume.neko';
     const kernel = path.join(root, bootVolume);
-    const kline = lineOf(bootVolume, 'Log.Info($"disk: /dev/{deviceName} (FAT32) mounted');
+    const kline = lineOf(bootVolume, 'if (Str.Equals(mount.Path, MountPoint))');
     const shell = path.join(root, 'kernel/Shell/Shell.neko');
     const sline = lineOf('kernel/Shell/Shell.neko', 'Log.StopBootCapture();');
     const b1 = await request('setBreakpoints', { source: { path: kernel }, breakpoints: [{ line: kline }] });
@@ -114,7 +114,7 @@ check(csFunction('Nekotia::OS::Kernel::MountDisk()::$_1::operator()() const') ==
     st = await stopped();
     stack = await request('stackTrace', { threadId: st.body.threadId });
     top = stack.body.stackFrames[0];
-    check(st.body.reason === 'step' && top.line > kline, 'step over moves to a later line', JSON.stringify(top));
+    check(st.body.reason === 'step' && top.source?.path === kernel && top.line > kline, 'step over moves to a later line', JSON.stringify(top));
 
     await request('continue', { threadId: st.body.threadId });
     st = await stopped(120000);
