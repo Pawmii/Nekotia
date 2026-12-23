@@ -315,8 +315,8 @@ void Semaphore::cancel(Thread* t) {
             break;
         }
     }
-    guard.release();
     if (removed) sched::wake(t);
+    guard.release();
 }
 
 bool Semaphore::try_wait() {
@@ -332,9 +332,11 @@ void Semaphore::signal() {
     cpu::InterruptGuard g;
     guard.acquire();
     Thread* t = dequeue(head, tail);  // hand the unit straight to a waiter
-    if (!t) ++count;
-    guard.release();
+    // A timed waiter could already be running on another CPU. Finish the wake before
+    // it can leave wait_for() under this guard and block on something else.
     if (t) sched::wake(t);
+    else ++count;
+    guard.release();
 }
 
 }  // namespace neko::sync

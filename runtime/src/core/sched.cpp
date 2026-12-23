@@ -52,8 +52,8 @@ uint32_t g_free_stack_count = 0;
 alignas(16) uint8_t g_fx_template[512];  // clean FPU/SSE state for new threads
 
 void push(Queue& q, Thread* t) {
-    t->next = nullptr;
-    if (q.tail) q.tail->next = t;
+    t->ready_next = nullptr;
+    if (q.tail) q.tail->ready_next = t;
     else q.head = t;
     q.tail = t;
 }
@@ -61,9 +61,9 @@ void push(Queue& q, Thread* t) {
 Thread* pop(Queue& q) {
     Thread* t = q.head;
     if (!t) return nullptr;
-    q.head = t->next;
+    q.head = t->ready_next;
     if (!q.head) q.tail = nullptr;
-    t->next = nullptr;
+    t->ready_next = nullptr;
     return t;
 }
 
@@ -383,10 +383,10 @@ void set_priority(Thread* t, Priority priority) {
         if (t->state == State::Ready) {  // move it between the ready queues
             Queue& q = g_ready[uint32_t(t->priority)];
             Thread* prev = nullptr;
-            for (Thread* x = q.head; x; prev = x, x = x->next) {
+            for (Thread* x = q.head; x; prev = x, x = x->ready_next) {
                 if (x != t) continue;
-                if (prev) prev->next = t->next;
-                else q.head = t->next;
+                if (prev) prev->ready_next = t->ready_next;
+                else q.head = t->ready_next;
                 if (q.tail == t) q.tail = prev;
                 break;
             }
