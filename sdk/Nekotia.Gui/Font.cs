@@ -161,6 +161,31 @@ public unsafe struct Font
 
     // ---------------------------------------------------------------- text
 
+    /// Encodes one Unicode scalar into a buffer with space for four bytes.
+    public static int EncodeCodepoint(uint cp, byte* o)
+    {
+        if (cp < 0x80) {
+            o[0] = (byte)cp;
+            return 1;
+        }
+        if (cp < 0x800) {
+            o[0] = (byte)(0xC0 | (cp >> 6));
+            o[1] = (byte)(0x80 | (cp & 0x3F));
+            return 2;
+        }
+        if (cp < 0x10000) {
+            o[0] = (byte)(0xE0 | (cp >> 12));
+            o[1] = (byte)(0x80 | ((cp >> 6) & 0x3F));
+            o[2] = (byte)(0x80 | (cp & 0x3F));
+            return 3;
+        }
+        o[0] = (byte)(0xF0 | (cp >> 18));
+        o[1] = (byte)(0x80 | ((cp >> 12) & 0x3F));
+        o[2] = (byte)(0x80 | ((cp >> 6) & 0x3F));
+        o[3] = (byte)(0x80 | (cp & 0x3F));
+        return 4;
+    }
+
     /// <summary>Next codepoint of UTF-8 text at <paramref name="s"/> (advances it); 0 at the end.</summary>
     public static uint NextCodepoint(ref byte* s)
     {

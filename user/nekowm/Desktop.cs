@@ -5,7 +5,7 @@
 //                                     window contents, panel, menu, cursor)
 //   applications ◄─ window protocol ─► WindowServer (sdk/Nekotia.Gui)
 //
-// Keys: Alt+Tab next window, Alt+F4 close, Ctrl+Alt+T terminal, Super (Win) launcher, Ctrl+Alt+Backspace (kernel)
+// Keys: Alt+Tab next window, Alt+F4 close, Ctrl+Alt+T terminal, Super+E files, Super (Win) launcher, Ctrl+Alt+Backspace (kernel)
 // kills the desktop. Started from either shell with `nekowm`; leaving it ("Exit desktop") gives the screen back
 // to the console.
 using Nekotia;
@@ -32,7 +32,7 @@ public static unsafe class Desktop
 
     // Areas of the screen the pointer can be over (HitTest).
     public const int AreaNone = 0, AreaContent = 1, AreaTitle = 2, AreaClose = 3, AreaMaximize = 4, AreaMinimize = 5,
-        AreaResize = 6, AreaPanel = 7, AreaLauncherButton = 8, AreaTask = 9, AreaMenu = 10;
+        AreaResize = 6, AreaPanel = 7, AreaLauncherButton = 8, AreaTask = 9, AreaMenu = 10, AreaFiles = 11;
 
     // Drag modes
     const int DragNone = 0, DragMove = 1, DragResize = 2;
@@ -471,8 +471,16 @@ public static unsafe class Desktop
             if (e->Pressed != 0) {
                 _superAlone = true;
             } else if (_superAlone) {
+                _superAlone = false;
                 ToggleMenu();
             }
+            return;
+        }
+        if (e->Pressed != 0 && _superAlone && e->Code == 0x12) {   // Super+E
+            _superAlone = false;
+            if (MenuOpen)
+                ToggleMenu();
+            Launch(Str.Bytes("/bin/files"), null);
             return;
         }
         if (e->Pressed != 0)
@@ -588,7 +596,7 @@ public static unsafe class Desktop
             ServerWindow* w = WindowServer.Get(HoverIndex);
             if (w != null && w->Used)
                 DamageRect(Frame(w));
-        } else if (HoverArea == AreaLauncherButton || HoverArea == AreaTask || HoverArea == AreaPanel) {
+        } else if (HoverArea == AreaFiles || HoverArea == AreaLauncherButton || HoverArea == AreaTask || HoverArea == AreaPanel) {
             DamageRect(Render.PanelRect());
         } else if (HoverArea == AreaMenu) {
             DamageRect(Render.MenuRect());
@@ -631,6 +639,10 @@ public static unsafe class Desktop
             ToggleMenu();
         switch (area)
         {
+            case AreaFiles:
+                if (button == 0)
+                    Launch(Str.Bytes("/bin/files"), null);
+                return;
             case AreaLauncherButton:
                 ToggleMenu();
                 return;
@@ -716,6 +728,8 @@ public static unsafe class Desktop
         if (Render.PanelRect().Contains(x, y)) {
             if (Render.LauncherButtonRect().Contains(x, y))
                 return AreaLauncherButton;
+            if (Render.FilesRect().Contains(x, y))
+                return AreaFiles;
             index = Render.TaskAt(x, y);
             return index >= 0 ? AreaTask : AreaPanel;
         }

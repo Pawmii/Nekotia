@@ -337,6 +337,8 @@ TEST_FLAGS ?= -M q35 -cpu qemu64,+smep,+smap -m 256M -smp 4 -display none -seria
               -audiodev none,id=snd0 -device ich9-intel-hda -device hda-output,audiodev=snd0 \
               -device isa-debug-exit,iobase=0xf4,iosize=0x04
 TEST_TIMEOUT ?= 60
+# TEST_NIC=rtl8139 exercises the Realtek C+ DMA rings.
+TEST_NIC ?= virtio-net-pci
 
 # vda: raw sectors for the block tests; vdb: formatted as FAT32 by the self test (needs ≥ 33 MiB);
 # sda: a SATA disk on the q35 AHCI controller (the boot CD is cd0 on the same controller); nvme0n1: NVMe.
@@ -346,7 +348,7 @@ TEST_DISK_FLAGS = -drive file=$(TEST_DISK),if=none,id=disk0,format=raw -device v
                   -drive file=$(BUILD)/test-ext4.img,if=none,id=disk3,format=raw,readonly=on -device virtio-blk-pci,drive=disk3 \
                   -drive file=$(TEST_SATA),if=none,id=sata0,format=raw -device ide-hd,drive=sata0,bus=ide.0 \
                   -drive file=$(TEST_NVME),if=none,id=nvme0,format=raw -device nvme,serial=nekotia-test,drive=nvme0 \
-                  -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+                  -netdev user,id=net0 -device $(TEST_NIC),netdev=net0 \
                   -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-hub,bus=xhci.0,port=2 \
                   -device usb-mouse,bus=xhci.0,port=2.1 \
                   -drive file=$(TEST_USB),if=none,id=stick0,format=raw -device usb-storage,bus=xhci.0,port=2.2,drive=stick0

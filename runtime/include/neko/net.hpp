@@ -1,5 +1,5 @@
 // Network interfaces (core/netif.cpp): Ethernet frames in and out, whatever the driver behind them
-// (virtio-net in drivers/virtio_net.cpp). The protocol stack itself — ARP, IPv4, ICMP, UDP, DHCP,
+// (virtio-net or Realtek). The protocol stack itself — ARP, IPv4, ICMP, UDP, DHCP,
 // TCP — is C# (kernel/Net/), on top of send() and receive().
 #pragma once
 
@@ -11,8 +11,9 @@ constexpr uint32_t kMaxInterfaces = 4;
 constexpr uint32_t kMaxFrame = 1514;  // Ethernet without the FCS
 
 struct Ops {
-    // Queues one frame (copied); 0 or an Error. Blocks while the device's transmit ring is full.
+    // Queues one frame (copied); 0 or an Error. May return kErrBusy if the transmit ring is full.
     int64_t (*send)(void* context, const void* frame, uint64_t length);
+    bool (*link_up)(void* context) = nullptr;  // optional carrier detection
 };
 
 // Field names match sdk/Nekotia.Sdk/Net/NetDevice.cs.
@@ -30,6 +31,7 @@ void deliver(uint32_t index, const void* frame, uint64_t length);
 
 // Stack side.
 uint32_t count();
+bool link_up(uint32_t index);
 bool info(uint32_t index, Info& out);
 int64_t send(uint32_t index, const void* frame, uint64_t length);
 // Waits up to `timeout_ms` (0 = forever) for a frame; its length, 0 on timeout, or an Error.

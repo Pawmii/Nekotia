@@ -119,7 +119,8 @@ void probe_virtio_net(uint32_t pci) {
     if (features & (1ull << kFeatureMac))
         for (uint32_t i = 0; i < 6; ++i) mac[i] = virtio::config8(c->dev, i);
     char name[8] = "eth0";
-    name[3] = char('0' + g_cards++);
+    name[3] = char('0' + net::count());
+    ++g_cards;
     c->index = net::add(name, mac, &kOps, c);
     if (c->index < 0) return virtio::fail(c->dev, "virtio-net", "interface table is full");
 

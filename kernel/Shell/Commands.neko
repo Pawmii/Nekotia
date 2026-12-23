@@ -162,7 +162,7 @@ public static unsafe class Commands
         Line("spawn KIND", "start a demo kernel thread: spinner primes burn counter");
         Section("Network:");
         Line("ifconfig", "address, MAC, gateway, DNS and packet counters of eth0");
-        Line("ping IP [N]", "ICMP echo, e.g. ping 10.0.2.2 (the QEMU gateway); programs: httpd, fetch, nc, host (in sh)");
+        Line("ping HOST [N]", "ICMP echo, e.g. ping wikipedia.org or ping 10.0.2.2; programs: httpd, fetch, nc, host (in sh)");
         Line("arp", "ARP cache: who has which MAC");
         Line("dhcp", "ask for an address again");
         Line("netstat", "TCP connections and UDP sockets");

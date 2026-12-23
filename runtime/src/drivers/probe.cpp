@@ -6,6 +6,7 @@ namespace neko::drivers {
 
 void probe_virtio_blk(uint32_t pci);
 void probe_virtio_net(uint32_t pci);
+void probe_realtek(uint32_t pci);
 void probe_ahci(uint32_t pci);
 void probe_nvme(uint32_t pci);
 void probe_xhci(uint32_t pci);
@@ -35,6 +36,10 @@ void init() {
         }
         if (d->vendor_id == 0x1234 && d->device_id == 0x1111) {  // QEMU/Bochs VGA, bochs-display
             probe_bochs(i);
+            continue;
+        }
+        if (d->vendor_id == 0x10ec && (d->device_id == 0x8168 || d->device_id == 0x8139)) {
+            probe_realtek(i);
             continue;
         }
         if (d->vendor_id != 0x1AF4) continue;

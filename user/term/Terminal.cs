@@ -257,7 +257,7 @@ public static unsafe class Program
                 }
             }
             if (i <= rowEnd)
-                n += Encode(_cells[i].Cp, text + n);
+                n += Font.EncodeCodepoint(_cells[i].Cp, text + n);
         }
         App.SetClipboard(text, n);
         Memory.Free(text);
@@ -393,33 +393,9 @@ public static unsafe class Program
         byte* utf8 = stackalloc byte[MaxLine * 4 + 2];
         int n = 0;
         for (int i = 0; i < _lineLength; i++)
-            n += Encode(_line.Chars[i], utf8 + n);
+            n += Font.EncodeCodepoint(_line.Chars[i], utf8 + n);
         utf8[n++] = (byte)'\n';
         File.WriteBytes(_shellIn, utf8, (ulong)n);
-    }
-
-    static int Encode(uint cp, byte* o)
-    {
-        if (cp < 0x80) {
-            o[0] = (byte)cp;
-            return 1;
-        }
-        if (cp < 0x800) {
-            o[0] = (byte)(0xC0 | (cp >> 6));
-            o[1] = (byte)(0x80 | (cp & 0x3F));
-            return 2;
-        }
-        if (cp < 0x10000) {
-            o[0] = (byte)(0xE0 | (cp >> 12));
-            o[1] = (byte)(0x80 | ((cp >> 6) & 0x3F));
-            o[2] = (byte)(0x80 | (cp & 0x3F));
-            return 3;
-        }
-        o[0] = (byte)(0xF0 | (cp >> 18));
-        o[1] = (byte)(0x80 | ((cp >> 12) & 0x3F));
-        o[2] = (byte)(0x80 | ((cp >> 6) & 0x3F));
-        o[3] = (byte)(0x80 | (cp & 0x3F));
-        return 4;
     }
 
     // ---------------------------------------------------------------- history (as UTF-8 lines)
@@ -436,7 +412,7 @@ public static unsafe class Program
         byte* dst = &_history->Lines[_historyCount * 256];
         int n = 0;
         for (int i = 0; i < _lineLength && n < 250; i++)
-            n += Encode(_line.Chars[i], dst + n);
+            n += Font.EncodeCodepoint(_line.Chars[i], dst + n);
         dst[n] = 0;
         _historyCount++;
         _historyAt = _historyCount;

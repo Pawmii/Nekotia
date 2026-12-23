@@ -72,6 +72,11 @@ void deliver(uint32_t index, const void* frame, uint64_t length) {
 
 uint32_t count() { return __atomic_load_n(&g_count, __ATOMIC_ACQUIRE); }
 
+bool link_up(uint32_t index) {
+    Interface* f = get(index);
+    return f && (!f->ops->link_up || f->ops->link_up(f->context));
+}
+
 bool info(uint32_t index, Info& out) {
     Interface* f = get(index);
     if (!f) return false;

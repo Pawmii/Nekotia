@@ -20,6 +20,8 @@ public static unsafe class Render
 
     public static Rect LauncherButtonRect() => new Rect(6, Desktop.Height - Desktop.PanelHeight + 4, 96, Desktop.PanelHeight - 8);
 
+    public static Rect FilesRect() => new Rect(112, Desktop.Height - Desktop.PanelHeight + 4, 38, Desktop.PanelHeight - 8);
+
     public static Rect ClockRect() => new Rect(Desktop.Width - 186, Desktop.Height - Desktop.PanelHeight, 186, Desktop.PanelHeight);
 
     static int TaskCount()
@@ -36,7 +38,7 @@ public static unsafe class Render
     /// Task button number `slot` (left to right).
     static Rect TaskRect(int slot, int count)
     {
-        int left = 112, right = Desktop.Width - 196;
+        int left = FilesRect().Right + 6, right = Desktop.Width - 196;
         int width = count > 0 ? (right - left) / count : 0;
         if (width > 190)
             width = 190;
@@ -210,6 +212,14 @@ public static unsafe class Render
         CatIcon(b, lb.X + 20, lb.Y + lb.H / 2 + 2, 8, Theme.Accent);
         font->Draw(b, lb.X + 38, lb.Y + (lb.H - font->Height) / 2, "Neko", Theme.Text);
         b->FillRect(new Rect(lb.Right + 6, p.Y + 9, 1, p.H - 18), 0x3D3756);
+
+        Rect files = FilesRect();
+        if (Desktop.HoverArea == Desktop.AreaFiles)
+            b->FillRoundRect(files, 6, Theme.SurfaceHover);
+        b->FillRoundRect(new Rect(files.X + 8, files.Y + 6, 10, 6), 2, 0xDB9146);
+        b->FillRoundRect(new Rect(files.X + 8, files.Y + 9, 22, 15), 3, 0xEAAA54);
+        b->FillRoundRect(new Rect(files.X + 10, files.Y + 11, 18, 7), 1, 0xFFF2D3);
+        b->FillRoundRect(new Rect(files.X + 8, files.Y + 13, 22, 11), 2, 0xFFD37D);
 
         // tasks
         int count = TaskCount(), slot = 0;

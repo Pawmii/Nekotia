@@ -14,7 +14,7 @@ public static unsafe class Network
     {
         if (Stack.Up)
             return true;
-        Terminal.WriteLine("no network interface (QEMU: -netdev user,id=n0 -device virtio-net-pci,netdev=n0 — `make run` adds it)");
+        Terminal.WriteLine("no supported Ethernet adapter (check lspci and dmesg)");
         return false;
     }
 
@@ -30,6 +30,8 @@ public static unsafe class Network
         Terminal.Write("  MAC ");
         Stack.WriteMac(Stack.Mac);
         Terminal.WriteLine($"  MTU {info.Mtu}");
+        if (!NetDevice.LinkUp(Stack.Device))
+            Terminal.WriteLine("      link down: check the Ethernet cable, then run dhcp");
         if (Stack.Configured) {
             Terminal.Write("      inet ");
             Stack.WriteIp(Stack.Address);
@@ -39,6 +41,10 @@ public static unsafe class Network
             Stack.WriteIp(Stack.Gateway);
             Terminal.Write("  dns ");
             Stack.WriteIp(Stack.Dns);
+            if (Stack.SecondaryDns != 0) {
+                Terminal.Write(", ");
+                Stack.WriteIp(Stack.SecondaryDns);
+            }
             Terminal.WriteLine();
             Terminal.Write("      DHCP server ");
             Stack.WriteIp(Nekotia.OS.Net.Dhcp.Server);
@@ -54,6 +60,10 @@ public static unsafe class Network
     {
         if (!Ready())
             return;
+        if (!NetDevice.LinkUp(Stack.Device)) {
+            Terminal.WriteLine("dhcp: no link, check the Ethernet cable");
+            return;
+        }
         Terminal.Write("dhcp: asking… ");
         if (!Nekotia.OS.Net.Dhcp.Configure()) {
             Terminal.WriteLine(AnsiColor.BrightRed, "no answer");
@@ -170,14 +180,27 @@ public static unsafe class Network
     {
         if (!Ready())
             return;
-        uint ip = 0;
-        if (!Stack.ParseIp(args, out ip)) {
-            Terminal.WriteLine("usage: ping A.B.C.D [COUNT]   (e.g. ping 10.0.2.2 — the QEMU gateway)");
-            return;
-        }
         byte* rest = args;
         while (*rest != 0 && *rest != ' ')
             rest++;
+        if (rest == args || rest - args > 253) {
+            Terminal.WriteLine("usage: ping IP_OR_HOST [COUNT]");
+            return;
+        }
+        byte* name = stackalloc byte[254];
+        for (int i = 0; i < rest - args; i++)
+            name[i] = args[i];
+        name[rest - args] = 0;
+        uint ip = 0;
+        if (Dns.Resolve(name, out ip) < 0) {
+            if (!Stack.Configured)
+                Terminal.WriteLine("ping: no address (check ifconfig, then run dhcp)");
+            else if (Stack.Dns == 0)
+                Terminal.WriteLine("ping: DHCP supplied no DNS server");
+            else
+                Terminal.WriteLine("ping: DNS lookup failed");
+            return;
+        }
         while (*rest == ' ')
             rest++;
         int count = 4;
