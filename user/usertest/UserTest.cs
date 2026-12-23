@@ -15,6 +15,7 @@
 //   usertest sigterm                 waits for SIGTERM with a handler, then exits 5
 //   usertest sigspin                 computes for a while (integers and doubles) while signals rain on it; 0 = intact
 using Nekotia;
+using Nekotia.Gui;
 using Nekotia.User;
 
 namespace UserTest;
@@ -147,6 +148,7 @@ public static unsafe class Program
         Signals();
         Ipc();
         Devices();
+        WindowInput();
 
         if (_verbose || _failed > 0)
             Console.WriteLine($"usertest: {_passed} passed, {_failed} failed");
@@ -448,6 +450,76 @@ public static unsafe class Program
         File.Close((int)listener);
         File.Close((int)shm);
         Check(Channel.Connect("usertest-ipc") == Process.ErrNotFound, "closing the listener frees the name");
+    }
+
+    // Exercise the real display channel without a framebuffer. A slow reader leaves the channel
+    // full just as it presents a buffer and the user clicks, releases the button and closes it.
+    static void WindowInput()
+    {
+        if (!WindowServer.Start(640, 480))
+            return; // usertest launched from a running desktop
+        int fd = (int)Channel.Connect(Protocol.ServiceName);
+        int shm = (int)SharedMemory.Create(4096);
+        Message m = default;
+        m.Type = Protocol.CreateWindow;
+        m.Window = 1;
+        m.Width = m.Height = 8;
+        m.Flags = Protocol.FlagDoubleBuffered;
+        Channel.Send(fd, &m, (ulong)sizeof(Message), shm);
+        File.Close(shm);
+        PollFd* fds = stackalloc PollFd[WindowServer.MaxClients + 1];
+        Pump(fds); // accept
+        Pump(fds); // create
+        ServerEvent e = default;
+        if (!WindowServer.NextEvent(out e) || e.Type != ServerEvent.WindowNew) {
+            Check(false, "display: create a test window");
+            return;
+        }
+        for (int i = 0; i < 256; i++)
+            WindowServer.SendPointer(e.Window, Protocol.PointerMove, i, 0, 0, 0, 0);
+        WindowServer.SendPointer(e.Window, Protocol.PointerButton, 4, 4, 0, 1, 0);
+        WindowServer.SendPointer(e.Window, Protocol.PointerButton, 4, 4, 0, 0, 0);
+        WindowServer.SendClose(e.Window);
+        // More than a local queue's worth of lower priority events should not evict the click or Close.
+        for (int i = 0; i < 160; i++)
+            WindowServer.SendPointer(e.Window, Protocol.PointerWheel, 4, 4, 0, 1, 0);
+        m.Type = Protocol.Damage;
+        Channel.Send(fd, &m, (ulong)sizeof(Message), -1);
+        Pump(fds);
+        PollFd p = default;
+        p.Fd = fd;
+        p.Events = Poll.In;
+        bool pressed = false, clicked = false, close = false, release = false;
+        for (int pass = 0; pass < 4; pass++) {
+            while (Poll.Wait(&p, 1, 0) > 0 && Channel.Receive(fd, &m, (ulong)sizeof(Message), null) > 0) {
+                if (m.Type == Protocol.Pointer && m.Code == Protocol.PointerButton) {
+                    if (m.Value == 1)
+                        pressed = true;
+                    else if (pressed)
+                        clicked = true;
+                }
+                if (m.Type == Protocol.Close)
+                    close = clicked;
+                if (m.Type == Protocol.Release && m.Value == 1)
+                    release = true;
+            }
+            if (!Pump(fds))
+                break;
+        }
+        Check(close && release, "display: button pair, close and buffer release survive a full channel");
+        File.Close(fd);
+        Pump(fds);
+        WindowServer.Release(e.Window);
+        File.Close(WindowServer.ListenFd);
+    }
+
+    static bool Pump(PollFd* fds)
+    {
+        int count = WindowServer.FillPoll(fds, 0);
+        if (Poll.Wait(fds, (uint)count, 0) <= 0)
+            return false;
+        WindowServer.Dispatch(fds, count);
+        return true;
     }
 
     // ---------------------------------------------------------------- signals

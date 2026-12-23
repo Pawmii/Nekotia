@@ -31,14 +31,11 @@ public unsafe struct Window
 /// </summary>
 public static unsafe class App
 {
-    const int PendingMax = 64;
-
     static int _fd = -1;
     static int _screenWidth, _screenHeight;
     static uint _nextId = 1;
     static Font _font;
-    static Message* _pending;    // messages that arrived while Present waited for a Release
-    static int _pendingHead, _pendingCount;
+    static PendingMessages _pending;   // input received while waiting for a reply
 
     /// <summary>The channel to the server (to poll it together with other fds — check HasPending too).</summary>
     public static int Fd => _fd;
@@ -46,7 +43,7 @@ public static unsafe class App
     public static int ScreenHeight => _screenHeight;
 
     /// <summary>Messages already received and waiting for Next (poll would not show them).</summary>
-    public static bool HasPending => _pendingCount > 0;
+    public static bool HasPending => _pending.Any;
 
     /// <summary>The system font (Terminus 8×16), loaded by Connect.</summary>
     public static Font* SystemFont
@@ -66,7 +63,7 @@ public static unsafe class App
         if (fd < 0)
             return fd;
         _fd = (int)fd;
-        _pending = Memory.NewArray<Message>(PendingMax);
+        _pending.Clear();
         Message m = default;
         m.Type = Protocol.Hello;
         m.Value = Protocol.Version;
@@ -107,16 +104,6 @@ public static unsafe class App
         if (fdOut >= 0)
             File.Close(fdOut);
         return n;
-    }
-
-    static void Keep(Message* m)
-    {
-        if (_pendingCount == PendingMax) {   // full: the oldest goes
-            _pendingHead = (_pendingHead + 1) % PendingMax;
-            _pendingCount--;
-        }
-        _pending[(_pendingHead + _pendingCount) % PendingMax] = *m;
-        _pendingCount++;
     }
 
     /// <summary>Two buffers of width × height pixels, mapped here: the fd (to attach) and the address.</summary>
@@ -223,7 +210,7 @@ public static unsafe class App
                     break;
                 continue;
             }
-            Keep(&got);
+            _pending.Push(&got);
         }
         // Bring the other buffer up to date (both differ only in what this frame changed), then draw there.
         uint* from = w.Canvas.Pixels;
@@ -307,7 +294,7 @@ public static unsafe class App
                 if (fdOut >= 0)
                     File.Close(fdOut);
                 if (got.Type != Protocol.Release)
-                    Keep(&got);
+                    _pending.Push(&got);
                 continue;
             }
             long length = 0;
@@ -358,10 +345,9 @@ public static unsafe class App
     public static int Next(out Message m, long timeoutMs)
     {
         m = default;
-        if (_pendingCount > 0) {
-            m = _pending[_pendingHead];
-            _pendingHead = (_pendingHead + 1) % PendingMax;
-            _pendingCount--;
+        if (_pending.Any) {
+            m = *_pending.First;
+            _pending.Pop();
             return 1;
         }
         if (_fd < 0)

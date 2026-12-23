@@ -8,6 +8,8 @@ public struct ServerClient
     public bool Used;
     public int Fd;
     public bool Greeted;
+    internal PendingMessages Outbox;
+    internal bool RetryRelease;
     public bool OwesClipboard;   // its ClipboardData did not fit into its queue: sent again until it does
 }
 
@@ -129,6 +131,8 @@ public static unsafe class WindowServer
                 continue;
             fds[n].Fd = _clients[i].Fd;
             fds[n].Events = Poll.In;
+            if (_clients[i].Outbox.Any || _clients[i].OwesClipboard || _clients[i].RetryRelease)
+                fds[n].Events |= Poll.Out;
             fds[n].Ready = 0;
             _pollClient[_pollCount++] = i;
             n++;
@@ -139,14 +143,6 @@ public static unsafe class WindowServer
     /// <summary>Accepts new clients and reads what the ready ones sent (after Poll.Wait on the array FillPoll made).</summary>
     public static void Dispatch(PollFd* fds, int count)
     {
-        for (int i = 0; i < MaxClients; i++) {   // clipboard answers that did not fit last time
-            if (_clients[i].Used && _clients[i].OwesClipboard)
-                SendClipboard(i);
-        }
-        for (int i = 0; i < MaxWindows; i++) {   // releases that did not fit last time
-            if (_windows[i].Used && _windows[i].OwedRelease != 0)
-                SendRelease(i);
-        }
         for (int k = 0; k < _pollCount && _pollBase + k < count; k++) {
             PollFd* p = &fds[_pollBase + k];
             if (p->Ready == 0)
@@ -155,7 +151,31 @@ public static unsafe class WindowServer
                 Accept();
                 continue;
             }
-            Drain(_pollClient[k]);
+            int client = _pollClient[k];
+            if ((p->Ready & Poll.Out) != 0)
+                Flush(client);
+            if ((p->Ready & (Poll.In | Poll.Hup | Poll.Bad)) != 0)
+                Drain(client);
+        }
+    }
+
+    // A client waiting inside Present or GetClipboard must get its reply even during input floods.
+    static void Flush(int client)
+    {
+        ServerClient* c = &_clients[client];
+        if (c->RetryRelease) {
+            c->RetryRelease = false;
+            for (int i = 0; i < MaxWindows; i++) {
+                if (_windows[i].Used && _windows[i].Client == client && _windows[i].OwedRelease != 0)
+                    SendRelease(i);
+            }
+        }
+        if (c->OwesClipboard)
+            SendClipboard(client);
+        while (c->Outbox.Any) {
+            if (Channel.Send(c->Fd, c->Outbox.First, (ulong)sizeof(Message), -1) == Process.ErrBusy)
+                return;
+            c->Outbox.Pop();
         }
     }
 
@@ -206,7 +226,8 @@ public static unsafe class WindowServer
                 Kill(i);
         }
         File.Close(_clients[c].Fd);
-        _clients[c].Used = false;
+        _clients[c].Outbox.Clear();
+        _clients[c] = default;
     }
 
     static int Find(int client, uint id)
@@ -437,8 +458,10 @@ public static unsafe class WindowServer
     {
         if (client < 0 || client >= MaxClients || !_clients[client].Used)
             return;
-        // Never wait for a client: when its queue is full the message is dropped (a stuck client only hurts itself).
-        Channel.Send(_clients[client].Fd, m, (ulong)sizeof(Message), -1);
+        ServerClient* c = &_clients[client];
+        if (c->Outbox.Any || c->RetryRelease || c->OwesClipboard ||
+            Channel.Send(c->Fd, m, (ulong)sizeof(Message), -1) == Process.ErrBusy)
+            c->Outbox.Push(m);
     }
 
     /// The client waits for this one, so it must not be lost: kept owed until it fits into the queue.
@@ -453,7 +476,9 @@ public static unsafe class WindowServer
         m.Type = Protocol.Release;
         m.Window = w->Id;
         m.Value = (uint)(w->OwedRelease - 1);
-        if (Channel.Send(_clients[w->Client].Fd, &m, (ulong)sizeof(Message), -1) != Process.ErrBusy)
+        if (Channel.Send(_clients[w->Client].Fd, &m, (ulong)sizeof(Message), -1) == Process.ErrBusy)
+            _clients[w->Client].RetryRelease = true;
+        else
             w->OwedRelease = 0;
     }
 

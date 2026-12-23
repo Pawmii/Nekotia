@@ -62,7 +62,7 @@ public static unsafe class Desktop
     static int _drag, _dragWindow = -1, _dragOffsetX, _dragOffsetY;
     // Live resizing: the size the pointer asks for, and the Configure the client has not answered yet.
     static int _resizeWindow = -1, _wantWidth, _wantHeight;
-    static bool _configureOutstanding;
+    static bool _configureOutstanding, _resizePending;
     static ulong _configureSentMs;
     static ulong _lastTitleClick;
     static int _lastTitleWindow = -1;
@@ -311,6 +311,8 @@ public static unsafe class Desktop
         ServerWindow* w = WindowServer.Get(i);
         if ((w->Flags & Protocol.FlagFixedSize) != 0)
             return;
+        if (_resizeWindow == i)
+            _resizeWindow = -1;
         if (w->Maximized) {
             w->Maximized = false;
             DamageWindow(i);
@@ -331,12 +333,17 @@ public static unsafe class Desktop
     /// not answered for 250 ms — so a slow client is never flooded and a fast one follows the pointer.
     static void SendResize()
     {
+        // The client can snap to a character grid or enforce a minimum size. Only a new
+        // pointer position warrants another request, even if the reply differs in pixels.
+        if (!_resizePending)
+            return;
         ServerWindow* w = WindowServer.Get(_resizeWindow);
         if (w == null || !w->Used || w->Dying)
             return;
-        if (_wantWidth == w->Width && _wantHeight == w->Height)
-            return;
         if (_configureOutstanding && Time.UptimeMs() - _configureSentMs < 250)
+            return;
+        _resizePending = false;
+        if (!_configureOutstanding && _wantWidth == w->Width && _wantHeight == w->Height)
             return;
         WindowServer.SendConfigure(_resizeWindow, _wantWidth, _wantHeight);
         _configureOutstanding = true;
@@ -394,12 +401,16 @@ public static unsafe class Desktop
                 }
                 if (_resizeWindow == e->Window)
                     _resizeWindow = -1;
+                if (_lastTitleWindow == e->Window)
+                    _lastTitleWindow = -1;
                 bool focused = Focus == e->Window;
                 WindowServer.Release(e->Window);
                 if (focused) {
                     Focus = -1;
                     SetFocus(TopWindow(-1));
                 }
+                if (_drag == DragNone && _grab < 0)
+                    UpdateHover();
                 DamageRect(Render.PanelRect());
                 break;
             }
@@ -548,6 +559,7 @@ public static unsafe class Desktop
             ServerWindow* w = WindowServer.Get(_dragWindow);
             _wantWidth = Clamp(x - w->X + _dragOffsetX, 120, Width);
             _wantHeight = Clamp(y - w->Y + _dragOffsetY, 60, Height);
+            _resizePending = true;
             SendResize();
         } else if (_grab >= 0) {
             ServerWindow* w = WindowServer.Get(_grab);
@@ -713,6 +725,7 @@ public static unsafe class Desktop
                 _wantWidth = win->Width;
                 _wantHeight = win->Height;
                 _configureOutstanding = false;
+                _resizePending = false;
                 break;
         }
     }

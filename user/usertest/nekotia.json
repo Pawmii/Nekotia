@@ -9,6 +9,7 @@
     "../../sdk/Nekotia.Sdk/Maths.cs",
     "../../sdk/Nekotia.Sdk/Text.cs",
     "../../sdk/Nekotia.User",
+    "../../sdk/Nekotia.Gui",
     "."
   ],
   "output": "../../build/user/usertest/gen",
