@@ -61,14 +61,16 @@ check(csFunction('Nekotia::OS::Kernel::MountDisk()::$_1::operator()() const') ==
     const port = 20000 + Math.floor(Math.random() * 20000);
     const launch = await request('launch', {
         cwd: root, display: false, gdbPort: port,
-        makeArgs: ['NET_FLAGS=-netdev user,id=net0 -device virtio-net-pci,netdev=net0'],
+        // TCG can install kernel breakpoints before the bootloader maps the higher half.
+        makeArgs: ['ACCEL=-accel tcg', 'NET_FLAGS=-netdev user,id=net0 -device virtio-net-pci,netdev=net0'],
     });
     check(launch.success, 'launch: make debug, QEMU paused, gdb connected', launch.message);
     if (!launch.success) return finish(s);
     await waitEvent((e) => e.event === 'initialized');
 
-    const kernel = path.join(root, 'kernel/Kernel.cs');
-    const kline = lineOf('kernel/Kernel.cs', 'Log.Info($"disk: /dev/vda (FAT32) mounted');
+    const bootVolume = 'kernel/Boot/BootVolume.cs';
+    const kernel = path.join(root, bootVolume);
+    const kline = lineOf(bootVolume, 'Log.Info($"disk: /dev/{deviceName} (FAT32) mounted');
     const shell = path.join(root, 'kernel/Shell/Shell.neko');
     const sline = lineOf('kernel/Shell/Shell.neko', 'Log.StopBootCapture();');
     const b1 = await request('setBreakpoints', { source: { path: kernel }, breakpoints: [{ line: kline }] });
@@ -87,21 +89,21 @@ check(csFunction('Nekotia::OS::Kernel::MountDisk()::$_1::operator()() const') ==
     check(threads.body.threads.length === 4 && threads.body.threads[0].name === 'CPU 0', 'threads are the 4 CPUs', JSON.stringify(threads.body));
     let stack = await request('stackTrace', { threadId: st.body.threadId });
     let top = stack.body.stackFrames[0];
-    check(top.name === 'Kernel.MountDisk' && top.source.path === kernel && top.line === kline, 'top frame: Kernel.MountDisk at the C# line', JSON.stringify(top));
+    check(top.name === 'BootVolume.ReportMount' && top.source.path === kernel && top.line === kline, 'top frame: BootVolume.ReportMount at the C# line', JSON.stringify(top));
     check(stack.body.stackFrames.some((f) => f.name === 'Kernel.Start'), 'the stack reaches Kernel.Start', stack.body.stackFrames.map((f) => f.name).join(' < '));
 
     const scopes = await request('scopes', { frameId: top.id });
     const locals = await request('variables', { variablesReference: scopes.body.scopes[0].variablesReference });
-    const m = locals.body.variables.find((v) => v.name === 'm');
-    check(m && m.type === 'MountInfo' && m.variablesReference > 0, 'locals: `m` is a MountInfo struct', JSON.stringify(locals.body.variables));
-    const dev = locals.body.variables.find((v) => v.name === 'dev');
+    const m = locals.body.variables.find((v) => v.name === 'mount');
+    check(m && m.type === 'MountInfo' && m.variablesReference > 0, 'locals: `mount` is a MountInfo struct', JSON.stringify(locals.body.variables));
+    const dev = locals.body.variables.find((v) => v.name === 'deviceName');
     check(dev && dev.type === 'byte*' && /"vda"/.test(dev.value), 'locals: byte* strings show their text', JSON.stringify(dev));
     if (m) {
         const fields = await request('variables', { variablesReference: m.variablesReference });
         const free = fields.body.variables.find((v) => v.name === 'free_bytes');
         check(free && free.type === 'ulong' && parseInt(free.value, 10) > 0, 'expand m: free_bytes is a ulong > 0', JSON.stringify(fields.body.variables));
     }
-    const ev = await request('evaluate', { expression: 'm.TotalBytes > m.FreeBytes', frameId: top.id, context: 'watch' });
+    const ev = await request('evaluate', { expression: 'mount.TotalBytes > mount.FreeBytes', frameId: top.id, context: 'watch' });
     check(ev.success && ev.body.result === 'true', 'evaluate a C# expression in the frame', JSON.stringify(ev.body || ev.message));
     const raw = await request('evaluate', { expression: '`info breakpoints', context: 'repl' });
     check(raw.success && /crash::fail/.test(raw.body.result), 'raw gdb command in the Debug Console; panic breakpoints are set', raw.body && raw.body.result);

@@ -853,7 +853,7 @@ public static unsafe class SelfTest
             DiskTest("ram0");
             return;
         }
-        if (!Str.StartsWith(Kernel.Info->CommandLine, "test"))
+        if (!Kernel.IntegrationTests)
             return;
         Check(Block.Find("vda") >= 0, "disk: virtio-blk found the test disk (vda)");
         Check(Block.Find("sda") >= 0, "disk: AHCI found the SATA test disk (sda)");
@@ -1071,7 +1071,7 @@ public static unsafe class SelfTest
             if (Block.Find("ram1") < 0)
                 Block.AddRamDisk("ram1", 40 * 1024 * 1024);
             dev = Str.Bytes("ram1");
-        } else if (Str.StartsWith(Kernel.Info->CommandLine, "test") && Block.Find("vdb") >= 0) {
+        } else if (Kernel.IntegrationTests && Block.Find("vdb") >= 0) {
             dev = Str.Bytes("vdb");
         }
         if (dev == null)
