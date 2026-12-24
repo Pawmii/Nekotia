@@ -151,6 +151,7 @@ NVIDIA на GPU, запуск GSP, передача данных по DMA и Vul
 | `0xd051` (только интеграционный nvtest без поддерживаемого GPU) | Синхронная проверка точного нативного CPU pin ABI на собственных реально отображённых RW/RO страницах с release и отказом для shared/unmapped; нет возвращаемого пользователю token/PFN или DMA |
 | `0xd052` (только интеграционный nvtest) | Реальный жизненный цикл анонимных ControlState и точная идентичность защищённого опубликованного control node. Не RM-клиент, не выдача полномочий |
 | `0xd053` (только интеграционный nvtest) | 11 реальных отказов выделения pinned NvLog/DBG startup, остановка/rollback/retry до публикации и проверка текущего состояния. Не OBJSYS |
+| `0xd054` (только интеграционный nvtest) | Совместимая проверенная immutable native MCFG: 1 — точный size/copy ABI и отказы неверных запросов, 0 — фактическая недоступность/несовместимость. Не раскрывает пользователю таблицу/адрес и не даёт PCI config access или DMA |
 
 В четырёх прошедших штатных BIOS/UEFI прогонах без прошивок и с ними
 (243/0 каждый) были фактически проверены защищённые метаданные capabilities,
@@ -798,6 +799,32 @@ eventfd, отдельно измерены timeout и EINTR;
 Это level-triggered/oneshot подмножество (EPOLLET остаётся level),
 не полная Linux epoll семантика, не GPU events/IRQ или capability.
 
+**Обычные eventfd/timerfd и проверенный MCFG ABI.** Срез `1aaa467`:
+все **16** реальных BIOS/UEFI прогонов прошли полные тесты. NVIDIA
+stock/с прошивками/Intel DMAR — шесть по 243/0; обычный профиль и
+writable MMIO — четыре по 239/0; Vulkan/EGL loader-only и compositor
+IPC-only — шесть по 240/0. Во всех 16 журналах реальные собственные
+eventfd/timerfd прошли атомарное чтение и запись ровно uint64, EAGAIN
+на пустом или переполненном неблокирующем счётчике, semaphore credits,
+двух конкурирующих читателей одного действительного credit, blocking
+writer после фактического drain через alias, периодическое истечение,
+disarm/rearm и EINTR с последующим действительным credit/expiration.
+Отдельно собственный MONOTONIC timer с представимым предельным
+абсолютным deadline оставался неготовым, затем его короткий rearm
+реально будил ограниченного читателя. Ожидания предельного срока
+не было; конечная внутренняя порция ожидания ограничена, абсолютный
+deadline перепроверяется, не фабрикуется истечение. Маркеры:
+`actual eventfd/timerfd atomic credits, bounded waits, rearm and interrupt recovery verified`;
+`native finite far-deadline timer remains unready and bounded actual rearm verified`.
+Это обычные события и таймеры ядра, не IRQ/таймер RTX и не полный Linux poll ABI.
+
+В каждом из шести NVIDIA stock/FW/DMAR гостевых журналов получен
+`immutable native MCFG contract verified (discovery only, no DMA grant)`
+и `0xd054 = 1` на реальной совместимой Q35 MCFG. Проверены
+неизменяемый снимок и точный vendor size/copy ABI, не разрешение
+на доступ к PCI конфигурации и не готовая DMA-область. Физическая веха
+полного RM/владения/DMA/GSP остаётся впереди.
+
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
 `build/nvidia-owned-mmio/`; код fixture присутствует только с
@@ -947,15 +974,15 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `86cfcdd`). В `build/nvidia/audit/native/native.json` сравнивайте именно
+  `1aaa467`). В `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
-  | Область аудита | Внешних имён до учёта ядра | После 122 экспортов ядра |
+  | Область аудита | Внешних имён до учёта ядра | После 125 экспортов ядра |
   |---|---:|---:|
-  | `raw_combined_link`: глобальные startup/driver roots | 178 | **56** |
-  | `raw_runtime_extended_link`: расширенный runtime/очередь | 180 | **58** |
-  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 250 | **128** |
+  | `raw_combined_link`: глобальные startup/driver roots | 181 | **56** |
+  | `raw_runtime_extended_link`: расширенный runtime/очередь | 183 | **58** |
+  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 253 | **128** |
 
   Расширенный набор добавляет два **явных будущих условия интеграции**
   `neko_nv_full_rm_work_ready` и `neko_nv_full_rm_device_work_ready`, а не

@@ -256,6 +256,8 @@
 - [x] Реально проверены 11 NvLog/DBG отказов выделения и startup retry, точный CPU pin/unpin ABI на собственных RW/RO страницах с shared/unmapped отказом, защищённая identity ControlState node; 12 штатных прогонов, без токена/PFN/user grant или DMA
 - [x] Native scatter RAM: реальные adjacent owner leases, WB, partial-map rollback и strict PTE/TLB/frame retirement; не VRAM или DMA
 - [x] Нативные слабые epoll File-наблюдения: alias/reuse, точный ADD/MOD/DEL, last close, fork/dup, oneshot и реальное уведомление ожидания; 14 BIOS/UEFI прогонов, не полный Linux epoll/GPU event
+- [x] Обычные eventfd/timerfd: истинные atomic credits, неблокирующее переполнение, competing reader и rearm/interrupt, включая bounded rearm предельного конечного deadline; реальные 16 BIOS/UEFI прогонов, не GPU events
+- [x] Immutable native MCFG vendor size/copy ABI на действительной совместимой Q35 таблице (stock/FW/DMAR шесть гостевых прогонов), не PCI config access или DMA
 - [x] Раздельный raw-аудит: глобальный 56, runtime extended 58 (2 будущих gate), per-device 128 (126 ABI + 2 gate, ещё 70 сверх extended); промежуточные объекты не выполняются
 - [ ] Запустить полный RM на карте, обработать настоящий GPU IRQ, подтвердить готовность GSP и проверить буфер в VRAM
 - [x] Гостевой glibc 2.36 + Vulkan loader 1.3.239: настоящий клиент достиг `main` и правильно сообщил
