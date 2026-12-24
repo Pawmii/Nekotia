@@ -1005,6 +1005,25 @@ UART-loop на собственном детерминированном backend
 bounded transmit/drain и захват эмулятором, не приём данных физическим
 удалённым устройством.
 
+**Отдельный actual intentional fatal diagnostic.** Срез `901a639`,
+`make test-panic-early`: два изолированных non-NVIDIA Q35 TCG образа
+(один и тот же тестовый ISO, по одному CPU в BIOS/UEFI, без обычных
+дисков, сети или pass-through) подтвердили в точном порядке локальные
+UART probe/drain, подписанный `platform.drv`, фактическое SMP 1/1,
+`[panic-fixture] invoking intentional kernel panic`, затем
+`[panic-early] STOP 0x000000E2` и настоящий обычный fatal report
+`STOP 0x000000E2 KERNEL_PANIC` с сообщением `intentional early serial diagnostic test`
+и штатной подсказкой reboot/report. Каждый маркер ровно один раз; оба
+процесса QEMU завершены внешним ограниченным timeout **124** после
+получения отчёта. Это ожидаемый non-return намеренной остановки,
+не успех обычного selftest; не было guest success exit или admission
+refusal. Архив `build/nvidia-experiments/panic-early-901a639/`.
+Проверена ранняя диагностическая строка и фактический fatal-report path
+в эмуляторе, без намеренного удержания блокировок/воспроизведения deadlock.
+Не подтверждены внешнее физическое устройство-приёмник, все fault paths,
+аппаратное восстановление или готовность 3D. Обычная полная матрица для
+нового среза учитывается отдельно.
+
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
 `build/nvidia-owned-mmio/`; код fixture присутствует только с
