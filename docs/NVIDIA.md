@@ -1055,6 +1055,42 @@ firmware pair/partial/absent результаты. Отдельный intentiona
 не живой экспорт памяти, RM client/event provider, GSP или DMA grant.
 Новая аппаратная проверка не требуется.
 
+**Отдельные измеренные FirmwareReported framebuffer facts.** Срез
+`2a138f8`, `make test-firmware-fb-facts`: отдельный ранний non-NVIDIA
+Q35 TCG с одним CPU и VGA std, только kernel и аутентифицированные
+составляющие Arch Limine 12.11.1-1 (проверенные подпись кэш-пакета и
+SHA-256 boot-файлов); без обычного initrd/driver modules, PCI, нового
+PMM/CR3/PAT или нормального selftest. В BIOS и UEFI фактически получены
+ровно по одному упорядоченному UART probe/drain и четыре скалярных
+строки `firmware-fb`, включая точный итог
+`FirmwareReported provenance only; no native retirement, scanout or owner`.
+Обе попытки реально завершились ISA debug-exit status **1**.
+
+Оригинальная карта памяти Limine base3: BIOS **16** entries и **7**
+проверенных BTR table pages, UEFI **33** entries и **5** table pages.
+Оба наблюдения: один framebuffer **1280×800**, pitch **5120**, bpp 32,
+bytes/rounded **4096000**. Старые HHDM PTE: supervisor RW, NX **0**,
+PAT index **5** attribute **1**, **488/512/0** единиц 4K coverage по
+размеру leaf (1000 страниц). Это свойства наблюдавшихся исходных
+отображений, не утверждение effective MTRR/cache type всех aliases.
+Ни пиксели, ни адреса не выводились, новых mappings/scanout не создавалось.
+
+Первый build-only срез `3d60256` отклонён до VM: раннее noreturn ядро
+не содержит ненужные обычные PCI/VFS exports, обычные signed driver
+modules не линковались. Исправление — минимальный настоящий optical
+kernel ISO без module_path, не фиктивные exports или platform signature.
+Срез `cc26505` напечатал те же факты в обоих режимах, но host получил
+124: в QEMU 11.1.3 `-no-shutdown` ставил shutdown request от ISA
+debug-exit на паузу вместо завершения. Удалён только этот unintended
+флаг отдельного runner; timeout не был переоценён как success, точный
+status 1 и проверки фактов сохранены. Архивы
+`build/nvidia-experiments/firmware-fb-build-blocked-3d60256/`,
+`firmware-fb-timeout-cc26505/` и `firmware-fb-facts-2a138f8/` в том же
+каталоге. Это доказательство FirmwareReported provenance в двух
+конкретных VM-профилях, не headless поддержка, физический scanout,
+retirement, владение framebuffer/GPU или аппаратная веха RTX. Полная
+обычная матрица учитывается отдельно.
+
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
 `build/nvidia-owned-mmio/`; код fixture присутствует только с
