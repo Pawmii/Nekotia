@@ -236,6 +236,16 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, 0xd033, 0UL) == 1); // firmware screen origin only, never a fabricated GPU match
     CHECK(ioctl(fd, 0xd034, 0UL) == 1); // actual NVOC private probe catalog, not full RM/engine init
     CHECK(capability_metadata_checks(fd,no_gpu)==0);
+    CHECK(ioctl(fd,0xd03a,0UL)==1);
+    int system_facts = ioctl(fd,0xd03a,1UL);
+    CHECK(system_facts>=0 && !(system_facts>>6));
+    unsigned switch_fact=system_facts&3u, s0ix_fact=(system_facts>>2)&3u, notebook_fact=(system_facts>>4)&3u;
+    CHECK(switch_fact<=2 && s0ix_fact<=2 && notebook_fact<=2);
+    if (no_gpu) CHECK(switch_fact!=2); // no fabricated NVIDIA bridge; unknown is legitimate
+    CHECK(ioctl(fd,0xd03a,2UL)==-1 && errno==EINVAL);
+    static const char *fact_names[]={"unknown","no","yes"};
+    printf("nvtest: real platform facts NVSwitch=%s S0ix=%s notebook=%s\n",
+           fact_names[switch_fact],fact_names[s0ix_fact],fact_names[notebook_fact]);
     CHECK(ioctl(fd, 0xd036, 0UL) == 1); // truthful measured CC facts, not an attestation or confidential GPU grant
     CHECK(ioctl(fd, 0xd035, 0UL) == 1); // real native RM platform/time/barrier and checked debug registry callbacks
     CHECK(ioctl(fd, 0xd02e, 0UL) == 1);  // public fixed-vector interoperability only
