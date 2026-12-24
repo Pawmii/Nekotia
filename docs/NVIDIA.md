@@ -149,7 +149,8 @@ NVIDIA на GPU, запуск GSP, передача данных по DMA и Vul
 | `0xd04f` (фиксированная проверка) | 1 — реально недоступна допустимая нативная энтропия, операция P-384 отклонена с проверкой времени жизни и неизменности состояния; 2 — отдельная положительная математика при допустимом источнике. В QEMU проверено только 1. Не SPDM-аутентификация и не готовность ключей |
 | `0xd050` (только интеграционный nvtest) | Обычные непубликованные дескрипторы собственных тестовых `/dev/null`, commit/abort и реальное fork/exec; нет выдачи capability или доступа к чужому файлу |
 | `0xd051` (только интеграционный nvtest без поддерживаемого GPU) | Синхронная проверка точного нативного CPU pin ABI на собственных реально отображённых RW/RO страницах с release и отказом для shared/unmapped; нет возвращаемого пользователю token/PFN или DMA |
-| `0xd052` (только интеграционный nvtest) | Реальный жизненный цикл анонимных ControlState и точная идентичность защищённого опубликованного control node. Не RM-клиент, не выдача полномочий |
+| `0xd052` (только интеграционный nvtest) | Действительный именованный version-only control File, удерживаемый exact checked alias и weak watch с retirement после last close; завершённая prepublication проверка пустых storage owners. Не RM-клиент, не выдача полномочий |
+| `0xd058` (только интеграционный nvtest) | Исторический результат двух завершённых анонимных empty file-private fixtures, независимо от живых именованных control owners; не admission или GPU event |
 | `0xd053` (только интеграционный nvtest) | 11 реальных отказов выделения pinned NvLog/DBG startup, остановка/rollback/retry до публикации и проверка текущего состояния. Не OBJSYS |
 | `0xd054` (только интеграционный nvtest) | Совместимая проверенная immutable native MCFG: 1 — точный size/copy ABI и отказы неверных запросов, 0 — фактическая недоступность/несовместимость. Не раскрывает пользователю таблицу/адрес и не даёт PCI config access или DMA |
 | `0xd055` (только интеграционный nvtest) | Реальная ниже-4GiB private CPU RAM whole-compound/scatter и строгий retirement: 1 — проверено с отсутствующей usable high RAM, 2 — те же проверки при фактической usable high RAM. Не PFN/token, VRAM или DMA grant |
@@ -1143,6 +1144,36 @@ firmware, действия SMM/других producers, глобальный drai
 cache type, физический scanout/восстановление, владельца GPU или DMA.
 Код эксперимента не входит в рабочую сборку, новой аппаратной вехи RTX нет.
 
+**Actual named version-only control File с пустым nvfp.** Срез
+`ee97342`: вновь все **24** полных BIOS/UEFI прогона (14 NVIDIA по 243/0,
+4 обычных/writable MMIO по 239/0, 6 открытых loader/compositor IPC-only
+по 240/0). В каждом подписанном NVIDIA-госте после прежних 16 root-only
+lifecycle marks и до signed publication появился ровно один новый
+`actual control File prepublication empty nvfp ownership, independent locks and last-close verified; no RM admission or event channel`.
+Живой именованный version-only `/dev/nvidiactl` действительно содержит
+пустую native vendor nvfp storage и независимые locks; это не созданный
+RM client, auth/grant, GPU open или event channel. `0xd052` проверяет
+реальный удерживаемый именованный File, exact checked alias и weak
+watch с retirement после last close; конкурентные глобальные счётчики
+не используются как критерий postpublication. `0xd058` остаётся
+историческим фактом двух завершённых отдельных анонимных fixtures,
+в том числе пока действительные named owners живы.
+
+Во всех 14 NVIDIA-гостях фактически заполнена только собственная
+таблица FD обычными `/dev/null` (реальный RLIMIT_NOFILE=64, исходные
+занятые slots посчитаны); новый named control open отклонён EMFILE,
+освобождён один filler и получен настоящий новый named File именно
+в этом slot. Проверены fresh version/PID state, действительное
+согласование версии, `0xd052`/`0xd058` с живыми named opens и
+неизменённые прежние владельцы. Все временные descriptors освобождены,
+локальное исходное количество slots восстановлено. Точный marker
+`actual named control File EMFILE rollback, fresh open and historical fixture verified; no RM client`,
+в каждом таком госте единожды после отдельной действительной
+version-only poll/epoll denial проверки. Нет попыток гонки или
+утверждения о всех конкурентных postpublication владельцах.
+Сохранились прежние UART, ordinary wait, root/file/backing/firmware
+проверки; реальный RM/GPU/GUI этап ещё не готов.
+
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
 `build/nvidia-owned-mmio/`; код fixture присутствует только с
@@ -1384,15 +1415,15 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `c804338`). В `build/nvidia/audit/native/native.json` сравнивайте именно
+  `ee97342`). В `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
-  | Область аудита | Внешних имён до учёта ядра | После 145 экспортов ядра |
+  | Область аудита | Внешних имён до учёта ядра | После 144 экспортов ядра |
   |---|---:|---:|
-  | `raw_combined_link`: глобальные startup/driver roots | 201 | **56** |
-  | `raw_runtime_extended_link`: расширенный runtime/очередь | 203 | **58** |
-  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 260 | **115** |
+  | `raw_combined_link`: глобальные startup/driver roots | 200 | **56** |
+  | `raw_runtime_extended_link`: расширенный runtime/очередь | 202 | **58** |
+  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 259 | **115** |
 
   Расширенный набор добавляет два **явных будущих условия интеграции**
   `neko_nv_full_rm_work_ready` и `neko_nv_full_rm_device_work_ready`, а не
@@ -1404,6 +1435,11 @@ read-only/uncached отображение и снятие отдельного *
   Глобальная raw-компоновка проверяет 24 явно описанных замен закреплённых
   source units (`explicit_source_unit_replacements`); число unresolved
   ABI от добавления этих реально проверенных lifecycles не уменьшилось.
+  Сравнение архивного `c804338` с `ee97342` во всех трёх raw-срезах:
+  единственный удалённый разрешённый импорт — `vfs::dup(File*)`,
+  прежняя private alias проверка теперь использует уже импортированный
+  checked `vfs::try_dup`. Новых импортов нет; все missing rows
+  (со всеми аннотациями) и оба будущих условия точно совпадают.
   Отдельная raw-only replacement `osinit-registry-native.o` передаёт
   фактический статус обязательной registry initialization оригинальной
   границе отказа `sysConstruct`; исходник и компоновка проверены, но
