@@ -260,11 +260,24 @@ $(BUILD)/initrd.tar: nvidia-private-overlay
 endif
 
 # Real, unmodified open glibc/loader; no vendor ICD. Independent of all regular ISO targets.
-.PHONY: test-vulkan-loader
+.PHONY: test-vulkan-loader test-nvidia-intel-iommu
 test-vulkan-loader:
 	$(MAKE) BUILD=build/vulkan-oss-loader NVIDIA=0 NV_LOADER_SMOKE=1 test
 	@for mode in bios uefi; do log=build/vulkan-oss-loader/test-$$mode.log; \
 	    grep -aFq 'vkprobe: OSS loader-only passed:' "$$log" && grep -aFq '[vkloader] guest exit 0' "$$log" || exit 1; done
+
+test-nvidia-intel-iommu:
+	$(MAKE) BUILD=build/nvidia-intel-iommu NVIDIA=1 NVIDIA_FW_DIR= NV_DMAR_SMOKE=1 build/nvidia-intel-iommu/drivers/nvidia.sys check-nvidia test
+	@for mode in bios uefi; do grep -aFq 'nvtest: verified DMA topology profile 1' "build/nvidia-intel-iommu/test-$$mode.log" || exit 1; done
+
+ifeq ($(NV_DMAR_SMOKE),1)
+ifneq ($(NVIDIA):$(BUILD),1:build/nvidia-intel-iommu)
+$(error NV_DMAR_SMOKE requires the isolated test-nvidia-intel-iommu build)
+endif
+ifeq ($(strip $(OVMF)),)
+$(error test-nvidia-intel-iommu requires OVMF and both BIOS/UEFI results)
+endif
+endif
 
 ifeq ($(NV_LOADER_SMOKE),1)
 ifneq ($(NVIDIA):$(BUILD),0:build/vulkan-oss-loader)
@@ -297,6 +310,7 @@ $(BUILD)/initrd.tar: $(DRIVER_FILES) $(DRIVER_LICENSES) $(NV_FIRMWARE) $(USER_BI
 	$(foreach b,$(PORT_BINS),llvm-strip -o $(BUILD)/initrd_root/bin/$(notdir $(b)) $(b);)
 	$(if $(PORT_CERTS),mkdir -p $(BUILD)/initrd_root/etc/ssl && cp $(PORT_CERTS) $(BUILD)/initrd_root/etc/ssl/cert.pem)
 	$(if $(PORT_NETSURF_RES),mkdir -p $(BUILD)/initrd_root/usr/share && cp -r $(PORT_NETSURF_RES) $(BUILD)/initrd_root/usr/share/netsurf)
+	$(if $(filter 1,$(NV_DMAR_SMOKE)),mkdir -p $(BUILD)/initrd_root/etc && printf 'Intel DMAR integration fixture only\n' > $(BUILD)/initrd_root/etc/nvidia-intel-dmar-test)
 	tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf $@ -C $(BUILD)/initrd_root .
 	$(if $(filter 1,$(NV_PRIVATE_STACK)),tar --concatenate --file=$@ build/nvidia-userspace-overlay.tar)
 	$(if $(filter 1,$(NV_LOADER_SMOKE)),tar --concatenate --file=$@ build/vkprobe-oss/guest-overlay.tar)
@@ -385,7 +399,7 @@ TEST_FLAGS ?= -M q35 -cpu qemu64,+smep,+smap -m $(TEST_MEMORY) -smp 4 -display n
               -audiodev none,id=snd0 -device ich9-intel-hda -device hda-output,audiodev=snd0 \
               -device isa-debug-exit,iobase=0xf4,iosize=0x04
 # A BAR with no driver to race or display to corrupt. Never attaches on a normal boot.
-TEST_NV_BAR_FIXTURE = $(if $(filter 1,$(NVIDIA)),-device pci-testdev)
+TEST_NV_BAR_FIXTURE = $(if $(filter 1,$(NVIDIA)),-device pci-testdev) $(if $(filter 1,$(NV_DMAR_SMOKE)),-device intel-iommu)
 TEST_TIMEOUT ?= 60
 # TEST_NIC=rtl8139 exercises the Realtek C+ DMA rings.
 TEST_NIC ?= virtio-net-pci

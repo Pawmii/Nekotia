@@ -1362,7 +1362,7 @@ public static unsafe class SelfTest
         if (Kernel.IntegrationTests)
             Check(client, "NVIDIA: nvtest present in integration initrd (requires make ports)");
         if (client)
-            Check(RunAndWait("nvtest", Kernel.IntegrationTests ? "--no-gpu" : "") == 0,
+            Check(RunAndWait("nvtest", !Kernel.IntegrationTests ? "" : Vfs.Exists("/etc/nvidia-intel-dmar-test") ? "--intel-dmar" : "--no-gpu") == 0,
                   "NVIDIA: Linux ioctl, PCI bounds, firmware, NVPort and DMA buffer lifetime");
     }
 

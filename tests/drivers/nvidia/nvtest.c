@@ -16,7 +16,8 @@ struct version { unsigned cmd, reply; char string[64]; };
 // Only the integration ISO with the stock QEMU machine promises no NVIDIA adapter.
 // Manual invocations on real hardware still check the PCI query bounds.
 int main(int argc, char **argv) {
-    int no_gpu = argc == 2 && !strcmp(argv[1], "--no-gpu");
+    int intel_dmar = argc == 2 && !strcmp(argv[1], "--intel-dmar");
+    int no_gpu = intel_dmar || (argc == 2 && !strcmp(argv[1], "--no-gpu"));
     CHECK(argc == 1 || no_gpu);
     int control = open("/dev/drivers/nvidia", O_RDONLY);
     CHECK(control >= 0);
@@ -82,6 +83,10 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, 0xd020, (unsigned long)count) == -1 && errno == EINVAL);
     CHECK(ioctl(fd, 0xd02d, (unsigned long)count) == -1 && errno == EINVAL);
     CHECK(ioctl(fd, 0xd02d, ~0UL) == 1); // pure conversion fixture: never a live adapter/owner
+    unsigned long topology = intel_dmar ? 1UL : no_gpu ? 2UL : 0UL;
+    CHECK(ioctl(fd, 0xd030, topology) == 1);
+    CHECK(ioctl(fd, 0xd030, 3UL) == -1 && errno == EINVAL);
+    printf("nvtest: verified DMA topology profile %lu (discovery only)\n", topology);
     CHECK(ioctl(fd, 0xd02e, 0UL) == 1);  // public fixed-vector interoperability only
     CHECK(ioctl(fd, 0xd021, 0UL) == EXPECT_FW_MASK);
     CHECK(ioctl(fd, 0xd024, 0UL) == 1);
