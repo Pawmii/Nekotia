@@ -238,6 +238,11 @@ COMPILED_REPLACEMENTS = {
                        ("threadStateGlobalAlloc", "threadStateGlobalFree", "neko_nv_thread_native_idle")),
     "os_stubs.o": ("os-stubs-native.o", "os_stubs.c",
                    ("osInitGetAcpiTable", "osGetAcpiTable")),
+    "rmapi.o": ("rmapi-lock-native.o", "rmapi.c",
+                ("rmapiInitialize", "rmapiShutdown", "rmapiLockIsOwner",
+                 "neko_nv_rmapi_lock_native_idle", "neko_nv_rmapi_lock_fixture_init",
+                 "neko_nv_rmapi_lock_fixture_free", "neko_nv_rmapi_lock_fixture_cold",
+                 "neko_nv_rmapi_lock_fixture_probe")),
     "rmapi_cache.o": ("rmapi-cache-native.o", "rmapi-cache-native.c",
                     ("rmapiControlCacheInit", "rmapiControlCacheFree", "rmapiControlCacheGetMode",
                      "neko_nv_rmapi_cache_native_idle", "neko_nv_rmapi_cache_native_empty_owned",
@@ -329,6 +334,38 @@ def gpu_lock_provenance(manifest, source_dir, raw_by_name):
             not all(nm(helper).get(n) == "T" for n in ("neko_nv_gpu_lock_boot_check", "neko_nv_gpu_lock_boot_clean",
                                                        "neko_nv_gpu_lock_alloc_fault"))):
         raise RuntimeError("unverified exact native global GPU-lock fixture/derivative")
+    return {obj.name: row}
+
+
+# Exact separate provenance for the actual global RM API lock lifecycle.
+RMAPI_LOCK_SOURCE = "src/kernel/rmapi/rmapi.c"
+RMAPI_LOCK_SHA = "3d58ca588e3724726c0f8c896e2f23b83d4e0a0fed95ea6aa72de521f9061146"
+
+
+def rmapi_lock_provenance(manifest, source_dir, raw_by_name):
+    obj = raw_by_name.get("rmapi-lock-native.o")
+    helper = raw_by_name.get("rmapi_lock_boot.o")
+    if not obj and not helper:
+        if manifest:
+            raise RuntimeError("RM API lock manifest without derivative providers")
+        return {}
+    if not obj or not helper or not manifest:
+        raise RuntimeError("actual RM API lock derivative, fixture and provenance required")
+    data = json.loads(manifest.read_text())
+    rows = data.get("units", [])
+    if data.get("vendor_version") != "620.73.04" or data.get("generator_sha256") != hashlib.sha256(
+            (source_dir / "rmapi_lock_patch.py").read_bytes()).hexdigest() or len(rows) != 1:
+        raise RuntimeError("unverified RM API lock generator provenance")
+    row = rows[0]
+    if (manifest.resolve().parent.parent != obj.resolve().parent or
+            helper.resolve().parent != obj.resolve().parent or
+            row.get("generated") != "rmapi.c" or row.get("original") != RMAPI_LOCK_SOURCE or
+            row.get("original_sha256") != RMAPI_LOCK_SHA or row.get("generated_sha256") != hashlib.sha256(
+                (manifest.parent / "rmapi.c").read_bytes()).hexdigest() or not row.get("changes") or
+            not source_identity(helper, "rmapi_lock_boot.c") or
+            not all(nm(helper).get(n) == "T" for n in ("neko_nv_rmapi_lock_boot_check",
+                "neko_nv_rmapi_lock_boot_clean", "neko_nv_rmapi_lock_fault"))):
+        raise RuntimeError("unverified exact native RM API lock fixture/derivative")
     return {obj.name: row}
 
 
@@ -514,12 +551,20 @@ def annotate_raw_link(raw_link, kernel):
 
 
 def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=None,
-               gpu_lock_manifest=None, rmapi_cache_manifest=None):
+               gpu_lock_manifest=None, rmapi_cache_manifest=None, rmapi_lock_manifest=None):
     raw_by_name = {p.name: p for p in raw}
     raw_names = set(raw_by_name)
     provenance = native_init_provenance(native_init_manifest, source_dir, raw_by_name)
     provenance.update(gpu_lock_provenance(gpu_lock_manifest, source_dir, raw_by_name))
     provenance.update(rmapi_cache_provenance(rmapi_cache_manifest, source_dir, raw_by_name))
+    provenance.update(rmapi_lock_provenance(rmapi_lock_manifest, source_dir, raw_by_name))
+    if "rmapi-lock-native.o" in raw_names:
+        originals = [p for p in vendor_units if p.name == "rmapi.o"]
+        if (len(originals) != 1 or not source_identity(originals[0], "rmapi.c") or
+                not all(nm(originals[0]).get(n) == "T" for n in
+                        ("rmapiInitialize", "rmapiShutdown", "rmapiLockIsOwner")) or
+                "neko_nv_rmapi_lock_native_idle" in nm(originals[0])):
+            raise RuntimeError("expected exactly one actual original pinned rmapi.c unit")
     if "rmapi-cache-native.o" in raw_names:
         originals = [p for p in vendor_units if p.name == "rmapi_cache.o"]
         if (len(originals) != 1 or not source_identity(originals[0], "rmapi_cache.c") or
@@ -684,6 +729,7 @@ def main():
     ap.add_argument("--native-init-manifest", type=Path)
     ap.add_argument("--gpu-lock-manifest", type=Path)
     ap.add_argument("--rmapi-cache-manifest", type=Path)
+    ap.add_argument("--rmapi-lock-manifest", type=Path)
     ap.add_argument("providers", type=Path, nargs="*")
     a = ap.parse_args()
     if a.self_test:
@@ -791,6 +837,21 @@ def main():
              "_ZN4neko8user_pin7releaseEPKvRNS0_5LeaseEPNS0_11ReleaseInfoE")},
         "exact_vendor_cpu_pin_provider_raw_only": ("user_pages_os.o" in {p.name for p in raw_only}),
         "limitation": "actual native private realized user-page ownership and retained CPU-only backing lease; signed no-GPU integration diagnostic uses private aliases, exact vendor pin/unpin raw only, no NVIDIA RM registration/import authorization, DMA mapping, foreign process or arbitrary physical address"})
+    if any(p.name == "rmapi-lock-native.o" for p in a.raw_provider):
+        api_roots = {"rmapiLockIsOwner", "neko_nv_rmapi_lock_boot_check",
+                     "neko_nv_rmapi_lock_boot_clean", "neko_nv_rmapi_lock_native_idle",
+                     "neko_nv_rmapi_lock_fixture_init", "neko_nv_rmapi_lock_fixture_free",
+                     "neko_nv_rmapi_lock_fixture_cold", "neko_nv_rmapi_lock_fixture_probe"}
+        retained = sorted(api_roots & set(prelink) & set(final))
+        if set(retained) != api_roots:
+            raise RuntimeError("actual signed private RM API lock lifecycle incomplete")
+        if {"rmapiInitialize", "rmapiShutdown", "rmapiLockAcquire"} & (set(prelink) | set(final)):
+            raise RuntimeError("full RM API startup/acquisition unexpectedly retained in signed probe")
+        report["native_foundations"].append({
+            "facility": "pinned-global-RMAPI-lock-lifetime",
+            "retained_private_lifecycle_symbols": retained,
+            "raw_replacement_source": RMAPI_LOCK_SOURCE,
+            "limitation": "actual mandatory lock allocation/rollback, exact registry policy and real TLS slot; no RM API lock acquisition, interface/server/client construction, OBJSYS or full RM initialization"})
     if any(p.name == "rmapi-cache-native.o" for p in a.raw_provider):
         cache_roots = {"rmapiControlCacheInit", "rmapiControlCacheFree", "rmapiControlCacheGetMode",
                        "neko_nv_rmapi_cache_fixture", "neko_nv_rmapi_cache_boot_clean",
@@ -848,7 +909,7 @@ def main():
             raise RuntimeError("native upstream object manifest missing or incomplete")
         raw_inputs, replacements, raw_aliases, release_only = select_raw(
             vendor_units, a.raw_provider + raw_only, providers, a.source_dir, a.native_init_manifest,
-            a.gpu_lock_manifest, a.rmapi_cache_manifest)
+            a.gpu_lock_manifest, a.rmapi_cache_manifest, a.rmapi_lock_manifest)
         report["raw_combined_link"] = link_attempt(a.ld, a.out, raw_inputs, "raw-combined")
         report["raw_combined_link"]["vendor_unit_count"] = len(vendor_units)
         report["raw_combined_link"]["input_object_count"] = len(raw_inputs)

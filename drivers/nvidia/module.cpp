@@ -44,6 +44,7 @@
 #include "rm_timer_os.h"
 #include "tdisp_platform.h"
 #include "gpu_lock_boot.h"
+#include "rmapi_lock_boot.h"
 #include "rmapi_cache_os.h"
 
 using namespace neko;
@@ -239,6 +240,16 @@ bool check_base_resource_handoff() {
               neko_nv_control_events_absent();
     }
     if (ok) {
+        // Actual mandatory RM API lock allocation (not acquisition).
+        // This fixture owns and retires its own cold registry and TLS.
+        ok = neko_nv_rmapi_lock_boot_check();
+        if (!neko_nv_rmapi_lock_boot_clean() || !neko_nv_registry_boot_clean())
+            panic("nvidia: RM API lock fixture left unverified native owner");
+        ok &= neko_nv_port_base_check() && neko_nv_caps_root_check() &&
+              neko_nv_log_sink_check() && neko_nv_log_vendor_absent() &&
+              neko_nv_control_events_absent();
+    }
+    if (ok) {
         // Actual empty mandatory RMAPI cache. This private fixture owns and
         // retires its own real registry generation, not the probe's later
         // registry, and never initializes an RM control or client.
@@ -277,6 +288,8 @@ bool check_base_resource_handoff() {
         panic("nvidia: global GPU-lock registry owner still live before base rollback");
     if (!neko_nv_registry_boot_clean())
         panic("nvidia: global registry owner still live before base rollback");
+    if (!neko_nv_rmapi_lock_boot_clean())
+        panic("nvidia: RM API lock owner still live before base rollback");
     if (!neko_nv_rmapi_cache_boot_clean())
         panic("nvidia: RMAPI cache owner still live before base rollback");
     if (vendor && !neko_nv_log_vendor_stop()) return false;
@@ -477,6 +490,8 @@ int64_t driver_load() {
             panic("nvidia: global registry still owned at failed module load");
         if (!neko_nv_gpu_lock_boot_clean())
             panic("nvidia: global GPU-lock registry still owned at failed module load");
+        if (!neko_nv_rmapi_lock_boot_clean())
+            panic("nvidia: RM API lock still owned at failed module load");
         if (!neko_nv_rmapi_cache_boot_clean())
             panic("nvidia: RMAPI cache still owned at failed module load");
     }

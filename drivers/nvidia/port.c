@@ -8,6 +8,7 @@
 #include "bridge.h"
 #include "gpu_lock_boot.h"
 #include "registry_boot.h"
+#include "rmapi_lock_boot.h"
 #include "rmapi_cache_os.h"
 
 #ifdef __use_altstack__
@@ -210,7 +211,7 @@ static int native_base_dependents(void)
     return !neko_nv_control_events_absent() || nvidia_caps_root ||
            neko_nv_log_resources_live() || threadStateDatabase.spinlock ||
            !neko_nv_gpu_lock_boot_clean() || !neko_nv_registry_boot_clean() ||
-           !neko_nv_rmapi_cache_boot_clean() || SYS_GET_INSTANCE();
+           !neko_nv_rmapi_lock_boot_clean() || !neko_nv_rmapi_cache_boot_clean() || SYS_GET_INSTANCE();
 }
 
 int neko_nv_port_base_idle(void)
