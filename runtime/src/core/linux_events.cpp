@@ -123,6 +123,21 @@ struct TimerFd {
 
 uint64_t now_of(const TimerFd* t) { return t->realtime ? realtime_ms() : time::uptime_ms(); }
 
+// A finite deadline can be nearly UINT64_MAX in the timer's clock. The
+// scheduler's semaphore wait forms uptime + relative timeout later, so
+// never give it a user-sized far interval (or confuse it with the infinite
+// disarmed sentinel). Actual state and deadline are rescanned on every
+// notification or slice expiry; a slice never fabricates an expiration.
+constexpr uint64_t kTimerWaitSliceMs = 60000;
+constexpr uint64_t timer_wait_slice(uint64_t deadline, uint64_t now) {
+    if (deadline <= now) return 0;
+    uint64_t left = deadline - now;
+    return left > kTimerWaitSliceMs ? kTimerWaitSliceMs : left;
+}
+static_assert(timer_wait_slice(~uint64_t(0), 0) == kTimerWaitSliceMs);
+static_assert(timer_wait_slice(~uint64_t(0), ~uint64_t(0) - 1) == 1);
+static_assert(timer_wait_slice(100, 100) == 0 && timer_wait_slice(101, 100) == 1);
+
 // Expirations since the last read (advances next_ms). lock held.
 uint64_t expirations(TimerFd* t) {
     if (!t->next_ms) return 0;
@@ -153,7 +168,7 @@ int64_t timerfd_take(TimerFd* t, bool nonblock, uint64_t& value) {
             } else if (nonblock) return kErrBusy;
             else if (t->next_ms) {
                 const uint64_t now = now_of(t);
-                wait_ms = t->next_ms > now ? t->next_ms - now : 0;
+                wait_ms = timer_wait_slice(t->next_ms, now);
             }
         }
         if (taken) {
@@ -327,12 +342,14 @@ uint32_t events_of(uint32_t events, uint32_t ready) {
     return result; // no invented EPOLLERR or device event
 }
 
-uint64_t direct_timer_cap(vfs::File* held, uint64_t timeout_ms) {
+uint64_t direct_timer_cap(vfs::File* held, uint64_t timeout_ms, bool bounded_slice = false) {
     auto* t = static_cast<TimerFd*>(vfs::object_context(held, &kTimerFdOps));
     if (!t) return timeout_ms;
     sync::ScopedLock guard(t->lock);
     if (!t->next_ms) return timeout_ms;
-    uint64_t now = now_of(t), left = t->next_ms > now ? t->next_ms - now : 0;
+    uint64_t now = now_of(t);
+    uint64_t left = bounded_slice ? timer_wait_slice(t->next_ms, now) :
+                    t->next_ms > now ? t->next_ms - now : 0;
     return left < timeout_ms ? left : timeout_ms;
 }
 
@@ -364,7 +381,7 @@ uint32_t scan(Epoll* ep, EpollEvent* out, uint32_t max, uint64_t& timer_cap, boo
         const auto& item = list[k];
         const uint32_t wanted = wanted_of(item.events);
         uint32_t ev = events_of(item.events, vfs::poll(item.file, wanted));
-        if (wanted & vfs::kPollIn) timer_cap = direct_timer_cap(item.file, timer_cap);
+        if (wanted & vfs::kPollIn) timer_cap = direct_timer_cap(item.file, timer_cap, true);
         if (ev && got < max) {
             sync::ScopedLock guard(ep->lock);
             auto& it = ep->list[item.slot];
@@ -642,6 +659,7 @@ int64_t epoll_wait(uint64_t epfd, EpollEvent* out, uint32_t max, uint64_t timeou
         if (!infinite && now >= until) return 0;
         if (!infinite && until - now < cap) cap = until - now;
         if (!cap) continue; // actual timer is due; re-evaluate readiness
+        if (cap != ~0ull && cap > kTimerWaitSliceMs) cap = kTimerWaitSliceMs;
         // scan released ALL target refs. Watching a File cannot keep its
         // endpoint alive or prevent the real last close while we sleep.
         int64_t changed = vfs::wait_poll_change(observed, cap);
