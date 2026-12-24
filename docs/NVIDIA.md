@@ -946,6 +946,39 @@ signal/wait пути (архив `build/nvidia-experiments/batch94-egl-uefi-fail
 доказательство всех SMP interleavings. Аппаратный RM/DMA/GSP этап всё ещё
 не готов, новой перезагрузки RTX не требуется.
 
+**Дополнительные actual root-only vendor lifecycle checks.** Срез
+`e476f2c`: вновь прошли все **24** BIOS/UEFI прогона (14 NVIDIA по 243/0,
+4 обычных/writable MMIO по 239/0, 6 открытых loader/native compositor по
+240/0). Во всех четырнадцати подписанных NVIDIA-гостях ровно по одному
+маркеру в следующем фактическом порядке, до публикации signed nvidia.drv:
+
+* Граница dynamic TLS ID namespace и повторный отказ исчерпанного ID
+  (`actual TLS dynamic ID namespace bound and repeated exhaustion verified; live IDs remain monotonic`),
+  прежние 39 TLS/thread-state и 11 NvLog/DBG allocation-failure/retry cases.
+* Реальный `rmGpuLockInfoInit`/Destroy с двумя отказами выделения, cold
+  rollback и restart (`actual pinned global GPU-lock registry allocation failures, rollback and restart passed (cases 2); no GPU locks acquired or OBJSYS`).
+* Реальный global registry с шестью node/name allocation failures,
+  отказом дублированного владельца и полным rollback/restart
+  (`actual pinned global registry node/name allocation failures, duplicate owner denial, rollback and restart passed (cases 6); no OBJSYS`).
+* Actual RM API lock registry lifecycle, RW allocation rollback, изолированная
+  проверка исчерпания TLS ID и монотонного restart
+  (`actual pinned RM API lock registry, RW allocation rollback, simulated TLS ID exhaustion and monotonic restart passed; no RM API lock acquired or OBJSYS`).
+* Actual пустой RMAPI control-cache allocation, отказ и unwind lock,
+  cold restart и независимое освобождение cache/registry
+  (`actual pinned empty RMAPI control-cache allocation, lock failure rollback and cold restart verified; no cache entries or RM clients`).
+
+Первый реальный stock BIOS срез `55a6e7c` не прошёл: release NvPort не
+ведёт счётчик active bytes, ошибочная проверка заведомо недоступного
+показателя остановила загрузку модуля (-20), control node не опубликован,
+итог 240/3. Журнал сохранён в `build/nvidia-experiments/root-lock-stock-fail-55a6e7c/`.
+Исправленные fixtures измеряют поддерживаемый фактический active count,
+накопительные allocation count/requested bytes и точный исходный baseline;
+нет фиктивного результата или пропуска rollback. В свежих 24 прогонах
+также подтвердились все прежние независимые firmware mask/staging,
+file/backing ownership, timer/TDISP и ordinary signal/wait маркеры.
+Это реальные последовательные приватные root-only lifecycles, не запущенный
+OBJSYS, не доступ к RM API/GPU lock, не клиент или готовность 3D.
+
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
 `build/nvidia-owned-mmio/`; код fixture присутствует только с
@@ -1171,7 +1204,7 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `aff70d6`). В `build/nvidia/audit/native/native.json` сравнивайте именно
+  `e476f2c`). В `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
@@ -1188,6 +1221,9 @@ read-only/uncached отображение и снятие отдельного *
   7 optional feature contracts. Путь устройства требует ещё 57 имён сверх
   расширенного набора (113 vendor/native ABI + те же 2 будущих условия;
   дополнительные 57 требуют анализа мест вызова).
+  Глобальная raw-компоновка проверяет 11 явно описанных замен закреплённых
+  source units (`explicit_source_unit_replacements`); число unresolved
+  ABI от добавления этих реально проверенных lifecycles не уменьшилось.
   Это три разные области анализа; 56 нельзя выдавать за число недостающих
   функций всей RTX-инициализации. Все три промежуточных raw-объекта —
   **не поставляемые драйверы**, не подписываются и не исполняют эти вызовы.
