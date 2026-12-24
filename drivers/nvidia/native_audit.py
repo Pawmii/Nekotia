@@ -117,25 +117,28 @@ def unique_exact_inputs(paths):
     return unique, aliases
 
 
-def link_attempt(ld, out, objects, label):
+def link_attempt(ld, out, objects, label, extra_roots=()):
     image = out / (label + ".audit.o")
     image.unlink(missing_ok=True)
     args = [ld, "-r", "--gc-sections"]
     if "lld" in Path(ld).name:
         args.append("--error-limit=0")
-    for name in ROOTS + DRIVER_ROOTS:
+    roots = tuple(dict.fromkeys(ROOTS + DRIVER_ROOTS + tuple(extra_roots)))
+    for name in roots:
         args += ["-u", name]
     args += ["-o", str(image)] + [str(p) for p in objects]
     result = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     log = label + "-link.log"
     (out / log).write_text(result.stdout)
-    summary = {"returncode": result.returncode, "diagnostics": log}
+    summary = {"returncode": result.returncode, "diagnostics": log, "roots": list(roots)}
     if result.returncode:
         image.unlink(missing_ok=True)
         summary["status"] = "link-blocked"
     else:
         subprocess.run(["llvm-objcopy", "--strip-unneeded", str(image)], check=True)
         remaining = nm(image, undefined=True)
+        if extra_roots and not set(extra_roots) <= set(nm(image)):
+            raise RuntimeError("requested runtime-only roots absent from actual diagnostic closure")
         summary.update(status="relocatable-only-not-a-driver",
                        artifact=image.name,
                        unresolved=[{"symbol": n, "class": classify(n)} for n in sorted(remaining)])
@@ -190,6 +193,9 @@ def priority(name):
 # proves that the exact capability is absent; a real owner is still required
 # for any reachable allocation, authorization, or hardware operation.
 REVIEWED_BOUNDARIES = (
+    ("future-native-integration-gate", "full-rm-owner-authorization",
+     "Explicit native post-init readiness and full device queue owner predicates; not vendor imports, never fake success",
+     "neko_nv_full_rm_work_ready neko_nv_full_rm_device_work_ready"),
     ("desktop-core-or-client", "early-static-config",
      "system.c: sysConstruct -> _sysInitStaticConfig; os.c: osInitSystemStaticConfig; battery requires ACPI device walk and _BIX/_BIF, not SMBIOS absence",
      "nv_acpi_is_battery_present nv_is_chassis_notebook"),
@@ -257,6 +263,31 @@ def startup_boundary(name):
                     "source_boundary": source}
     return {"startup_boundary": "needs-callsite-review", "startup_phase": "unclassified",
             "source_boundary": "No reviewed call-site contract; not evidence that an import is optional"}
+
+
+def annotate_raw_link(raw_link, kernel):
+    if "unresolved" not in raw_link:
+        return
+    unresolved = {x["symbol"] for x in raw_link["unresolved"]}
+    raw_link["resolved_by_kernel_exports"] = sorted(unresolved & kernel)
+    missing = sorted(unresolved - kernel)
+    gates = [name for name in missing if startup_boundary(name)["startup_boundary"] ==
+             "future-native-integration-gate"]
+    raw_link["actual_missing_after_kernel_export_table"] = [
+        {"symbol": name, "class": classify(name), "milestone": priority(name),
+         **startup_boundary(name)} for name in missing]
+    raw_link["actual_missing_by_milestone"] = dict(sorted(Counter(priority(name) for name in missing).items()))
+    raw_link["actual_missing_by_startup_boundary"] = dict(sorted(Counter(
+        startup_boundary(name)["startup_boundary"] for name in missing).items()))
+    raw_link["explicit_future_integration_gates"] = gates
+    raw_link["actual_missing_vendor_or_native_abi_count"] = len(missing) - len(gates)
+    raw_link["startup_boundary_limitations"] = [
+        "Reviewed semantic boundary is not dynamic reachability or evidence that the OS feature is absent.",
+        "Optional-feature-contract means the pinned source provides a conditional absent/unsupported contract, not that adding a callback stub is correct.",
+        "An explicit future integration gate is a required native ownership/readiness predicate, not a vendor import; excluded from the vendor-or-native-ABI count, never from the actual unresolved list.",
+        "No symbol classification changes link inputs, code generation, signature verification or load authorization."]
+    raw_link["actual_external_linux_thunks"] = sorted(
+        name for name in missing if name.startswith(("__x86_indirect_thunk_", "__x86_return_thunk")))
 
 
 def select_raw(vendor_units, raw, providers, source_dir):
@@ -333,6 +364,12 @@ def test():
     assert startup_boundary("nv_match_gpu_os_info")["startup_phase"] == "typed-process-resource-lifetime"
     assert startup_boundary("nv_dma_map_mmio")["startup_boundary"] == "device-ownership-and-runtime"
     assert startup_boundary("unreviewed_new_import")["startup_boundary"] == "needs-callsite-review"
+    link = {"unresolved": [{"symbol": "os_queue_work_item"},
+                           {"symbol": "neko_nv_full_rm_work_ready"}, {"symbol": "memcpy"}]}
+    annotate_raw_link(link, {"memcpy"})
+    assert len(link["actual_missing_after_kernel_export_table"]) == 2
+    assert link["actual_missing_vendor_or_native_abi_count"] == 1
+    assert link["explicit_future_integration_gates"] == ["neko_nv_full_rm_work_ready"]
     print("native audit classification/provider tests passed")
 
 
@@ -346,6 +383,10 @@ def main():
     ap.add_argument("--final", type=Path)
     ap.add_argument("--kernel-ld", type=Path)
     ap.add_argument("--raw-provider", type=Path, action="append", default=[])
+    ap.add_argument("--raw-only-provider", type=Path, action="append", default=[],
+                    help="real adapter object built exclusively for the non-shippable raw closure")
+    ap.add_argument("--raw-extra-root", action="append", default=[],
+                    help="root of the separately measured expanded native runtime link")
     ap.add_argument("--vendor-manifest", type=Path)
     ap.add_argument("--source-dir", type=Path)
     ap.add_argument("providers", type=Path, nargs="*")
@@ -355,8 +396,19 @@ def main():
         return
     if not all((a.ld, a.out, a.vendor, a.prelink, a.final, a.kernel_ld, a.providers)):
         ap.error("audit requires linker, output, vendor closure, real prelink/final links, kernel exports and object providers")
+    if (a.raw_only_provider or a.raw_extra_root) and not (a.vendor_manifest and a.source_dir):
+        ap.error("raw-only runtime providers/roots require the real vendor unit manifest and source identity")
+    if a.raw_extra_root and not a.raw_only_provider:
+        ap.error("extra runtime roots require real raw-only provider objects")
     a.out.mkdir(parents=True, exist_ok=True)
     providers, aliases = unique_exact_inputs(a.providers)
+    raw_only, raw_only_aliases = unique_exact_inputs(a.raw_only_provider)
+    shipping_paths = {p.resolve() for p in providers + a.raw_provider}
+    if any(p.resolve() in shipping_paths for p in raw_only):
+        raise RuntimeError("raw-only provider also listed as shipping or pre-GC release input")
+    raw_only_defs = {name for p in raw_only for name in nm(p)}
+    if not set(a.raw_extra_root) <= raw_only_defs:
+        raise RuntimeError("raw runtime roots must be real defined names in raw-only provider artifacts")
     vendor_defined = nm(a.vendor)
     imports = nm(a.vendor, undefined=True)
     if any(name not in vendor_defined for name in ROOTS):
@@ -371,6 +423,9 @@ def main():
     report.update(schema_version=1, roots=list(ROOTS),
                   vendor_artifact=a.vendor.name, module_provider_artifacts=[p.name for p in providers],
                   raw_pre_gc_provider_artifacts=[p.name for p in a.raw_provider],
+                  raw_only_provider_artifacts=[p.name for p in raw_only],
+                  raw_only_provider_aliases=raw_only_aliases,
+                  raw_runtime_extra_roots=list(a.raw_extra_root),
                   coalesced_byte_identical_inputs=aliases,
                   limitations=["symbol presence is not a functional ABI or hardware guarantee",
                                "no native provider found means absent from inspected native source-object and release exports, not proof the semantic port is impossible",
@@ -382,7 +437,8 @@ def main():
         vendor_units = [Path(line) for line in a.vendor_manifest.read_text().splitlines() if line]
         if not vendor_units or any(not p.is_file() for p in vendor_units):
             raise RuntimeError("native upstream object manifest missing or incomplete")
-        raw_inputs, replacements, raw_aliases, release_only = select_raw(vendor_units, a.raw_provider, providers, a.source_dir)
+        raw_inputs, replacements, raw_aliases, release_only = select_raw(
+            vendor_units, a.raw_provider + raw_only, providers, a.source_dir)
         report["raw_combined_link"] = link_attempt(a.ld, a.out, raw_inputs, "raw-combined")
         report["raw_combined_link"]["vendor_unit_count"] = len(vendor_units)
         report["raw_combined_link"]["input_object_count"] = len(raw_inputs)
@@ -390,22 +446,19 @@ def main():
         report["raw_combined_link"]["coalesced_byte_identical_inputs"] = raw_aliases
         report["raw_combined_link"]["release_only_alternatives"] = release_only
         raw_link = report["raw_combined_link"]
-        if "unresolved" in raw_link:
-            unresolved = {x["symbol"] for x in raw_link["unresolved"]}
-            raw_link["resolved_by_kernel_exports"] = sorted(unresolved & kernel)
-            missing = sorted(unresolved - kernel)
-            raw_link["actual_missing_after_kernel_export_table"] = [
-                {"symbol": name, "class": classify(name), "milestone": priority(name),
-                 **startup_boundary(name)} for name in missing]
-            raw_link["actual_missing_by_milestone"] = dict(sorted(Counter(priority(name) for name in missing).items()))
-            raw_link["actual_missing_by_startup_boundary"] = dict(sorted(Counter(
-                startup_boundary(name)["startup_boundary"] for name in missing).items()))
-            raw_link["startup_boundary_limitations"] = [
-                "Reviewed semantic boundary is not dynamic reachability or evidence that the OS feature is absent.",
-                "Optional-feature-contract means the pinned source provides a conditional absent/unsupported contract, not that adding a callback stub is correct.",
-                "No symbol classification changes link inputs, code generation, signature verification or load authorization."]
-            raw_link["actual_external_linux_thunks"] = sorted(
-                name for name in missing if name.startswith(("__x86_indirect_thunk_", "__x86_return_thunk")))
+        raw_link["raw_only_provider_artifacts"] = [p.name for p in raw_only]
+        raw_link["scope"] = "same startup/driver roots, actual raw-only providers eligible; non-shippable"
+        annotate_raw_link(raw_link, kernel)
+        if a.raw_extra_root:
+            expanded = link_attempt(a.ld, a.out, raw_inputs, "raw-runtime-extended", a.raw_extra_root)
+            expanded["scope"] = "additional runtime lifecycle/transport roots; non-shippable, distinct from startup-only counts"
+            expanded["raw_only_provider_artifacts"] = [p.name for p in raw_only]
+            annotate_raw_link(expanded, kernel)
+            if "actual_missing_after_kernel_export_table" in expanded and "actual_missing_after_kernel_export_table" in raw_link:
+                base = {x["symbol"] for x in raw_link["actual_missing_after_kernel_export_table"]}
+                ext = {x["symbol"] for x in expanded["actual_missing_after_kernel_export_table"]}
+                expanded["additional_missing_vs_raw_startup_roots"] = sorted(ext - base)
+            report["raw_runtime_extended_link"] = expanded
     (a.out / "native.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     (a.out / "startup-native.imports").write_text("".join(n+"\n" for n in sorted(imports)))
     (a.out / "startup-native.remaining").write_text("".join(x["symbol"]+"\n" for x in report["unimplemented_or_unretained"]))
@@ -423,8 +476,14 @@ def main():
               "explicit source-unit replacements",
               len(report["raw_combined_link"].get("actual_missing_after_kernel_export_table", [])),
               "missing in successful raw closure (zero if link blocked)")
+    if "raw_runtime_extended_link" in report:
+        expanded = report["raw_runtime_extended_link"]
+        print("raw runtime extension:", expanded["status"],
+              expanded.get("actual_missing_vendor_or_native_abi_count", "unavailable"), "missing ABI symbols,",
+              len(expanded.get("explicit_future_integration_gates", [])), "explicit future integration gates")
     print("report:", a.out / "native.json")
-    if report["external_linux_thunks"] or report.get("raw_combined_link", {}).get("actual_external_linux_thunks"):
+    if (report["external_linux_thunks"] or report.get("raw_combined_link", {}).get("actual_external_linux_thunks") or
+        report.get("raw_runtime_extended_link", {}).get("actual_external_linux_thunks")):
         raise SystemExit("native codegen unexpectedly requires external Linux thunks")
 
 
