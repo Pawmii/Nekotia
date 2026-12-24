@@ -770,7 +770,7 @@ done:
 
 int neko_nv_pages_check(void)
 {
-    return check_constraints() && check_pages(NV_TRUE) && check_pages(NV_FALSE);
+    return check_constraints() && check_pages(NV_TRUE) && check_pages(NV_FALSE) && neko_nv_scatter_lease_check();
 }
 
 // Separate signed diagnostic for physical page refs, using only native

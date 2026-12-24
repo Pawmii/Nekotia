@@ -33,6 +33,7 @@ typedef struct {
 } NekoNvPageUsage;
 int neko_nv_page_usage(NekoNvPageUsage *out);
 int neko_nv_pages_check(void);
+int neko_nv_scatter_lease_check(void);
 int neko_nv_phys_refs_check(void);
 
 #ifdef __cplusplus

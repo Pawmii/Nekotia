@@ -12,6 +12,7 @@
 #include <neko/sched.hpp>
 #include <neko/smp.hpp>
 #include <neko/user_pin.hpp>
+#include <neko/firmware_boot.hpp>
 #include <neko/vfs.hpp>
 #include "../../core/user_pin_internal.hpp"
 
@@ -52,6 +53,17 @@ uint64_t g_stack_guards[64];
 uint32_t g_stack_count = 0;
 uint64_t g_kernel_phys = 0;
 sync::SpinLock g_vm_lock;  // recursive: the heap grower maps pages while holding it
+
+// This arena owns only fresh native RAM. Keep it distinct from the
+// ordinary temporary VMM arena and from all physical MMIO/probe services.
+// No ordinary VMM entry may create or manipulate a scatter alias.
+bool nvidia_ram_va(uint64_t virt) {
+    return virt >= nvidia_ram::kBase && virt < nvidia_ram::kEnd;
+}
+bool nvidia_ram_overlap(uint64_t virt, uint64_t bytes) {
+    if (!bytes || virt >= nvidia_ram::kEnd) return false;
+    return virt >= nvidia_ram::kBase || bytes > nvidia_ram::kBase - virt;
+}
 
 #if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
 // Private, single-issuer device aperture lease. Keep the physical exclusion
@@ -379,6 +391,7 @@ void invalidate_mapping(uint64_t virt) {
 
 bool map(uint64_t virt, uint64_t phys, PageFlags flags) {
     sync::ScopedLock vm_guard(g_vm_lock);
+    if (nvidia_ram_va(virt)) return false;
 #if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
     if (owned_arena_va(virt) || owned_physical(phys & kAddress, kPage)) return false;
 #endif
@@ -395,6 +408,7 @@ bool map(uint64_t virt, uint64_t phys, PageFlags flags) {
 
 bool unmap(uint64_t virt) {
     sync::ScopedLock vm_guard(g_vm_lock);
+    if (nvidia_ram_va(virt)) return false;
 #if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
     if (owned_arena_va(virt)) return false;
 #endif
@@ -407,6 +421,7 @@ bool unmap(uint64_t virt) {
 
 bool protect(uint64_t virt, PageFlags flags) {
     sync::ScopedLock vm_guard(g_vm_lock);
+    if (nvidia_ram_va(virt)) return false;
 #if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
     if (owned_arena_va(virt)) return false;
 #endif
@@ -436,7 +451,9 @@ uint64_t translate(uint64_t virt) {
 
 bool map_fresh(uint64_t virt, size_t size, PageFlags flags) {
     sync::ScopedLock vm_guard(g_vm_lock);
+    if (size > ~uint64_t(0) - (kPage - 1)) return false;
     uint64_t pages = (size + kPage - 1) / kPage;
+    if (nvidia_ram_overlap(virt & ~(kPage - 1), pages * kPage)) return false;
     for (uint64_t i = 0; i < pages; ++i) {
         void* frame = pmm::alloc_page();
         if (!frame || !map(virt + i * kPage, pmm::virt_to_phys(frame), flags)) {
@@ -458,8 +475,11 @@ void* map_mmio(uint64_t phys, size_t size) {
 #if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
     if (!owned_generic_mmio_allowed(phys, size)) return nullptr;
 #endif
+    if (size > ~uint64_t(0) - phys || phys + size > ~uint64_t(0) - (kPage - 1)) return nullptr;
     uint64_t first = phys & ~(kPage - 1);
     uint64_t last = (phys + size + kPage - 1) & ~(kPage - 1);
+    if (first > ~uint64_t(0) - g_hhdm || last > ~uint64_t(0) - g_hhdm ||
+        nvidia_ram_overlap(g_hhdm + first, last - first)) return nullptr;
     for (uint64_t p = first; p < last; p += kPage) {
         uint64_t* pte = entry(g_hhdm + p, 0, true);
         if (!pte || (*pte & kPresent)) continue;  // already reachable (RAM in the HHDM, or mapped earlier)
@@ -468,6 +488,271 @@ void* map_mmio(uint64_t phys, size_t size) {
     }
     return reinterpret_cast<void*>(g_hhdm + phys);
 }
+
+// ------------------------------------------------------------------ owned native scatter RAM
+namespace nvidia_ram {
+namespace {
+enum class RamState : uint8_t { Installing, Live, Quarantined };
+struct RamRecord {
+    RamRecord* next;
+    const void* consumer;
+    uint64_t id, base;
+    uint32_t pages, installed, retired_count, retired_capacity;
+    RamState state;
+}; // followed by the actual HHDM frame pointers and retired table pointers
+RamRecord* g_ram;
+uint64_t g_ram_id = 1;
+uint64_t g_ram_next = kBase + kPage; // monotonically consume a guard on every incarnation
+
+void** frames(RamRecord* r) { return reinterpret_cast<void**>(r + 1); }
+uint64_t** retired(RamRecord* r) { return reinterpret_cast<uint64_t**>(frames(r) + r->pages); }
+uint64_t bytes(const RamRecord* r) { return uint64_t(r->pages) * kPage; }
+Lease describe(const RamRecord* r) { return {r->id, r->base, r->pages}; }
+bool empty(const Lease& l) { return !l.id && !l.base && !l.pages; }
+
+RamRecord* find_locked(const void* consumer, Lease l) {
+    if (!consumer || !l.id || !l.base || !l.pages) return nullptr;
+    for (auto* r = g_ram; r; r = r->next)
+        if (r->consumer == consumer && r->id == l.id && r->base == l.base && r->pages == l.pages) return r;
+    return nullptr;
+}
+void unlink_locked(RamRecord* r) {
+    auto** link = &g_ram;
+    while (*link && *link != r) link = &(*link)->next;
+    if (!*link) panic("vmm: lost native scatter owner");
+    *link = r->next;
+}
+
+// Actual owned frame pointers only; no user/device/address-to-PMM import.
+// Call after successful withdrawal and unlink, or before publishing any PTE.
+uint32_t discard(RamRecord* r) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < r->pages; ++i) if (frames(r)[i]) {
+        pmm::free_page(frames(r)[i]);
+        ++count;
+    }
+    heap::free(r);
+    return count;
+}
+RamRecord* allocate_record(uint32_t pages) {
+    // Worst-case intersected PTs + PDs, including unaligned start and an
+    // empty partial table path created before a failed leaf allocation.
+    const uint32_t tables = (pages + 511) / 512 + (pages + 262143) / 262144 + 4;
+    auto* r = static_cast<RamRecord*>(heap::alloc_zeroed(sizeof(RamRecord) +
+                    uint64_t(pages) * sizeof(void*) + uint64_t(tables) * sizeof(uint64_t*)));
+    if (!r) return nullptr;
+    r->pages = pages;
+    r->retired_capacity = tables;
+    for (uint32_t i = 0; i < pages; ++i) {
+        frames(r)[i] = pmm::alloc_page();
+        if (!frames(r)[i]) { (void)discard(r); return nullptr; }
+        const uint64_t phys = pmm::virt_to_phys(frames(r)[i]);
+        if (!phys || (phys & ~kAddress)) panic("vmm: invalid native scatter PMM frame");
+    }
+    return r;
+}
+
+bool absent(uint64_t v) { return translate(v) == ~uint64_t(0); }
+bool leaf_matches(RamRecord* r, uint32_t i) {
+    auto* pte = entry(r->base + uint64_t(i) * kPage, 0, false);
+    // The CPU alone is allowed to update accessed/dirty in this leaf.
+    constexpr uint64_t varying = (1ull << 5) | (1ull << 6);
+    uint64_t expected = pmm::virt_to_phys(frames(r)[i]) | leaf_flags(PageFlags::Write, false);
+    return pte && (*pte & ~varying) == expected;
+}
+bool guard_pages_clear(const RamRecord* r) {
+    return absent(r->base - kPage) && absent(r->base + bytes(r));
+}
+
+// Detach only empty lower tables intersecting this range. Neighboring
+// live mappings may share a PT/PD; the high-half PDPT itself is shared by
+// every process root and must remain installed for the kernel lifetime.
+bool detach_empty_tables(RamRecord* r) {
+    const uint64_t end = r->base + bytes(r);
+    for (int level = 1; level <= 2; ++level) {
+        const uint64_t span = 1ull << (12 + 9 * level);
+        for (uint64_t v = r->base; v < end; v = (v & ~(span - 1)) + span) {
+            auto* parent = entry(v, level, false);
+            if (!parent || !(*parent & kPresent)) continue;
+            if (*parent & kHuge) return false;
+            auto* child = table(*parent);
+            unsigned i = 0;
+            while (i < 512 && !(child[i] & kPresent)) ++i;
+            if (i != 512) continue;
+            if (r->retired_count >= r->retired_capacity) return false;
+            retired(r)[r->retired_count++] = child;
+            *parent = 0;
+        }
+    }
+    return true;
+}
+
+struct RollbackProof {
+    bool injected, acknowledged;
+    uint64_t base;
+    uint32_t pages, installed, returned_tables, returned_frames;
+};
+// g_vm_lock held (IRQs masked on the same CPU). Before touching anything,
+// validate the exact complete owned prefix plus never-installed suffix and
+// guard pages. On uncertain state/ack, retain ALL data and detached table
+// frames in the record, never free/reuse an individual prefix optimistically.
+bool withdraw_locked(RamRecord* r, bool force_quarantine, RollbackProof* proof) {
+    if (r->installed > r->pages || !guard_pages_clear(r)) {
+        r->state = RamState::Quarantined;
+        return false;
+    }
+    for (uint32_t i = 0; i < r->pages; ++i) {
+        const bool known = i < r->installed ? leaf_matches(r, i) : absent(r->base + uint64_t(i) * kPage);
+        if (!known) { r->state = RamState::Quarantined; return false; }
+    }
+    for (uint32_t i = 0; i < r->installed; ++i)
+        *entry(r->base + uint64_t(i) * kPage, 0, false) = 0;
+    const bool detached = detach_empty_tables(r);
+    smp::tlb_flush_local(r->base, r->pages);
+    const bool ack = smp::tlb_shootdown_range_checked(r->base, r->pages);
+    if (!detached || !ack || force_quarantine) {
+        // Some tables may already have been detached, but their pointers
+        // and all RAM remain owned by this permanently quarantined record.
+        r->state = RamState::Quarantined;
+        return false;
+    }
+    if (proof) {
+        proof->acknowledged = true;
+        proof->returned_tables = r->retired_count;
+    }
+    for (uint32_t i = 0; i < r->retired_count; ++i) {
+        pmm::free_page(retired(r)[i]);
+        --g_table_pages;
+    }
+    r->retired_count = 0;
+    r->installed = 0;
+    return true;
+}
+
+// Only the private integration fixture can set fail_after/proof. Ordinary
+// calls cannot select any injection or substitute frames/addresses.
+Result acquire_impl(const void* consumer, uint32_t pages, Lease& out,
+                    uint32_t fail_after, RollbackProof* proof) {
+    if (!consumer || !pages || pages > kMaxPages || !empty(out) || !g_ready || !g_nx ||
+        (smp::g_percpu_ready && exc::state()->irq_depth)) return Result::Invalid;
+    RamRecord* r = allocate_record(pages); // outside VMM lock; heap may grow via VMM
+    if (!r) return Result::NoMemory;
+    Result result = Result::NoMemory;
+    {
+        sync::ScopedLock guard(g_vm_lock);
+        if (!g_ready || !g_nx) result = Result::Invalid;
+        else if (!g_ram_id || g_ram_next >= kEnd - kPage || bytes(r) > kEnd - g_ram_next - kPage)
+            result = Result::Limit;
+        else {
+            r->consumer = consumer;
+            r->id = g_ram_id++;
+            r->base = g_ram_next;
+            g_ram_next += bytes(r) + kPage;
+            r->state = RamState::Installing;
+            r->next = g_ram;
+            g_ram = r;
+            if (proof) { proof->base = r->base; proof->pages = pages; }
+            if (!guard_pages_clear(r)) { r->state = RamState::Quarantined; return Result::Quarantined; }
+            for (uint32_t i = 0; i < pages; ++i) if (!absent(r->base + uint64_t(i) * kPage)) {
+                r->state = RamState::Quarantined; return Result::Quarantined;
+            }
+            for (uint32_t i = 0; i < pages; ++i) {
+                auto* pte = entry_in(root(), r->base + uint64_t(i) * kPage, 0, true, true);
+                if (!pte) break;
+                if (*pte & kPresent) { r->state = RamState::Quarantined; return Result::Quarantined; }
+                // Controlled fixture failure after the real prefix and
+                // actual creation of the next path, never a fake TLB ack.
+                if (proof && i == fail_after) { proof->injected = true; break; }
+                *pte = pmm::virt_to_phys(frames(r)[i]) | leaf_flags(PageFlags::Write, false);
+                ++r->installed;
+            }
+            if (r->installed == pages) {
+                if (!guard_pages_clear(r)) { r->state = RamState::Quarantined; return Result::Quarantined; }
+                for (uint32_t i = 0; i < pages; ++i) if (!leaf_matches(r, i)) {
+                    r->state = RamState::Quarantined; return Result::Quarantined;
+                }
+                // Complete publication, same CPU under g_vm_lock. Even a
+                // fresh monotonic kernel VA gets a real global shootdown.
+                smp::tlb_flush_local(r->base, r->pages);
+                if (!smp::tlb_shootdown_range_checked(r->base, r->pages)) {
+                    (void)withdraw_locked(r, true, nullptr);
+                    return Result::Quarantined;
+                }
+                r->state = RamState::Live;
+                out = describe(r);
+                return Result::Ok;
+            }
+            if (proof) proof->installed = r->installed;
+            if (!withdraw_locked(r, false, proof)) return Result::Quarantined;
+            unlink_locked(r);
+        }
+    }
+    const uint32_t returned = discard(r); // no owned alias after verified rollback (or never mapped)
+    if (proof) proof->returned_frames = returned;
+    return result;
+}
+} // namespace
+
+Result acquire(const void* consumer, uint32_t pages, Lease& out) {
+    return acquire_impl(consumer, pages, out, ~uint32_t(0), nullptr);
+}
+Result physical(const void* consumer, Lease lease, uint32_t index, uint64_t& out) {
+    if (index >= lease.pages) return Result::Invalid;
+    sync::ScopedLock guard(g_vm_lock);
+    auto* r = find_locked(consumer, lease);
+    if (!r) return Result::Stale;
+    if (r->state == RamState::Quarantined) return Result::Quarantined;
+    if (r->state != RamState::Live) return Result::Stale;
+    if (!leaf_matches(r, index)) { r->state = RamState::Quarantined; return Result::Quarantined; }
+    out = pmm::virt_to_phys(frames(r)[index]);
+    return Result::Ok;
+}
+Result release(const void* consumer, Lease& lease) {
+    // A real native owner retires its range from thread/boot context, not a
+    // hard ISR interrupted over unrelated work. Leave the lease on refusal.
+    if (smp::g_percpu_ready && exc::state()->irq_depth) return Result::Invalid;
+    RamRecord* r;
+    {
+        sync::ScopedLock guard(g_vm_lock);
+        r = find_locked(consumer, lease);
+        if (!r) return Result::Stale;
+        if (r->state == RamState::Quarantined) return Result::Quarantined;
+        if (r->state != RamState::Live) return Result::Stale;
+        if (r->installed != r->pages) { r->state = RamState::Quarantined; return Result::Quarantined; }
+        if (!withdraw_locked(r, false, nullptr)) return Result::Quarantined;
+        unlink_locked(r);
+        lease = {};
+    }
+    // The alias and empty lower tables have completed strict retirement.
+    // The VA is never reused. Data-frame return and heap free need no VMM lock.
+    (void)discard(r);
+    return Result::Ok;
+}
+bool diagnostic_rollback() {
+    if (!sysinfo::integration_test_requested()) return false;
+    static uint8_t owner;
+    Lease live{};
+    if (acquire(&owner, 1, live) != Result::Ok) return false;
+    // Real live owned alias and its empty guard: the generic kernel API
+    // must not mutate this arena. Test this inside the kernel, so the
+    // module needs no new generic VMM mutation capability/import.
+    if (unmap(live.base) || protect(live.base, PageFlags::None) ||
+        map_fresh(live.base - kPage, kPage, PageFlags::Write))
+        panic("vmm: ordinary operation accepted owned NVIDIA scatter arena");
+    if (release(&owner, live) != Result::Ok || !empty(live)) return false;
+    constexpr uint32_t pages = 514, prefix = 513;
+    Lease lease{};
+    RollbackProof proof{};
+    const auto status = acquire_impl(&owner, pages, lease, prefix, &proof);
+    if (status != Result::NoMemory || !empty(lease) || !proof.injected || !proof.acknowledged ||
+        !proof.base || proof.pages != pages || proof.installed != prefix ||
+        proof.returned_frames != pages || !proof.returned_tables) return false;
+    sync::ScopedLock guard(g_vm_lock);
+    for (auto* r = g_ram; r; r = r->next) if (r->base == proof.base) return false;
+    for (uint32_t i = 0; i < pages; ++i) if (!absent(proof.base + uint64_t(i) * kPage)) return false;
+    return absent(proof.base - kPage) && absent(proof.base + uint64_t(pages) * kPage);
+}
+} // namespace nvidia_ram
 
 namespace {
 constexpr uint64_t kMaxProbeBytes = 16 * kPage;

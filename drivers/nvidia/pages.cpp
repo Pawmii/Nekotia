@@ -3,6 +3,7 @@
 // owns retirement and cannot return RAM after an unacknowledged shootdown.
 #include <neko/runtime.hpp>
 #include <neko/sched.hpp>
+#include <neko/firmware_boot.hpp>
 #include "pages.h"
 
 using namespace neko;
@@ -120,4 +121,65 @@ extern "C" void neko_nv_release_pages(void* base, uint32_t count, int contiguous
         *link = range->next;
     }
     heap::free(range);
+}
+
+// Independent actual native lease/arena exercise. Existing 0xd023 also holds
+// real RM allocation refs across owner free and cross-page CPU mapping.
+extern "C" int neko_nv_scatter_lease_check() {
+    using namespace vmm::nvidia_ram;
+    uint8_t wrong_owner = 0; // deliberately not the stable owning cookie
+    Lease a{}, b{};
+    auto retire = [](Lease& l) {
+        return !l.id || (release(&scatter_owner, l) == Result::Ok && !l.id && !l.base && !l.pages);
+    };
+    auto test = [&]() {
+        if (acquire(&scatter_owner, 2, a) != Result::Ok || acquire(&scatter_owner, 2, b) != Result::Ok)
+            return false;
+        if (!a.id || !b.id || a.id == b.id || a.pages != 2 || b.pages != 2 ||
+            b.base < a.base + (a.pages + 1) * pmm::kPageSize ||
+            vmm::translate(a.base - pmm::kPageSize) != ~uint64_t(0) ||
+            vmm::translate(a.base + a.pages * pmm::kPageSize) != ~uint64_t(0)) return false;
+        uint64_t p = 19, q = 29;
+        Lease altered = a, wrong_release = a;
+        ++altered.pages;
+        if (physical(&wrong_owner, a, 0, p) != Result::Stale || p != 19 ||
+            physical(&scatter_owner, altered, 0, p) != Result::Stale || p != 19 ||
+            physical(&scatter_owner, a, 2, p) != Result::Invalid || p != 19 ||
+            release(&wrong_owner, wrong_release) != Result::Stale || wrong_release.id != a.id ||
+            release(&scatter_owner, altered) != Result::Stale || altered.id != a.id ||
+            physical(&scatter_owner, a, 0, p) != Result::Ok ||
+            physical(&scatter_owner, b, 0, q) != Result::Ok || !p || !q || p == q ||
+            p != vmm::translate(a.base) || q != vmm::translate(b.base)) return false;
+        auto* ap = reinterpret_cast<volatile uint8_t*>(a.base);
+        auto* bp = reinterpret_cast<volatile uint8_t*>(b.base);
+        if (ap[0] || ap[pmm::kPageSize] || bp[0] || bp[pmm::kPageSize]) return false;
+        ap[pmm::kPageSize] = 0x5a;
+        bp[0] = 0xa5;
+        // The native integration-only helper below also exercises ordinary
+        // VMM denial directly inside the kernel, without granting new broad
+        // VMM mutation exports to the NVIDIA module.
+        if (ap[pmm::kPageSize] != 0x5a || bp[0] != 0xa5) return false;
+        const Lease stale = a;
+        if (!retire(a) || vmm::translate(stale.base) != ~uint64_t(0) ||
+            vmm::translate(stale.base + pmm::kPageSize) != ~uint64_t(0)) return false;
+        Lease replay = stale;
+        p = 19;
+        if (release(&scatter_owner, replay) != Result::Stale || replay.id != stale.id ||
+            physical(&scatter_owner, stale, 0, p) != Result::Stale || p != 19 ||
+            bp[0] != 0xa5 || physical(&scatter_owner, b, 0, p) != Result::Ok || p != q) return false;
+        // Same native owner, new incarnation: no stale VA reuse or alias.
+        if (acquire(&scatter_owner, 2, a) != Result::Ok || a.id == stale.id ||
+            a.base <= b.base || a.base == stale.base) return false;
+        p = 19;
+        return physical(&scatter_owner, stale, 0, p) == Result::Stale && p == 19 && bp[0] == 0xa5;
+    };
+    bool ok = test();
+    // Release both independent real allocations on every ordinary test exit.
+    ok &= retire(a);
+    ok &= retire(b);
+    if (ok && sysinfo::integration_test_requested()) {
+        ok = diagnostic_rollback();
+        if (ok) term::write("[nvidia] native owned scatter RAM strict retirement and actual partial-map rollback verified\n");
+    }
+    return ok;
 }

@@ -114,6 +114,31 @@ bool map_fresh(uint64_t virt, size_t size, PageFlags flags);
 // Makes [phys, phys + size) reachable at HHDM + phys as uncached memory and returns that address.
 void* map_mmio(uint64_t phys, size_t size);
 
+// Native CPU-only NVIDIA scatter RAM. Exclusive formerly module-managed
+// virtual arena; no ordinary map/unmap/protect entry may manipulate it.
+// No raw physical address input or adapter/IOVA/device access grant.
+namespace nvidia_ram {
+constexpr uint64_t kBase = 0xffffd90000000000ull;
+constexpr uint64_t kEnd  = 0xffffda0000000000ull;
+constexpr uint32_t kMaxPages = 65536; // bounded map/retire transaction
+struct Lease { uint64_t id = 0, base = 0; uint32_t pages = 0; };
+enum class Result : uint8_t { Ok, Invalid, NoMemory, Limit, Stale, Quarantined };
+// Stable trusted kernel consumer identity, not a process, user capability or
+// device owner. Consumer must outlive leases. The service picks the VA and
+// allocates actual zeroed PMM order-0 WB frames itself; no caller-supplied PFN.
+// Acquire/release require thread or initial boot context, not an ISR.
+Result acquire(const void* consumer, uint32_t pages, Lease& out);
+// CPU physical metadata only from the exact live owner's lease/index. No
+// authorization to access a device, import arbitrary pages or issue DMA.
+Result physical(const void* consumer, Lease lease, uint32_t index, uint64_t& out);
+// Requires consumer quiescence. Only successful local + checked all-CPU TLB
+// retirement returns data/table frames to PMM and clears lease. Uncertain
+// ownership/acknowledgment quarantines backing and never returns it as free.
+Result release(const void* consumer, Lease& lease);
+// Integration-only actual native partial-map rollback; no TLB ack injection.
+bool diagnostic_rollback();
+} // namespace nvidia_ram
+
 // Read-only, supervisor, NX, strong-UC MMIO probe mappings. Caller must prove
 // that phys is a unique device MMIO aperture, not RAM, and retain the lifetime.
 // Reject physical pages already mapped in HHDM (including framebuffer/other drivers).
