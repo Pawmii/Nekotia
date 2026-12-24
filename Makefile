@@ -414,4 +414,9 @@ vscode-ext:
 clean:
 	rm -rf $(BUILD)
 
--include $(shell find $(BUILD) -path build/nvidia-src -prune -o -path $(BUILD)/ports -prune -o -path $(BUILD)/sysroot -prune -o -name '*.d' -type f -print 2>/dev/null)
+# Only these active output trees receive our compiler's -MMD files. Never import a
+# sibling configuration, a vendor build or an unrelated checkout nested under BUILD.
+DEP_OUTPUT_DIRS := $(wildcard $(addprefix $(BUILD)/,kernel drivers host user))
+ifneq ($(DEP_OUTPUT_DIRS),)
+-include $(shell find $(DEP_OUTPUT_DIRS) -type f -name '*.d' -print)
+endif
