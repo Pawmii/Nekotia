@@ -15,6 +15,58 @@ import subprocess
 
 ROOTS = ("rm_init_rm", "rm_shutdown_rm")
 DRIVER_ROOTS = ("driver_load", "driver_unload", "driver_ioctl")
+# Actual pinned Linux-to-portable-RM interface calls for a PCI dGPU. These
+# are additional diagnostic roots only, not a runtime sequence to execute.
+# Do not pull them into the signed pre-OBJSYS probe or replace vendor code.
+DEVICE_ROOT_GROUPS = {
+    "pci-probe-private-state": (
+        "rm_wait_for_bar_firewall", "rm_is_supported_pci_device", "rm_init_event_locks",
+        "rm_is_supported_device", "rm_init_private_state", "rm_free_private_state",
+        "rm_destroy_event_locks", "rm_set_rm_firmware_requested", "rm_get_gpu_uuid_raw"),
+    "platform-power-and-remove": (
+        "rm_init_dynamic_power_management", "rm_enable_dynamic_power_management",
+        "rm_cleanup_dynamic_power_management", "rm_ref_dynamic_power", "rm_unref_dynamic_power",
+        "rm_check_for_gpu_surprise_removal", "rm_i2c_remove_adapters"),
+    "adapter-init-and-stop": (
+        "rm_read_registry_dword", "rm_is_msix_allowed", "rm_init_adapter",
+        "rm_request_dnotifier_state", "rm_disable_adapter", "rm_shutdown_adapter"),
+    "irq-and-timer-delivery": (
+        "rm_gpu_handle_mmu_faults", "rm_isr", "rm_isr_bh", "rm_isr_bh_unlocked",
+        "rm_run_rc_callback", "rm_run_nano_timer_callback"),
+    "client-ioctl-and-release": ("rm_validate_ioctls", "rm_ioctl", "rm_cleanup_file_private"),
+}
+DEVICE_ROOTS = tuple(name for roots in DEVICE_ROOT_GROUPS.values() for name in roots)
+
+# Source-level call-order observations, not a substitute for a functioning
+# owner or runtime proof. In particular, a resolved OS mapping symbol can
+# correctly refuse access because no authorized adapter/domain exists.
+DEVICE_PREREQUISITES = (
+    {"phase": "global initialization before device entry",
+     "pinned_source": "kernel-open/nvidia/nv.c: global rm_init_rm; src/kernel/core/system.c: sysConstruct_IMPL",
+     "requires": "actual full OBJSYS/GPU manager/resource server/thread state/API and GPU locks; configure trusted platform and authorization",
+     "not_proven": "private HAL catalog, capability metadata and probe-only global prerequisites are not full RM"},
+    {"phase": "PCI probe before private state",
+     "pinned_source": "kernel-open/nvidia/nv-pci.c: nv_pci_probe; nv.c: nv_lock_init_locks",
+     "requires": "real supported PCI function and resource authority; Linux checks firmware firewall and identity, enables/validates device resources, reserves BAR0, initializes OS device state and RM event locks before rm_init_private_state",
+     "not_proven": "PCI enumeration, read-only BOOT42, software-only preattach reservation or borrowed BAR descriptor do not establish writable BAR/DMA/IRQ ownership"},
+    {"phase": "first device-private constructor",
+     "pinned_source": "arch/nvalloc/unix/src/osapi.c: rm_init_private_state -> osinit.c: RmInitPrivateState",
+     "requires": "actual native os_map_kernel_space/unmap contract for the owned register aperture; private nv_priv_t allocation, real gpumgrRegisterGpuId, GpuArch/DMA-width negotiation and actual private owner state",
+     "not_proven": "non-invasive BOOT42 mapping and reported DMA width alone do not make this constructor safe or successful; no fake GPU manager or private pointer"},
+    {"phase": "firmware and engine initialization",
+     "pinned_source": "nv-pci.c: firmware request and nv_start_device; nv.c: device workers/IRQ setup; osapi.c: rm_init_adapter; osinit.c: RmInitAdapter",
+     "requires": "real per-device owner and IRQ/worker routes, thread-state/API lock, authorized register maps and actual DMA domain, pinned verified firmware policy and GSP initialization, real OBJGPU/engine HAL then environment checks and RM API/GPU registration",
+     "not_proven": "verified firmware bytes/host staging are not GSP execution; no fake DMA success, device state publication, or relaxed signature"},
+    {"phase": "IRQ, timer and user client runtime",
+     "pinned_source": "kernel-open/nvidia/nv.c: nvidia_isr and both bottom halves, RC timer, nv_validate_ioctl_data/nvidia_ioctl; nv-nano-timer.c; unix_intr.c and osapi.c",
+     "requires": "real initialized nv_priv_t and OBJGPU, correct IRQ lifetime and locked/unlocked deferred paths; actual timer context; real per-file nv_file_private_t and input validation, resource-server/client authorization, event and user mapping lifecycle",
+     "not_proven": "native PCI IRQ inventory, version-only control fd or harmless kernel File/ref fixture is not operational RM IRQ, timer or user API"},
+    {"phase": "ordered stop and cleanup",
+     "pinned_source": "kernel-open/nvidia/nv.c: nv_shutdown_adapter; nv-pci.c: nv_pci_remove and failure labels; osapi.c: rm_disable_adapter/rm_shutdown_adapter",
+     "requires": "disable via real RM locks, flush deferred work, quiesce/remove IRQ and bottom-half workers before shutdown, unwind real resources, private GPU owner and event locks, clean file-private clients before freeing their owning state",
+     "not_proven": "a successful relocatable audit or probe-only unload refusal is not teardown of active GPU resources"},
+)
+
 NVLINK_HOST = {
     "nvlink_acquireLock", "nvlink_assert", "nvlink_free", "nvlink_malloc",
     "nvlink_memcpy", "nvlink_memset", "nvlink_releaseLock", "nvlink_sleep",
@@ -364,6 +416,10 @@ def test():
     assert startup_boundary("nv_match_gpu_os_info")["startup_phase"] == "typed-process-resource-lifetime"
     assert startup_boundary("nv_dma_map_mmio")["startup_boundary"] == "device-ownership-and-runtime"
     assert startup_boundary("unreviewed_new_import")["startup_boundary"] == "needs-callsite-review"
+    assert len(DEVICE_ROOTS) == len(set(DEVICE_ROOTS))
+    assert {"rm_init_private_state", "rm_init_adapter", "rm_shutdown_adapter", "rm_isr",
+            "rm_isr_bh", "rm_isr_bh_unlocked", "rm_ioctl", "rm_cleanup_file_private"} <= set(DEVICE_ROOTS)
+    assert not set(DEVICE_ROOTS) & (set(ROOTS) | set(DRIVER_ROOTS))
     link = {"unresolved": [{"symbol": "os_queue_work_item"},
                            {"symbol": "neko_nv_full_rm_work_ready"}, {"symbol": "memcpy"}]}
     annotate_raw_link(link, {"memcpy"})
@@ -387,6 +443,8 @@ def main():
                     help="real adapter object built exclusively for the non-shippable raw closure")
     ap.add_argument("--raw-extra-root", action="append", default=[],
                     help="root of the separately measured expanded native runtime link")
+    ap.add_argument("--device-path-audit", action="store_true",
+                    help="measure additional actual pinned device/IRQ/client roots without affecting startup or release scope")
     ap.add_argument("--vendor-manifest", type=Path)
     ap.add_argument("--source-dir", type=Path)
     ap.add_argument("providers", type=Path, nargs="*")
@@ -396,7 +454,7 @@ def main():
         return
     if not all((a.ld, a.out, a.vendor, a.prelink, a.final, a.kernel_ld, a.providers)):
         ap.error("audit requires linker, output, vendor closure, real prelink/final links, kernel exports and object providers")
-    if (a.raw_only_provider or a.raw_extra_root) and not (a.vendor_manifest and a.source_dir):
+    if (a.raw_only_provider or a.raw_extra_root or a.device_path_audit) and not (a.vendor_manifest and a.source_dir):
         ap.error("raw-only runtime providers/roots require the real vendor unit manifest and source identity")
     if a.raw_extra_root and not a.raw_only_provider:
         ap.error("extra runtime roots require real raw-only provider objects")
@@ -507,6 +565,32 @@ def main():
                 ext = {x["symbol"] for x in expanded["actual_missing_after_kernel_export_table"]}
                 expanded["additional_missing_vs_raw_startup_roots"] = sorted(ext - base)
             report["raw_runtime_extended_link"] = expanded
+        if a.device_path_audit:
+            # Same provider inputs and startup roots as the baseline. Also
+            # root transport lifecycle if provided, then exact vendor
+            # device entries, so the device result is a distinct superset
+            # and cannot be mistaken for the startup or queue-only counts.
+            device = link_attempt(a.ld, a.out, raw_inputs, "raw-device-path",
+                                  tuple(a.raw_extra_root) + DEVICE_ROOTS)
+            device["scope"] = "actual vendor PCI dGPU probe/private state, init/stop, IRQ/timer and client ABI roots; diagnostic-only, no calls executed"
+            device["vendor_device_root_groups"] = {group: list(roots) for group, roots in DEVICE_ROOT_GROUPS.items()}
+            device["raw_only_provider_artifacts"] = [p.name for p in raw_only]
+            device["native_runtime_roots_included"] = list(a.raw_extra_root)
+            device["source_reviewed_early_prerequisites"] = list(DEVICE_PREREQUISITES)
+            annotate_raw_link(device, kernel)
+            for label, prior in (("raw_startup", raw_link),
+                                 ("raw_runtime_extended", report.get("raw_runtime_extended_link"))):
+                if (prior is not None and "actual_missing_after_kernel_export_table" in prior and
+                    "actual_missing_after_kernel_export_table" in device):
+                    base = {x["symbol"] for x in prior["actual_missing_after_kernel_export_table"]}
+                    extended = {x["symbol"] for x in device["actual_missing_after_kernel_export_table"]}
+                    added = sorted(extended - base)
+                    device["additional_missing_vs_" + label] = added
+                    device["additional_missing_count_vs_" + label] = len(added)
+                    device["additional_missing_by_boundary_vs_" + label] = dict(sorted(Counter(
+                        startup_boundary(name)["startup_boundary"] for name in added).items()))
+            report["raw_device_path_link"] = device
+
     (a.out / "native.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     (a.out / "startup-native.imports").write_text("".join(n+"\n" for n in sorted(imports)))
     (a.out / "startup-native.remaining").write_text("".join(x["symbol"]+"\n" for x in report["unimplemented_or_unretained"]))
@@ -529,9 +613,16 @@ def main():
         print("raw runtime extension:", expanded["status"],
               expanded.get("actual_missing_vendor_or_native_abi_count", "unavailable"), "missing ABI symbols,",
               len(expanded.get("explicit_future_integration_gates", [])), "explicit future integration gates")
+    if "raw_device_path_link" in report:
+        dev = report["raw_device_path_link"]
+        print("raw device path:", dev["status"], len(DEVICE_ROOTS), "additional actual vendor roots,",
+              dev.get("actual_missing_vendor_or_native_abi_count", "unavailable"), "missing ABI symbols,",
+              len(dev.get("explicit_future_integration_gates", [])), "future integration gates,",
+              len(dev.get("additional_missing_vs_raw_startup", [])), "additional unresolved vs global startup")
     print("report:", a.out / "native.json")
     if (report["external_linux_thunks"] or report.get("raw_combined_link", {}).get("actual_external_linux_thunks") or
-        report.get("raw_runtime_extended_link", {}).get("actual_external_linux_thunks")):
+        report.get("raw_runtime_extended_link", {}).get("actual_external_linux_thunks") or
+        report.get("raw_device_path_link", {}).get("actual_external_linux_thunks")):
         raise SystemExit("native codegen unexpectedly requires external Linux thunks")
 
 

@@ -218,7 +218,7 @@ audit-native-rm: $(MOD)/nvidia.sys $(MOD)/nvidia.prelink $(NV_ROOT)/.ready $(NV_
 		--final $(MOD)/nvidia.elf --kernel-ld $(MOD)/kernel.ld \
 		$(foreach obj,$(NV_RAW_ADAPTERS),--raw-provider $(obj)) \
 		$(foreach obj,$(NV_RAW_ONLY_WORK),--raw-only-provider $(obj)) \
-		$(foreach root,$(NV_RAW_WORK_ROOTS),--raw-extra-root $(root)) $(NV_DRIVER_OBJECTS)
+		$(foreach root,$(NV_RAW_WORK_ROOTS),--raw-extra-root $(root)) --device-path-audit $(NV_DRIVER_OBJECTS)
 
 # Both artifacts are signed NEKOSYS1 modules. The boot catalog uses the Unix .drv name.
 $(MOD)/nvidia.sys: $(MOD)/nvidia.drv $(MOD)/NVIDIA.COPYING $(MOD)/MBEDTLS.LICENSE
