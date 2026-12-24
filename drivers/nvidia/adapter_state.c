@@ -8,6 +8,7 @@
 #include "pci.h"
 #include "adapter_state.h"
 #include "dma_domain.h"
+#include "dma_topology.h"
 
 #define NEKO_NV_ADAPTER_MAX 64u
 #define NEKO_NV_GA106_CHIP 0x176u
@@ -15,6 +16,7 @@
 struct NekoNvAdapterState {
     nv_state_t native;
     struct NekoNvPciSnapshot pci;
+    struct NekoNvDmaTopologyReport topology;
     NvU32 boot42;
     NvU32 chip_id;
 };
@@ -159,6 +161,13 @@ struct NekoNvAdapterState *neko_nv_adapter_create(uint32_t index, uint32_t boot4
     state->chip_id = chip.id;
     state->native.handle = p.handle;
     state->native.os_state = state;
+    // Firmware topology is context, never a DMA grant. Unknown/invalid/absent
+    // topology all leave the independently negotiated pending DMA state unbound.
+    if (!neko_nv_dma_topology_for_adapter(index, p.handle, &state->topology))
+    {
+        neko_nv_free(state);
+        return NULL;
+    }
     // Worker #18 records the vendor-reported DMA width on this genuine
     // native nv_state_t, domain-unbound. This must not activate a usable mask.
     if (neko_nv_dma_attach_pending(&state->native, chip.id) != NV_OK ||
@@ -223,6 +232,17 @@ int neko_nv_adapter_state_check(const struct NekoNvAdapterState *state)
         live.class_code != state->pci.class_code || live.subclass != state->pci.subclass ||
         live.prog_if != state->pci.prog_if || live.revision != state->pci.revision ||
         !metadata_matches(&state->native, &live))
+        return 0;
+    struct NekoNvDmaTopologyReport current = {0};
+    if (!neko_nv_dma_topology_for_adapter(state->pci.index, live.handle, &current) ||
+        current.source != state->topology.source || current.firmware_state != state->topology.firmware_state ||
+        current.match != state->topology.match || current.scope != state->topology.scope ||
+        current.host_address_bits != state->topology.host_address_bits || current.unit_count != state->topology.unit_count ||
+        current.segment != state->topology.segment || current.requester != state->topology.requester ||
+        current.matching_units != state->topology.matching_units ||
+        current.incomplete != state->topology.incomplete ||
+        current.reserved_constraints != state->topology.reserved_constraints ||
+        current.constraints_unknown != state->topology.constraints_unknown)
         return 0;
     // The pending width remains a *requirement*, not a DMA grant.
     uint32_t bits;
