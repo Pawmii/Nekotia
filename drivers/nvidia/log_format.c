@@ -44,7 +44,7 @@ static int number(const char **fmt)
 }
 
 enum Length { NORMAL, HH, H, L, LL, Z, T, J };
-int neko_nv_vsnprintf(char *buf, uint32_t size, const char *fmt, va_list input)
+static int format(char *buf, uint32_t size, const char *fmt, va_list input, int public_log)
 {
     if (!fmt || (!buf && size)) return -1;
     struct Writer w = {buf, size, 0};
@@ -151,6 +151,23 @@ int neko_nv_vsnprintf(char *buf, uint32_t size, const char *fmt, va_list input)
                 default: v = va_arg(args, unsigned int); break;
             }
         }
+        // Public diagnostics must not expose machine addresses. Linux's
+        // special %p suffixes (including %pK, %px and %pV) are not supported
+        // here; fail closed instead of interpreting extension arguments.
+        if (public_log && spec == 'p' &&
+            ((*fmt >= 'a' && *fmt <= 'z') || (*fmt >= 'A' && *fmt <= 'Z')))
+            goto invalid;
+        // Also redact high-half kernel addresses passed as raw 64-bit
+        // integers, a common pattern in upstream assert/RC messages.
+        if (public_log && (spec == 'p' || (!is_signed && v >= UINT64_C(0xffff800000000000))))
+        {
+            const char hidden[] = "<ptr>";
+            uint64_t pad = width > sizeof(hidden)-1u ? width - (sizeof(hidden)-1u) : 0;
+            if (!left) repeat(&w, ' ', pad);
+            bytes(&w, hidden, sizeof(hidden)-1u);
+            if (left) repeat(&w, ' ', pad);
+            continue;
+        }
         const char *digits = spec == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
         char reverse[24];
         unsigned n = 0;
@@ -180,4 +197,13 @@ invalid:
     va_end(args);
     if (size) buf[w.count < size ? w.count : size-1] = 0;
     return -1;
+}
+
+int neko_nv_vsnprintf(char *buf, uint32_t size, const char *fmt, va_list args)
+{
+    return format(buf, size, fmt, args, 0);
+}
+int neko_nv_public_vsnprintf(char *buf, uint32_t size, const char *fmt, va_list args)
+{
+    return format(buf, size, fmt, args, 1);
 }

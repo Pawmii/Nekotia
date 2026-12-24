@@ -15,6 +15,7 @@
 
 static NvBool log_started;
 static PORT_SPINLOCK *record_lock;
+static PORT_MUTEX *check_lock;
 struct CrashRecord { void *data; NvU32 size; };
 static struct CrashRecord records[NVLOG_MAX_BUFFERS];
 static NvU32 record_count;
@@ -65,23 +66,28 @@ void NV_API_CALL os_delete_record_for_crashLog(void *buffer)
 void nvDbg_vPrintf(const char *file, int line, const char *function, int level,
                    const char *fmt, va_list args)
 {
-    if (log_started && SYS_GET_INSTANCE())
+    if (!SYS_GET_INSTANCE() && level < LEVEL_ERROR) return;
+    char message[896];
+    if (neko_nv_public_vsnprintf(message, sizeof(message), fmt, args) < 0)
     {
-        neko_nv_vendor_dbg_vprintf(file, line, function, level, fmt, args);
+        neko_nv_log("[nvidia] unsupported RM diagnostic format (pointer extensions suppressed)\n");
         return;
     }
-    if (level < LEVEL_ERROR) return;
+    if (log_started && SYS_GET_INSTANCE())
+    {
+        // Keep the vendor filtering/coalescing rules, but hand it the already
+        // sanitized text instead of unsanitized arguments.
+        neko_nv_vendor_dbg_printf(file, line, function, level, "%s", message);
+        return;
+    }
     char text[1024];
     const char *name = file ? file : "?";
     for (const char *p = name; *p; ++p)
         if (*p == '/') name = p + 1;
-    int n = os_snprintf(text, sizeof(text), "[nvidia] %s:%d %s: ", name, line,
-                       function ? function : "?");
-    if (n >= 0 && n < (int)sizeof(text) &&
-        os_vsnprintf(text + n, sizeof(text) - n, fmt, args) >= 0)
+    if (os_snprintf(text, sizeof(text), "[nvidia] %s:%d %s: %s", name, line,
+                    function ? function : "?", message) >= 0)
         neko_nv_log(text);
-    else
-        neko_nv_log("[nvidia] unsupported early RM diagnostic format\n");
+
 }
 void nvDbg_Printf(const char *file, int line, const char *function, int level,
                   const char *fmt, ...)
@@ -109,6 +115,13 @@ int neko_nv_log_start(void)
     portMemSet(records, 0, sizeof(records));
     record_lock = portSyncSpinlockCreate(portMemAllocatorGetGlobalNonPaged());
     if (!record_lock) return 0;
+    check_lock = portSyncMutexCreate(portMemAllocatorGetGlobalNonPaged());
+    if (!check_lock)
+    {
+        portSyncSpinlockDestroy(record_lock);
+        record_lock = NULL;
+        return 0;
+    }
 
     // NVLOG_INIT increments this refcount and discards nvlogInit's result.
     // Match that ownership while propagating allocation errors. Thread-state
@@ -135,6 +148,8 @@ int neko_nv_log_start(void)
     log_started = NV_TRUE;
     return 1;
 failed:
+    portSyncMutexDestroy(check_lock);
+    check_lock = NULL;
     portSyncSpinlockDestroy(record_lock);
     record_lock = NULL;
     return 0;
@@ -149,37 +164,62 @@ int neko_nv_log_stop(void)
              !NvLogLogger.mainLock && !NvLogLogger.buffersLock && !NvLogLogger.flushCbsLock && !_nv_dbg_lock;
     if (!ok)
         neko_nv_log("[nvidia] NvLog lifecycle or crash-record mismatch\n");
+    portSyncMutexDestroy(check_lock);
+    check_lock = NULL;
     portSyncSpinlockDestroy(record_lock);
     record_lock = NULL;
     return ok;
 }
+static NvU32 record_snapshot(NvBool *fault)
+{
+    portSyncSpinlockAcquire(record_lock);
+    NvU32 n = record_count;
+    *fault = record_fault;
+    portSyncSpinlockRelease(record_lock);
+    return n;
+}
+static NvU32 free_snapshot(void)
+{
+    portSyncSpinlockAcquire(NvLogLogger.mainLock);
+    NvU32 n = NvLogLogger.totalFree;
+    portSyncSpinlockRelease(NvLogLogger.mainLock);
+    return n;
+}
 int neko_nv_log_check(void)
 {
-    if (!log_started || !record_lock || record_fault || !NvLogLogger.mainLock ||
+    if (!log_started || !record_lock || !check_lock || !os_semaphore_may_sleep() || !NvLogLogger.mainLock ||
         !NvLogLogger.buffersLock || !NvLogLogger.flushCbsLock || nvlogInitCount != 1)
         return 0;
     // Exercise both the native and the vendor formatter without logging user
     // data, and use the real NvLog ring storage with full locking and OCA.
+    portSyncMutexAcquire(check_lock);
     char format[16];
     int ok = os_snprintf(format, sizeof(format), "%04x %lld", 0x2a, -42ll) == 8 &&
              portStringCompare(format, "002a -42", sizeof(format)) == 0;
     ok &= nvDbgSnprintf(format, sizeof(format), "%04x %d", 0x2a, -42) == 8 &&
           portStringCompare(format, "002a -42", sizeof(format)) == 0;
-    NvU32 prior = record_count, prior_free = NvLogLogger.totalFree;
+    NvBool fault;
+    NvU32 prior = record_snapshot(&fault), prior_free = free_snapshot();
+    ok &= !fault;
     NVLOG_BUFFER_HANDLE handle;
     NvU32 flags = DRF_DEF(LOG_BUFFER, _FLAGS, _TYPE, _RING) |
                   DRF_DEF(LOG_BUFFER, _FLAGS, _NONPAGED, _YES) |
                   DRF_DEF(LOG_BUFFER, _FLAGS, _LOCKING, _FULL) |
                   DRF_DEF(LOG_BUFFER, _FLAGS, _OCA, _YES);
     if (nvlogAllocBuffer(64, flags, NvU32_BUILD('n','e','k','o'), &handle) != NV_OK)
+    {
+        portSyncMutexRelease(check_lock);
         return 0;
+    }
     NvU8 payload[] = {0x11, 0x22, 0x33, 0x44};
     NvU8 actual[sizeof(payload)] = {0};
     NvU32 size = sizeof(actual);
-    ok &= record_count == prior + 1 && NvLogLogger.totalFree == prior_free - 1;
+    ok &= record_snapshot(&fault) == prior + 1 && !fault && free_snapshot() == prior_free - 1;
     ok &= nvlogWriteToBuffer(handle, payload, sizeof(payload)) == NV_OK;
     ok &= nvlogExtractBufferChunk(handle, 0, &size, actual) == NV_OK &&
           size == sizeof(actual) && portMemCmp(payload, actual, sizeof(actual)) == 0;
     nvlogDeallocBuffer(handle, NV_TRUE);
-    return ok && !record_fault && record_count == prior && NvLogLogger.totalFree == prior_free;
+    ok &= record_snapshot(&fault) == prior && !fault && free_snapshot() == prior_free;
+    portSyncMutexRelease(check_lock);
+    return ok;
 }

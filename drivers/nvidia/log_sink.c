@@ -32,10 +32,10 @@ static int emit(NvU32 level, const nv_state_t *nv, const char *fmt, va_list args
         if (n < 0 || n >= (int)sizeof(line)) return 0;
         used = (unsigned)n;
     }
-    int n = os_vsnprintf(line + used, sizeof(line) - used, fmt, args);
+    int n = neko_nv_public_vsnprintf(line + used, sizeof(line) - used, fmt, args);
     if (n < 0)
     {
-        neko_nv_log("[nvidia] unsupported diagnostic format\n");
+        neko_nv_log("[nvidia] unsupported diagnostic format (pointer extensions suppressed)\n");
         return 0;
     }
     neko_nv_log(line);

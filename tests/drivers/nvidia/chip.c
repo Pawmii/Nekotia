@@ -35,6 +35,12 @@ static void check_format(void) {
     unsigned before = log_count;
     assert(nv_printf(0, "suppressed %d", 3) == 0 && log_count == before);
     assert(nv_printf(4, "err %04x", 42u) == 8 && !strcmp(last_log, "err 002a"));
+    assert(nv_printf(4, "p=%p raw=%llx", (void*)(uintptr_t)0xffffffff81234567ull, 0xffffffff81234567ull) == 17);
+    assert(!strcmp(last_log, "p=<ptr> raw=<ptr>"));
+    assert(nv_printf(4, "p=%px", (void*)(uintptr_t)0xffffffff81234567ull) == 0);
+    assert(strstr(last_log, "pointer extensions suppressed"));
+    assert(os_snprintf(native, sizeof(native), "%p", (void*)(uintptr_t)0xffffffff81234567ull) == 18);
+    assert(!strcmp(native, "0xffffffff81234567"));
     os_dbg_set_level(0);
     assert(nv_printf(0, "info %s", "yes") == 8 && !strcmp(last_log, "info yes"));
     os_dbg_set_level(UINT32_MAX);
