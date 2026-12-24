@@ -384,6 +384,14 @@ int main(int argc, char **argv) {
     static const char *fact_names[]={"unknown","no","yes"};
     printf("nvtest: real platform facts NVSwitch=%s S0ix=%s notebook=%s\n",
            fact_names[switch_fact],fact_names[s0ix_fact],fact_names[notebook_fact]);
+    CHECK(ioctl(fd,0xd03e,0UL)==1);
+    CHECK(ioctl(fd,0xd03e,1UL)==1); // native AML namespace unavailable; physical battery unknown (not "no")
+    int static_config=ioctl(fd,0xd03e,2UL);
+    CHECK(static_config==0 || static_config==1);
+    if (!switch_fact || !s0ix_fact || !notebook_fact) CHECK(static_config==0);
+    CHECK(ioctl(fd,0xd03e,3UL)==-1 && errno==EINVAL);
+    printf("nvtest: ACPI namespace service unavailable, battery unknown; private upstream static config %s\n",
+           static_config ? "checked" : "blocked by platform readiness");
     CHECK(ioctl(fd, 0xd036, 0UL) == 1); // truthful measured CC facts, not an attestation or confidential GPU grant
     CHECK(ioctl(fd, 0xd035, 0UL) == 1); // real native RM platform/time/barrier and checked debug registry callbacks
     CHECK(ioctl(fd, 0xd02e, 0UL) == 1);  // public fixed-vector interoperability only
