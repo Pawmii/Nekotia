@@ -46,6 +46,7 @@ int main(int argc, char **argv) {
     // The first index after the table must never return a made-up GPU or chip ID.
     CHECK(ioctl(fd, 0xd002, (unsigned long)count) == -1 && errno == EINVAL);
     CHECK(ioctl(fd, 0xd020, (unsigned long)count) == -1 && errno == EINVAL);
+    CHECK(ioctl(fd, 0xd02d, (unsigned long)count) == -1 && errno == EINVAL);
     CHECK(ioctl(fd, 0xd021, 0UL) == EXPECT_FW_MASK);
     CHECK(ioctl(fd, 0xd024, 0UL) == 1);
     CHECK(ioctl(fd, 0xd026, 0UL) == !!(EXPECT_FW_MASK & 1));
@@ -61,6 +62,8 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, 0xd029, no_gpu ? 1UL : 0UL) == 1);
     if (no_gpu) puts("nvtest: QEMU pci-testdev BAR mapping and teardown passed");
     CHECK(ioctl(fd, 0xd02a, 0UL) == !!(EXPECT_FW_MASK & 2));
+    CHECK(ioctl(fd, 0xd02b, 0UL) == 1);
+    CHECK(ioctl(fd, 0xd02c, 0UL) == 1);
     for (int i = 0; i < 16; ++i) {
         CHECK(ioctl(fd, 0xd022, 0) == 1);
         CHECK(ioctl(fd, 0xd023, 0) == 1);
