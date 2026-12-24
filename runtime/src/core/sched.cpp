@@ -272,8 +272,9 @@ uint32_t start_thread(proc::Process* process, const char* name, Entry entry, uin
     cpu::InterruptGuard g;
     g_lock.acquire();
     make_ready(t);
+    uint32_t id = t->id;  // The new thread can already exit once g_lock is released.
     g_lock.release();
-    return t->id;
+    return id;
 }
 }  // namespace
 
@@ -322,10 +323,16 @@ namespace neko::sched {
 
 void exit() {
     cpu::disable_interrupts();
-    g_lock.acquire();
     Cpu* c = smp::this_cpu();
     Thread* t = c->current;
     if (t == c->idle) panic("sched: an idle thread exited");
+    // All interruptible waits must retire their publication before the thread
+    // can return its stack. Check before g_lock (the cancel path takes that lock
+    // while holding wait_guard); only the exiting thread could publish again.
+    t->wait_guard.acquire();
+    if (t->waiting_sem) panic("sched: exiting with an active semaphore wait");
+    t->wait_guard.release();
+    g_lock.acquire();
     t->state = State::Dead;
     c->zombie = t;
     schedule_locked();
@@ -415,7 +422,7 @@ bool killed() {
 }
 
 void poke(Thread* t) {
-    if (sync::Semaphore* s = __atomic_load_n(&t->waiting_sem, __ATOMIC_SEQ_CST)) s->cancel(t);
+    sync::Semaphore::cancel_wait(t);
     cpu::InterruptGuard g;
     g_lock.acquire();
     if (t->state == State::Sleeping) {
@@ -434,7 +441,7 @@ void poke(Thread* t) {
 
 void interrupt(Thread* t) {
     __atomic_store_n(&t->kill_pending, true, __ATOMIC_SEQ_CST);
-    if (sync::Semaphore* s = __atomic_load_n(&t->waiting_sem, __ATOMIC_SEQ_CST)) s->cancel(t);
+    sync::Semaphore::cancel_wait(t);
     cpu::InterruptGuard g;
     g_lock.acquire();
     if (t->state == State::Sleeping) {

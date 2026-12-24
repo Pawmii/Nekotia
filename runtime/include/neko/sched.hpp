@@ -53,7 +53,11 @@ struct Thread {
     proc::Process* process;     // user process this thread runs (nullptr: kernel thread)
     volatile bool kill_pending; // the thread must end before it returns to ring 3 (kill, exit of a sibling)
     bool interrupted;           // its interruptible wait was cancelled by interrupt()
-    sync::Semaphore* volatile waiting_sem;  // semaphore of an interruptible wait in progress
+    // Pins the registered Semaphore through cancellation, even when the waiter owns
+    // it on its stack. IF off: wait_guard -> Semaphore::guard -> scheduler lock.
+    // Only this thread publishes/clears; a canceler borrows it under wait_guard.
+    sync::RawLock wait_guard;
+    sync::Semaphore* waiting_sem;
     Thread* next;         // sleep or synchronisation wait queue
     Thread* ready_next;   // a timed-out thread can still be on a semaphore until it runs
     Thread* all_next;     // list of every thread
@@ -104,6 +108,7 @@ void wake(Thread* t);  // Blocked → Ready (callable from interrupt handlers an
 // Effective priority (priority inheritance): a Ready thread moves to the right queue.
 void set_priority(Thread* t, Priority priority);
 
+// The caller retains the actual Thread descriptor throughout interrupt()/poke().
 // Sets t->kill_pending and cuts short what it is waiting for: a sleep, or an interruptible semaphore
 // wait (Semaphore::wait_interruptible returns false). A thread running on another CPU is kicked so it
 // notices at once. Callable from interrupt handlers.
@@ -202,8 +207,11 @@ struct Semaphore {
     int wait_for(uint64_t timeout_ms, bool interruptible = true);
     bool try_wait();
     void signal();
-    void cancel(sched::Thread* t);  // internal: remove t from the wait queue (sched::interrupt)
+    // Scheduler admission: borrow the registered wait only while its lifetime is pinned.
+    static void cancel_wait(sched::Thread* t);
     int64_t value() const { return count; }
+private:
+    void cancel_registered(sched::Thread* t);  // wait_guard held, IF off
 };
 
 }  // namespace neko::sync

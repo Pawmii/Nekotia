@@ -221,6 +221,10 @@ void Semaphore::wait() {
     }
     enqueue(head, tail, sched::current());
     sched::block("semaphore", &guard);
+    // A matched signal() may still be finishing its guarded wake on another CPU.
+    // Drain that access before returning to a caller that can destroy this semaphore.
+    guard.acquire();
+    guard.release();
 }
 
 bool Semaphore::wait_interruptible() {
@@ -230,54 +234,82 @@ bool Semaphore::wait_interruptible() {
         wait();
         return true;
     }
+    // Always acquire the publication gate before the semaphore guard. A canceler
+    // holds the same gate until it has stopped accessing the semaphore.
+    me->wait_guard.acquire();
     guard.acquire();
     if (count > 0) {
         --count;
         guard.release();
+        me->wait_guard.release();
         return true;
     }
-    // Publish the wait before looking at kill_pending; interrupt() sets the flag before reading
-    // waiting_sem. One of the two always sees the other, so a kill is never missed.
+    if (me->waiting_sem) panic("semaphore: nested wait registration");
     me->interrupted = false;
-    __atomic_store_n(&me->waiting_sem, this, __ATOMIC_SEQ_CST);
+    me->waiting_sem = this;
+    // A pending kill/signal is set before cancel_wait takes the gate. Either we
+    // see it here, or the canceler will find the registered and enqueued wait.
     if (sched::interrupt_pending(me)) {
         me->waiting_sem = nullptr;
         guard.release();
+        me->wait_guard.release();
         return false;
     }
     enqueue(head, tail, me);
+    me->wait_guard.release();
+    // block takes the scheduler lock before releasing guard, so a canceler or
+    // signaler cannot lose a wake in the transition to Blocked. No gate is parked.
     sched::block("semaphore", &guard);
-    // Woken either by signal() (which handed us a unit) or by cancel().
-    __atomic_store_n(&me->waiting_sem, nullptr, __ATOMIC_SEQ_CST);
-    return !me->interrupted;
+    // Woken either by signal() (which handed us a unit) or by cancel_registered().
+    // Rejoin both lifetime and queue protection before unpublishing; no canceler
+    // or matched signaler can still access this wait after we return.
+    me->wait_guard.acquire();
+    guard.acquire();
+    if (me->waiting_sem != this) panic("semaphore: missing wait registration");
+    me->waiting_sem = nullptr;
+    bool ok = !me->interrupted;
+    guard.release();
+    me->wait_guard.release();
+    return ok;
 }
 
 int Semaphore::wait_for(uint64_t timeout_ms, bool interruptible) {
     cpu::InterruptGuard g;
     Thread* me = sched::current();
+    const bool can_wait = sched::running() && me;
+    RawLock* registration = can_wait && interruptible ? &me->wait_guard : nullptr;
+    if (registration) registration->acquire();
     guard.acquire();
     if (count > 0) {
         --count;
         guard.release();
+        if (registration) registration->release();
         return 1;
     }
-    if (timeout_ms == 0 || !sched::running() || !me) {
+    if (timeout_ms == 0 || !can_wait) {
         guard.release();
+        if (registration) registration->release();
         return 0;
     }
     me->interrupted = false;
-    if (interruptible) {
-        __atomic_store_n(&me->waiting_sem, this, __ATOMIC_SEQ_CST);  // see wait_interruptible
+    if (registration) {
+        if (me->waiting_sem) panic("semaphore: nested wait registration");
+        me->waiting_sem = this;
         if (sched::interrupt_pending(me)) {
             me->waiting_sem = nullptr;
             guard.release();
+            registration->release();
             return -1;
         }
     }
     enqueue(head, tail, me);
+    if (registration) registration->release();
     sched::block_until("semaphore", &guard, time::uptime_ms() + timeout_ms);
-    // Woken by signal() (it dequeued us and handed us a unit), cancel() (dequeued, interrupted) or the
-    // deadline (still queued — unless a signal() raced in just after, which then counts as a unit).
+    // Woken by signal() (it dequeued us and handed us a unit), cancel_registered()
+    // (dequeued, interrupted) or the deadline (still queued — unless a signal()
+    // raced in just after, which then counts as a unit). Unlink and retire the
+    // publication with the same lock order, before the caller can destroy it.
+    if (registration) registration->acquire();
     guard.acquire();
     bool queued = false;
     for (Thread** p = &head; *p; p = &(*p)->next) {
@@ -292,14 +324,25 @@ int Semaphore::wait_for(uint64_t timeout_ms, bool interruptible) {
             break;
         }
     }
+    if (registration) {
+        if (me->waiting_sem != this) panic("semaphore: missing wait registration");
+        me->waiting_sem = nullptr;
+    }
+    bool interrupted = me->interrupted;
     guard.release();
-    if (interruptible) __atomic_store_n(&me->waiting_sem, nullptr, __ATOMIC_SEQ_CST);
+    if (registration) registration->release();
     if (queued) return 0;
-    return me->interrupted ? -1 : 1;
+    return interrupted ? -1 : 1;
 }
 
-void Semaphore::cancel(Thread* t) {
+void Semaphore::cancel_wait(Thread* t) {
     cpu::InterruptGuard g;
+    t->wait_guard.acquire();
+    if (Semaphore* s = t->waiting_sem) s->cancel_registered(t);
+    t->wait_guard.release();
+}
+
+void Semaphore::cancel_registered(Thread* t) {
     guard.acquire();
     bool removed = false;
     for (Thread** p = &head; *p; p = &(*p)->next) {
