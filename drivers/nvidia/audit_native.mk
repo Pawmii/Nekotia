@@ -8,8 +8,11 @@ CFLAGS += -fcf-protection=none -mindirect-branch=thunk-inline
 $(OBJS): $(NEKO_NV)/audit_native.mk
 
 .PHONY: audit-native-startup
-audit-native-startup: $(OUTPUTDIR)/startup-native.audit.o
+audit-native-startup: $(OUTPUTDIR)/startup-native.audit.o $(OUTPUTDIR)/vendor-native.objects
 
 $(OUTPUTDIR)/startup-native.audit.o: $(OBJS) $(NEKO_NV)/audit_native.mk
 	$(LD) -r --gc-sections -u rm_init_rm -u rm_shutdown_rm -o $@ $(OBJS)
 	llvm-objcopy --strip-unneeded $@
+
+$(OUTPUTDIR)/vendor-native.objects: $(OBJS) $(NEKO_NV)/audit_native.mk
+	@printf '%s\n' $(OBJS) > $@

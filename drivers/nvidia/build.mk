@@ -139,7 +139,8 @@ audit-native-rm: $(MOD)/nvidia.sys $(MOD)/nvidia.prelink $(NV_ROOT)/.ready
 		NEKO_NV=$(NV_LOCAL) NV_AUTO_DEPEND=0 OUTPUTDIR=$(NV_NATIVE_VENDOR) OUTPUTDIR_ABSOLUTE=$(NV_NATIVE_VENDOR) audit-native-startup
 	python3 -I drivers/nvidia/native_audit.py --self-test
 	python3 -I drivers/nvidia/native_audit.py --ld $(LD) --out $(NV_NATIVE_AUDIT) \
-		--vendor $(NV_NATIVE_VENDOR)/startup-native.audit.o --prelink $(MOD)/nvidia.prelink \
+		--vendor $(NV_NATIVE_VENDOR)/startup-native.audit.o --vendor-manifest $(NV_NATIVE_VENDOR)/vendor-native.objects \
+		--source-dir $(NV_LOCAL) --prelink $(MOD)/nvidia.prelink \
 		--final $(MOD)/nvidia.elf --kernel-ld $(MOD)/kernel.ld \
 		$(foreach obj,$(NV_RAW_ADAPTERS),--raw-provider $(obj)) $(NV_DRIVER_OBJECTS)
 

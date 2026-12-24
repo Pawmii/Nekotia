@@ -117,16 +117,19 @@ def unique_exact_inputs(paths):
     return unique, aliases
 
 
-def combined_link(ld, out, vendor, providers):
-    image = out / "combined-attempt.audit.o"
+def link_attempt(ld, out, objects, label):
+    image = out / (label + ".audit.o")
     image.unlink(missing_ok=True)
     args = [ld, "-r", "--gc-sections"]
+    if "lld" in Path(ld).name:
+        args.append("--error-limit=0")
     for name in ROOTS + DRIVER_ROOTS:
         args += ["-u", name]
-    args += ["-o", str(image), str(vendor)] + [str(p) for p in providers]
+    args += ["-o", str(image)] + [str(p) for p in objects]
     result = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    (out / "combined-link.log").write_text(result.stdout)
-    summary = {"returncode": result.returncode, "diagnostics": "combined-link.log"}
+    log = label + "-link.log"
+    (out / log).write_text(result.stdout)
+    summary = {"returncode": result.returncode, "diagnostics": log}
     if result.returncode:
         image.unlink(missing_ok=True)
         summary["status"] = "link-blocked"
@@ -137,6 +140,38 @@ def combined_link(ld, out, vendor, providers):
                        artifact=image.name,
                        unresolved=[{"symbol": n, "class": classify(n)} for n in sorted(remaining)])
     return summary
+
+
+# These are explicit alternative *translation-unit* providers, not a list
+# of symbols to suppress. If the adapter actually includes the pinned
+# upstream C source, compiling its standalone unit a second time is wrong.
+# Verify that exact inclusion in the adapter source before selecting it.
+SOURCE_REPLACEMENTS = {
+    "osapi.o": ("bridge.c", "arch/nvalloc/unix/src/osapi.c", "bridge.o"),
+    "kernel_gsp.o": ("gsp.c", "src/kernel/gpu/gsp/kernel_gsp.c", "gsp.o"),
+    "nvlog_printf.o": ("log_boot.c", "src/kernel/diagnostics/nvlog_printf.c", "log_boot.o"),
+}
+
+
+def select_raw(vendor_units, raw, providers, source_dir):
+    raw_names = {p.name for p in raw}
+    selected, replacements = [], []
+    for p in vendor_units:
+        replacement = SOURCE_REPLACEMENTS.get(p.name)
+        if replacement:
+            source, include, object_name = replacement
+            text = (source_dir / source).read_text()
+            exact = re.search(r'^\s*#\s*include\s*"' + re.escape(include) + r'"\s*$', text, re.M)
+            if exact and object_name in raw_names:
+                replacements.append({"vendor_unit": p.name, "replacement_object": object_name,
+                                     "adapter_source": source, "included_pinned_source": include})
+                continue
+        selected.append(p)
+    # Do not feed the separately prelinked C closures into the raw link;
+    # vendor units + raw adapter C objects supply their actual constituents.
+    selected += list(raw) + [p for p in providers if p.name not in {"nvidia.rm.o", "nvidia.port.o"}]
+    unique, aliases = unique_exact_inputs(selected)
+    return unique, replacements, aliases
 
 
 def test():
@@ -175,6 +210,8 @@ def main():
     ap.add_argument("--final", type=Path)
     ap.add_argument("--kernel-ld", type=Path)
     ap.add_argument("--raw-provider", type=Path, action="append", default=[])
+    ap.add_argument("--vendor-manifest", type=Path)
+    ap.add_argument("--source-dir", type=Path)
     ap.add_argument("providers", type=Path, nargs="*")
     a = ap.parse_args()
     if a.self_test:
@@ -204,7 +241,17 @@ def main():
                                "pre-GC provider presence does not certify that activating it is safe or compatible",
                                "vendor-only namespace collisions require real provider selection, not symbol subtraction",
                                "no artifact produced by this audit is shipped or signed"])
-    report["combined_link"] = combined_link(a.ld, a.out, a.vendor, providers)
+    report["combined_link"] = link_attempt(a.ld, a.out, [a.vendor, *providers], "combined")
+    if a.vendor_manifest and a.source_dir:
+        vendor_units = [Path(line) for line in a.vendor_manifest.read_text().splitlines() if line]
+        if not vendor_units or any(not p.is_file() for p in vendor_units):
+            raise RuntimeError("native upstream object manifest missing or incomplete")
+        raw_inputs, replacements, raw_aliases = select_raw(vendor_units, a.raw_provider, providers, a.source_dir)
+        report["raw_combined_link"] = link_attempt(a.ld, a.out, raw_inputs, "raw-combined")
+        report["raw_combined_link"]["vendor_unit_count"] = len(vendor_units)
+        report["raw_combined_link"]["input_object_count"] = len(raw_inputs)
+        report["raw_combined_link"]["explicit_source_unit_replacements"] = replacements
+        report["raw_combined_link"]["coalesced_byte_identical_inputs"] = raw_aliases
     (a.out / "native.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     (a.out / "startup-native.imports").write_text("".join(n+"\n" for n in sorted(imports)))
     (a.out / "startup-native.remaining").write_text("".join(x["symbol"]+"\n" for x in report["unimplemented_or_unretained"]))
@@ -216,6 +263,10 @@ def main():
           len(report["present_before_gc_not_retained_export"]), "present but unretained exports,",
           len(report["vendor_module_definition_overlaps"]), "definition overlaps;",
           report["combined_link"]["status"])
+    if "raw_combined_link" in report:
+        print("raw link:", report["raw_combined_link"]["status"],
+              len(report["raw_combined_link"]["explicit_source_unit_replacements"]),
+              "explicit source-unit replacements")
     print("report:", a.out / "native.json")
     if report["external_linux_thunks"]:
         raise SystemExit("native codegen unexpectedly requires external Linux thunks")
