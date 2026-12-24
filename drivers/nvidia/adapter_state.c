@@ -3,6 +3,7 @@
 // GpuMgr registration, IRQ routing, BAR mappings, ownership, or DMA grant.
 #include <nv.h>
 #include <os-interface.h>
+#include <mem_mgr/io_vaspace.h>
 #include "bridge.h"
 #include "port.h"
 #include "pci.h"
@@ -112,10 +113,14 @@ static int convert(const struct NekoNvPciSnapshot *p, nv_state_t *nv)
     nv->regs = &nv->bars[NV_GPU_BAR_INDEX_REGS];
     nv->fb = &nv->bars[NV_GPU_BAR_INDEX_FB];
     nv->cpu_numa_node_id = -1; // no host NUMA association established
+    // Zero is a possible RM domain ID, not the no-domain sentinel. Only
+    // the full RM GPU-registration/remap lifecycle may assign a domain ID.
+    nv->iovaspace_id = NV_IOVA_DOMAIN_NONE;
     __builtin_memcpy(nv->cached_gpu_info.vbios_version, "??.??.??.??.??", 15);
     // handle, os_state and DMA pending descriptor are bound only to a real
     // live enumerated function by create(). Interrupt_line, gpu_id, flags,
-    // priv, iovaspace, queue, all maps and grant mask remain uninitialized.
+    // priv, queue, all maps and grant mask remain uninitialized; IOVA has
+    // the explicit vendor no-domain sentinel.
     return 1;
 }
 
@@ -128,7 +133,8 @@ static int metadata_matches(const nv_state_t *nv, const struct NekoNvPciSnapshot
         nv->regs != &nv->bars[NV_GPU_BAR_INDEX_REGS] ||
         nv->fb != &nv->bars[NV_GPU_BAR_INDEX_FB] ||
         nv->flags != 0 || nv->priv || nv->queue || nv->event_spinlock || nv->event_list ||
-        nv->gpu_id || nv->interrupt_line || nv->dma_mask || nv->niso_dma_dev)
+        nv->gpu_id || nv->interrupt_line || nv->dma_mask || nv->niso_dma_dev ||
+        nv->iovaspace_id != NV_IOVA_DOMAIN_NONE)
         return 0;
     for (NvU32 n = 0; n < NV_GPU_NUM_BARS; ++n)
     {
@@ -331,8 +337,18 @@ int neko_nv_adapter_conversion_check(void)
     p.config[7] = 0xC;
     p.config[8] = 0x200;
     if (!convert(&p, &nv) || !metadata_matches(&nv, &p) || nv.handle || nv.os_state || nv.dma_dev ||
-        nv.bars[0].offset != 0x10 || nv.bars[1].offset != 0x14 || nv.bars[2].offset != 0x1C)
+        nv.bars[0].offset != 0x10 || nv.bars[1].offset != 0x14 || nv.bars[2].offset != 0x1C ||
+        nv.iovaspace_id != NV_IOVA_DOMAIN_NONE || nv.dma_mask)
         return 0;
+    // A zero or another numeric IOVA domain is NOT an unbound adapter, and
+    // a nonzero operative DMA mask is never allowed in our preattach state.
+    nv.iovaspace_id = 0;
+    if (metadata_matches(&nv, &p)) return 0;
+    nv.iovaspace_id = NV_IOVA_DOMAIN_NONE;
+    nv.dma_mask = 1;
+    if (metadata_matches(&nv, &p)) return 0;
+    nv.dma_mask = 0;
+    if (!metadata_matches(&nv, &p)) return 0;
     p.slot = 32;
     if (convert(&p, &nv)) return 0;
     p.slot = 28;
