@@ -6,9 +6,11 @@ NEKO_MBEDTLS_SRC := $(OUTPUTDIR)/mbedtls-source/mbedtls-3.6.2
 NEKO_MBEDTLS_READY := $(NEKO_MBEDTLS_SRC)/.neko-ready
 NEKO_MBEDTLS_LICENSE := $(NEKO_MBEDTLS_SRC)/LICENSE
 NEKO_MBEDTLS_CONFIG := $(NEKO_NV)/spdm_os_config.h
-NEKO_MBEDTLS_NAMES := aes block_cipher gcm md sha256 sha512 hkdf constant_time platform_util asn1parse base64
+NEKO_MBEDTLS_NAMES := aes block_cipher gcm md sha256 sha512 hkdf constant_time platform_util asn1parse base64 \
+	asn1write x509 x509_crt oid pk pkparse pk_wrap pk_ecc bignum bignum_core bignum_mod bignum_mod_raw \
+	rsa rsa_alt_helpers ecp ecp_curves ecp_curves_new ecdsa
 NEKO_MBEDTLS_OBJS := $(addprefix $(OUTPUTDIR)/mbedtls-,$(addsuffix .o,$(NEKO_MBEDTLS_NAMES)))
-NEKO_SPDM_OBJS := $(OUTPUTDIR)/spdm_os.o $(NEKO_MBEDTLS_OBJS)
+NEKO_SPDM_OBJS := $(OUTPUTDIR)/spdm_os.o $(OUTPUTDIR)/spdm_x509_os.o $(NEKO_MBEDTLS_OBJS)
 NEKO_SPDM_EXPORTS := neko_nv_spdm_check \
 	libspdm_hmac_sha256_new libspdm_hmac_sha256_free libspdm_hmac_sha256_set_key \
 	libspdm_hmac_sha256_update libspdm_hmac_sha256_final \
@@ -22,7 +24,13 @@ NEKO_SPDM_EXPORTS := neko_nv_spdm_check \
 	libspdm_sha256_new libspdm_sha256_free libspdm_sha256_init libspdm_sha256_update \
 	libspdm_sha256_final libspdm_sha256_duplicate libspdm_sha256_hash_all \
 	libspdm_sha384_new libspdm_sha384_free libspdm_sha384_init libspdm_sha384_update \
-	libspdm_sha384_final libspdm_sha384_duplicate libspdm_sha384_hash_all
+	libspdm_sha384_final libspdm_sha384_duplicate libspdm_sha384_hash_all \
+	neko_nv_spdm_x509_check \
+	libspdm_x509_get_subject_name libspdm_x509_get_issuer_name libspdm_x509_get_version \
+	libspdm_x509_get_serial_number libspdm_x509_get_signature_algorithm libspdm_x509_get_extension_data \
+	libspdm_x509_get_key_usage libspdm_x509_get_extended_key_usage libspdm_x509_get_extended_basic_constraints \
+	libspdm_x509_get_validity libspdm_x509_set_date_time libspdm_x509_compare_date_time \
+	libspdm_x509_get_cert_from_cert_chain
 NEKO_SPDM_ROOTS := $(foreach fn,$(NEKO_SPDM_EXPORTS),-u $(fn))
 
 $(NEKO_MBEDTLS_READY): $(NEKO_MBEDTLS_ARCHIVE) $(NEKO_NV)/mbedtls.mk
@@ -46,6 +54,11 @@ $(OUTPUTDIR)/mbedtls-%.o: $(NEKO_MBEDTLS_READY) $(NEKO_MBEDTLS_CONFIG)
 	$(CC) $(NEKO_MBEDTLS_CCFLAGS) $(NEKO_MBEDTLS_FLAGS) -c $(NEKO_MBEDTLS_SRC)/library/$*.c -o $@
 
 $(OUTPUTDIR)/spdm_os.o: $(NEKO_NV)/spdm_os.c $(NEKO_NV)/spdm_os.h $(NEKO_MBEDTLS_CONFIG) $(NEKO_MBEDTLS_READY)
+	$(CC) $(CFLAGS) $(NEKO_MBEDTLS_CCFLAGS) $(NEKO_MBEDTLS_FLAGS) \
+		$(addprefix -I,$(LIBSPDM_INCLUDES)) $(addprefix -D,$(LIBSPDM_DEFINES)) \
+		-Wall -Werror -c $< -o $@
+
+$(OUTPUTDIR)/spdm_x509_os.o: $(NEKO_NV)/spdm_x509_os.c $(NEKO_NV)/spdm_x509_os.h $(NEKO_NV)/spdm_x509_public_test.h $(NEKO_MBEDTLS_CONFIG) $(NEKO_MBEDTLS_READY)
 	$(CC) $(CFLAGS) $(NEKO_MBEDTLS_CCFLAGS) $(NEKO_MBEDTLS_FLAGS) \
 		$(addprefix -I,$(LIBSPDM_INCLUDES)) $(addprefix -D,$(LIBSPDM_DEFINES)) \
 		-Wall -Werror -c $< -o $@

@@ -3,7 +3,7 @@
 
 // Minimal Mbed TLS 3.6.2 kernel configuration for the standard primitives
 // needed by the portable libspdm ABI. No OS I/O, entropy fallback, TLS,
-// certificate validation, hardware instruction dispatch, or userspace allocator.
+// certificate trust validation, hardware instruction dispatch, or userspace allocator.
 #define MBEDTLS_PLATFORM_C
 #define MBEDTLS_PLATFORM_MEMORY
 #define MBEDTLS_PLATFORM_NO_STD_FUNCTIONS
@@ -20,6 +20,35 @@
 #define MBEDTLS_GCM_C
 #define MBEDTLS_BASE64_C
 #define MBEDTLS_ASN1_PARSE_C
+
+// Official public DER/X.509 parser dependencies only. No certificate trust
+// verification callback, private key API, signing, entropy or clock source.
+#define MBEDTLS_ASN1_WRITE_C
+#define MBEDTLS_BIGNUM_C
+// Official portable MPI division: kernel does not supply compiler __udivti3.
+#define MBEDTLS_NO_UDBL_DIVISION
+#define MBEDTLS_MPI_MAX_SIZE 512
+#define MBEDTLS_OID_C
+#define MBEDTLS_PK_C
+#define MBEDTLS_PK_PARSE_C
+#define MBEDTLS_RSA_C
+#define MBEDTLS_PKCS1_V15
+#define MBEDTLS_PKCS1_V21
+#define MBEDTLS_ECP_C
+#define MBEDTLS_ECP_DP_SECP256R1_ENABLED
+#define MBEDTLS_ECP_DP_SECP384R1_ENABLED
+#define MBEDTLS_ECP_DP_SECP521R1_ENABLED
+#define MBEDTLS_ECDSA_C
+#define MBEDTLS_X509_USE_C
+#define MBEDTLS_X509_CRT_PARSE_C
+#define MBEDTLS_X509_RSASSA_PSS_SUPPORT
+#define MBEDTLS_X509_REMOVE_INFO
+// x509.c still compiles standalone human-readable formatting functions.
+// They are not part of the parser ABI and must be discarded by the rooted
+// freestanding link. Deliberately no implementation: if one becomes live,
+// link fails rather than silently using host libc or a fake formatter.
+#define MBEDTLS_PLATFORM_SNPRINTF_MACRO neko_x509_info_snprintf_unavailable
+int neko_x509_info_snprintf_unavailable(char *buffer, size_t size, const char *format, ...);
 
 void *neko_spdm_calloc(size_t count, size_t size);
 void neko_spdm_free(void *memory);
