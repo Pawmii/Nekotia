@@ -5,6 +5,7 @@
 #include "arch.hpp"
 #include <neko/pci.hpp>
 #include <neko/dma_topology.hpp>
+#include <neko/system_facts.hpp>
 
 namespace neko::arch {
 namespace {
@@ -74,6 +75,7 @@ struct Topology {
 };
 Topology topo{};
 bool root_complete = false, dmar_seen = false, ivrs_seen = false, topology_invalid = false;
+system_facts::Fact s0_idle = system_facts::Fact::Unknown;
 
 uint16_t u16(const uint8_t* p) { uint16_t v; mem::copy(&v, p, 2); return v; }
 uint32_t u32(const uint8_t* p) { uint32_t v; mem::copy(&v, p, 4); return v; }
@@ -544,6 +546,7 @@ bool parser_selftest() {
 bool acpi_init(void* rsdp_ptr, uint64_t hhdm, MadtInfo& out) {
     root_complete = dmar_seen = ivrs_seen = topology_invalid = false;
     topo = {};
+    s0_idle = system_facts::Fact::Unknown;
     if (!rsdp_ptr) return false;
     // Limine base revision 3 hands over a physical address; older ones a virtual one.
     uint64_t addr = reinterpret_cast<uint64_t>(rsdp_ptr);
@@ -572,7 +575,7 @@ bool acpi_init(void* rsdp_ptr, uint64_t hhdm, MadtInfo& out) {
     root_complete = extended_valid && entries <= kMaxRootEntries;
     if (entries > kMaxRootEntries) entries = kMaxRootEntries;
     auto* list = reinterpret_cast<const uint8_t*>(root) + sizeof(SdtHeader);
-    bool madt = false;
+    bool madt = false, fadt_seen = false;
     uint32_t child_bytes = 0;
     for (size_t i = 0; i < entries; ++i) {
         uint64_t table_phys = xsdt ? u64(list + i * stride) : u32(list + i * stride);
@@ -601,6 +604,10 @@ bool acpi_init(void* rsdp_ptr, uint64_t hhdm, MadtInfo& out) {
             if (parse_madt(reinterpret_cast<const Madt*>(h), parsed)) { out = parsed; madt = true; }
         } else if (sig(h->signature, "MCFG")) {
             if (!parse_mcfg(h)) root_complete = false;
+        } else if (sig(h->signature,"FACP")) {
+            s0_idle = fadt_seen ? system_facts::Fact::Unknown :
+                system_facts::parse_fadt(reinterpret_cast<const uint8_t*>(h),h->length);
+            fadt_seen = true;
         } else if (dmar || ivrs) {
             // Multiple or conflicting descriptions are never interpreted as
             // a unique topology; leave ordinary boot and remapping state alone.
@@ -620,3 +627,8 @@ FirmwareInfo firmware() { return arch::firmware_info(); }
 Report query(uint32_t pci_index) { return arch::report_device(pci_index); }
 bool selftest() { return arch::parser_selftest(); }
 } // namespace neko::dma_topology
+
+namespace neko::system_facts {
+Fact low_power_s0() { return arch::root_complete ? arch::s0_idle : Fact::Unknown; }
+bool acpi_inventory_complete() { return arch::root_complete; }
+}

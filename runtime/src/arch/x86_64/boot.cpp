@@ -10,6 +10,7 @@
 #include <neko/block.hpp>
 #include <neko/display.hpp>
 #include <neko/firmware_boot.hpp>
+#include <neko/system_facts.hpp>
 #include <neko/input.hpp>
 #include <neko/pci.hpp>
 #include <neko/process.hpp>
@@ -55,6 +56,9 @@ volatile limine_executable_cmdline_request cmdline_request = {.id = LIMINE_EXECU
 
 __attribute__((used, section(".limine_requests")))
 volatile limine_rsdp_request rsdp_request = {.id = LIMINE_RSDP_REQUEST_ID, .revision = 0, .response = nullptr};
+
+__attribute__((used, section(".limine_requests")))
+volatile limine_smbios_request smbios_request = {.id = LIMINE_SMBIOS_REQUEST_ID, .revision = 0, .response = nullptr};
 
 __attribute__((used, section(".limine_requests")))
 volatile limine_executable_address_request executable_address_request = {.id = LIMINE_EXECUTABLE_ADDRESS_REQUEST_ID, .revision = 0, .response = nullptr};
@@ -253,6 +257,10 @@ uint64_t g_kernel_stack_top = 0;
 
     neko::splash::step("Interrupts", 12);
     init_interrupts();
+    if (const auto* smbios=smbios_request.response)
+        neko::system_facts::capture_chassis(reinterpret_cast<uint64_t>(smbios->entry_32),
+                                             reinterpret_cast<uint64_t>(smbios->entry_64),g_info.HhdmOffset,
+                                             g_ranges,g_range_count);
     neko::splash::step("PCI devices", 16);
     neko::pci::init();
     neko::term::write("[neko] PCI: ");

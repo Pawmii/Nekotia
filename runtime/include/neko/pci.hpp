@@ -38,6 +38,8 @@ void init();  // scans every bus (needs the VMM for ECAM)
 
 bool uses_ecam();
 uint32_t count();
+// False when enumeration was incomplete or cannot establish all described roots.
+bool inventory_complete();
 bool info(uint32_t index, Device& out);
 const Device* get(uint32_t index);  // nullptr past the end
 

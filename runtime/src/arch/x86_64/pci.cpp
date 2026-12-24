@@ -18,6 +18,7 @@ Device g_devices[kMaxDevices];
 uint16_t g_config_sizes[kMaxDevices];
 uint32_t g_count = 0;
 bool g_scanned_buses[256];
+bool g_ecam_inventory_valid=true, g_inventory_valid=false;
 sync::SpinLock g_legacy_lock;  // 0xCF8 address + 0xCFC data must not interleave
 struct Reservation {
     const void* owner;
@@ -177,14 +178,23 @@ uint16_t detect_config_size(const Device& d) {
     return 256;
 }
 
+// Enumeration may still provide useful devices after a transport failure,
+// but it must not prove an absent device in that case.
+uint32_t inventory_read32(uint16_t seg,uint8_t bus,uint8_t dev,uint8_t fn,uint16_t off) {
+    uint32_t value=0xFFFFFFFFu;
+    if (!raw_read(seg,bus,dev,fn,off,4,value)) g_inventory_valid=false;
+    return value;
+}
+
 void scan_bus(uint16_t seg, uint8_t bus);
 
 void scan_function(uint16_t seg, uint8_t bus, uint8_t dev, uint8_t fn) {
-    uint32_t id = raw_read32(seg, bus, dev, fn, 0x00);
+    uint32_t id = inventory_read32(seg, bus, dev, fn, 0x00);
     if ((id & 0xFFFF) == 0xFFFF) return;
-    uint32_t class_reg = raw_read32(seg, bus, dev, fn, 0x08);
-    uint32_t header = raw_read32(seg, bus, dev, fn, 0x0C);
+    uint32_t class_reg = inventory_read32(seg, bus, dev, fn, 0x08);
+    uint32_t header = inventory_read32(seg, bus, dev, fn, 0x0C);
     uint8_t type = uint8_t((header >> 16) & 0x7F);
+    if (class_reg==0xFFFFFFFFu || header==0xFFFFFFFFu || type>1) g_inventory_valid=false;
 
     if (g_count < kMaxDevices) {
         Device& d = g_devices[g_count++];
@@ -201,30 +211,33 @@ void scan_function(uint16_t seg, uint8_t bus, uint8_t dev, uint8_t fn) {
         d.subclass = uint8_t(class_reg >> 16);
         d.class_code = uint8_t(class_reg >> 24);
         if (type == 0) {
-            uint32_t sub = raw_read32(seg, bus, dev, fn, 0x2C);
+            uint32_t sub = inventory_read32(seg, bus, dev, fn, 0x2C);
             d.subsystem_vendor = uint16_t(sub);
             d.subsystem_id = uint16_t(sub >> 16);
         }
-        uint32_t irq = raw_read32(seg, bus, dev, fn, 0x3C);
+        uint32_t irq = inventory_read32(seg, bus, dev, fn, 0x3C);
         d.irq_line = uint8_t(irq);
         d.irq_pin = uint8_t(irq >> 8);
         g_config_sizes[g_count - 1] = detect_config_size(d);
         probe_bars(d);
-    }
+    } else g_inventory_valid=false; // device table truncated
 
     if (type == 1) {  // PCI-to-PCI bridge: its secondary bus
-        uint8_t secondary = uint8_t(raw_read32(seg, bus, dev, fn, 0x18) >> 8);
+        uint32_t buses=inventory_read32(seg,bus,dev,fn,0x18);
+        uint8_t primary=uint8_t(buses), secondary=uint8_t(buses>>8), subordinate=uint8_t(buses>>16);
+        if (primary!=bus || !secondary || secondary==bus || subordinate<secondary) g_inventory_valid=false;
         if (secondary != 0 && secondary != bus) scan_bus(seg, secondary);
     }
 }
 
 void scan_bus(uint16_t seg, uint8_t bus) {
-    if (g_scanned_buses[bus]) return;  // a misconfigured bridge must not loop forever
+    if (!ecam_for(seg,bus)) g_inventory_valid=false;
+    if (g_scanned_buses[bus]) { g_inventory_valid=false; return; }  // a misconfigured bridge must not loop forever
     g_scanned_buses[bus] = true;
     for (uint8_t dev = 0; dev < 32; ++dev) {
-        uint32_t id = raw_read32(seg, bus, dev, 0, 0x00);
+        uint32_t id = inventory_read32(seg, bus, dev, 0, 0x00);
         if ((id & 0xFFFF) == 0xFFFF) continue;
-        bool multi = (raw_read32(seg, bus, dev, 0, 0x0C) >> 16) & 0x80;
+        bool multi = (inventory_read32(seg, bus, dev, 0, 0x0C) >> 16) & 0x80;
         for (uint8_t fn = 0; fn < (multi ? 8 : 1); ++fn) scan_function(seg, bus, dev, fn);
     }
 }
@@ -235,29 +248,43 @@ const Device* dev_at(uint32_t index) { return index < g_count ? &g_devices[index
 
 void add_ecam(uint64_t phys, uint16_t segment, uint8_t start_bus, uint8_t end_bus) {
     // Reject malformed ranges that would wrap or map outside x86 physical-address space.
-    if (!phys || (phys & 0xFFFFF) || end_bus < start_bus) return;
+    if (!phys || (phys & 0xFFFFF) || end_bus < start_bus) { g_ecam_inventory_valid=false; return; }
     uint64_t span = (uint64_t(end_bus) - start_bus + 1) << 20;
-    if (phys >= (1ull << 52) || span > (1ull << 52) - phys) return;
+    if (phys >= (1ull << 52) || span > (1ull << 52) - phys) { g_ecam_inventory_valid=false; return; }
+    for (uint32_t i=0;i<g_ecam_count;++i)
+        if (g_ecam[i].segment==segment && start_bus<=g_ecam[i].end_bus && end_bus>=g_ecam[i].start_bus)
+            g_ecam_inventory_valid=false;
     if (g_ecam_count < 4) g_ecam[g_ecam_count++] = {phys, segment, start_bus, end_bus};
+    else g_ecam_inventory_valid=false;
 }
 
 void init() {
     g_count = 0;
+    g_inventory_valid=g_ecam_inventory_valid && g_ecam_count>0;
     mem::set(g_scanned_buses, 0, sizeof(g_scanned_buses));
     // Segment 0 only: QEMU and ordinary PCs have one; host bridges with several functions are
     // separate root buses (bus number = function).
-    uint32_t root_header = raw_read32(0, 0, 0, 0, 0x0C);
-    if ((raw_read32(0, 0, 0, 0, 0) & 0xFFFF) == 0xFFFF) return;
+    uint32_t root_header = inventory_read32(0, 0, 0, 0, 0x0C);
+    if ((inventory_read32(0, 0, 0, 0, 0) & 0xFFFF) == 0xFFFF) { g_inventory_valid=false; return; }
     if ((root_header >> 16) & 0x80) {
         for (uint8_t fn = 0; fn < 8; ++fn)
-            if ((raw_read32(0, 0, 0, fn, 0) & 0xFFFF) != 0xFFFF) scan_bus(0, fn);
+            if ((inventory_read32(0, 0, 0, fn, 0) & 0xFFFF) != 0xFFFF) scan_bus(0, fn);
     } else {
         scan_bus(0, 0);
+    }
+    // Only segment zero is enumerated. An advertised second segment or an
+    // undiscovered aperture root means absence cannot be established.
+    for (uint32_t i=0;i<g_ecam_count;++i) {
+        const Ecam& e=g_ecam[i];
+        if (e.segment) g_inventory_valid=false;
+        for (unsigned bus=e.start_bus;bus<=e.end_bus;++bus)
+            if (!g_scanned_buses[bus]) g_inventory_valid=false;
     }
 }
 
 bool uses_ecam() { return g_ecam_count > 0; }
 uint32_t count() { return g_count; }
+bool inventory_complete() { return g_inventory_valid; }
 
 bool info(uint32_t index, Device& out) {
     const Device* d = dev_at(index);
