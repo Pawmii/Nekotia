@@ -6,6 +6,7 @@
 #endif
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -592,6 +593,344 @@ static void concurrent_private_memory(void) {
     check(ok,"SMP private VM: two threads, distinct private mappings and protection/remap integrity");
 }
 
+// Device shared mappings implement a deliberately bounded Nekotia ABI:
+// whole-map unmap, no private/execute/fixed mapping, and shrink only when
+// no lease (including an inherited or in-flight map) survives.
+enum { SH_PAGE=4096, SH_BYTES=2*SH_PAGE, SH_WAIT_MS=5000, SH_ROUNDS=8 };
+static int shared_file(const char *name,size_t size) {
+    int fd=memfd_create(name,MFD_CLOEXEC);
+    if (fd>=0 && ftruncate(fd,(off_t)size)<0) {
+        int saved=errno; close(fd); errno=saved; return -1;
+    }
+    return fd;
+}
+
+static int rejected_map(int fd,size_t n,int prot,int flags,off_t offset,int expected) {
+    void *p=mmap(NULL,n,prot,flags,fd,offset);
+    if (p!=MAP_FAILED) { munmap(p,n); errno=0; return 0; }
+    return errno==expected;
+}
+
+static void shared_map_rejections(void) {
+    int fd=shared_file("shared-map-rollback",SH_PAGE);
+    if (fd<0) { check(0,"shared mapping fixture"); return; }
+    int ok=rejected_map(fd,SH_PAGE,PROT_READ,MAP_PRIVATE,0,EOPNOTSUPP) &&
+           rejected_map(fd,SH_PAGE,PROT_NONE,MAP_SHARED,0,EOPNOTSUPP) &&
+           rejected_map(fd,SH_PAGE,PROT_READ|PROT_EXEC,MAP_SHARED,0,EOPNOTSUPP) &&
+           rejected_map(fd,SH_PAGE,PROT_READ,MAP_SHARED,SH_PAGE,EINVAL);
+    check(ok,"native shared mapping rejects private/no-access/execute/offset requests");
+    // Measure the precise two-page gap first, then shrink to one page.
+    // The failed two-page map must roll its first PTE and lease back.
+    uint8_t *p=ftruncate(fd,SH_BYTES)==0?
+        mmap(NULL,SH_BYTES,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0):MAP_FAILED;
+    uintptr_t gap=(uintptr_t)p;
+    ok=p!=MAP_FAILED && munmap(p,SH_BYTES)==0 && ftruncate(fd,SH_PAGE)==0;
+    if (ok) ok=rejected_map(fd,SH_BYTES,PROT_READ|PROT_WRITE,MAP_SHARED,0,EINVAL) &&
+               ftruncate(fd,0)==0 && ftruncate(fd,SH_BYTES)==0;
+    if (ok) {
+        p=mmap(NULL,SH_BYTES,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+        ok=p!=MAP_FAILED && (uintptr_t)p==gap;
+        if (p!=MAP_FAILED) {
+            int zero=!p[0] && !p[SH_PAGE-1] && !p[SH_PAGE] && !p[SH_BYTES-1];
+            ok=munmap(p,SH_BYTES)==0 && zero && ok;
+        }
+    }
+    if (ok) puts("linuxtest: native shared second-page rollback and same-gap remap verified");
+    check(ok,"shared mapping second-page failure rolls back lease and permits same-gap remap");
+    close(fd);
+}
+
+static int byte_send(int fd,char token) { return write(fd,&token,1)==1; }
+static int byte_wait(int fd,char token) {
+    struct pollfd p={fd,POLLIN,0};
+    char got;
+    return poll(&p,1,SH_WAIT_MS)==1 && (p.revents&POLLIN) && read(fd,&got,1)==1 && got==token;
+}
+
+// Wait only for our own fixture child, with an explicit deadline. A timed
+// out child must not remain alive with its test mapping or borrowed stack.
+static int wait_fixture(pid_t pid,int expected) {
+    if (pid<=0) return 0;
+    for (int waited=0;waited<SH_WAIT_MS;waited+=10) {
+        int status;
+        pid_t r=waitpid(pid,&status,WNOHANG);
+        if (r==pid) {
+            if (!WIFEXITED(status) || WEXITSTATUS(status)!=expected) {
+                printf("  shared mapping child status=%#x (expected exit %d)\n",status,expected);
+                return 0;
+            }
+            return 1;
+        }
+        if (r<0) return 0;
+        struct timespec pause={0,10*1000*1000};
+        nanosleep(&pause,NULL);
+    }
+    kill(pid,SIGKILL);
+    waitpid(pid,NULL,0);
+    errno=ETIMEDOUT;
+    return 0;
+}
+
+static int exact_fd_io(int fd,uint8_t *data,size_t n,int writing) {
+    while (n) {
+        ssize_t got=writing ? write(fd,data,n) : read(fd,data,n);
+        if (got<=0) return 0;
+        data+=(size_t)got;n-=(size_t)got;
+    }
+    return 1;
+}
+
+// Make a disposable copy of the project's existing ELF dyntest and replace
+// only its PT_INTERP string. A missing interpreter makes exec fail *after*
+// loading the candidate image, rather than failing the initial open/ELF
+// check. No original file changes; no code is authored or altered.
+static int late_exec_fixture(char path[]) {
+    static const char absent[]="/__neko_missing_interp";
+    int src=-1,dst=-1,ok=0;
+    uint8_t *image=NULL;
+    struct stat st;
+    if (access(absent,F_OK)!=-1 || errno!=ENOENT) goto done;
+    src=open("/bin/dyntest",O_RDONLY);
+    if (src<0 || fstat(src,&st)<0 || st.st_size<(off_t)sizeof(Elf64_Ehdr) || st.st_size>65536) goto done;
+    size_t size=(size_t)st.st_size;
+    image=malloc(size);
+    if (!image || !exact_fd_io(src,image,size,0)) goto done;
+    Elf64_Ehdr eh; memcpy(&eh,image,sizeof(eh));
+    if (memcmp(eh.e_ident,ELFMAG,SELFMAG) || eh.e_ident[EI_CLASS]!=ELFCLASS64 ||
+        eh.e_ident[EI_DATA]!=ELFDATA2LSB || eh.e_machine!=EM_X86_64 ||
+        eh.e_phentsize!=sizeof(Elf64_Phdr) || !eh.e_phnum ||
+        eh.e_phoff>size || eh.e_phnum>(size-eh.e_phoff)/sizeof(Elf64_Phdr)) goto done;
+    unsigned matches=0;
+    for (unsigned i=0;i<eh.e_phnum;++i) {
+        Elf64_Phdr ph;
+        memcpy(&ph,image+eh.e_phoff+(size_t)i*sizeof(ph),sizeof(ph));
+        if (ph.p_type!=PT_INTERP) continue;
+        if (++matches!=1 || ph.p_offset>size || ph.p_filesz>size-ph.p_offset ||
+            ph.p_filesz<sizeof(absent) || ph.p_filesz>64 ||
+            image[ph.p_offset]!='/' || image[ph.p_offset+ph.p_filesz-1]!=0) goto done;
+        memset(image+ph.p_offset,0,(size_t)ph.p_filesz);
+        memcpy(image+ph.p_offset,absent,sizeof(absent));
+    }
+    if (matches!=1) goto done;
+    dst=mkstemp(path);
+    if (dst<0) goto done;
+    ok=exact_fd_io(dst,image,size,1) && fchmod(dst,0700)==0;
+done:
+    if (src>=0) close(src);
+    if (dst>=0 && close(dst)<0) ok=0;
+    if (dst>=0 && !ok) unlink(path);
+    free(image);
+    return ok;
+}
+
+static void shared_map_inheritance(void) {
+    int source=-1,owner=-1,replacement=-1,cmd[2]={-1,-1},reply[2]={-1,-1};
+    int fixture=0,ok=0;
+    char exec_path[]="/tmp/neko-mapping-exec-XXXXXX";
+    volatile uint8_t *old=MAP_FAILED,*fresh=MAP_FAILED;
+    pid_t child=-1;
+    const char *stage="prepare late exec";
+    // The protocol owns its child and all files. A broken pipe is an
+    // explicit failure, not an uncontrolled signal terminating the test.
+    void (*prev_sigpipe)(int)=signal(SIGPIPE,SIG_IGN);
+#define SH_REQUIRE(test,where) do { stage=(where); if (!(test)) goto done; } while(0)
+    SH_REQUIRE(prev_sigpipe!=SIG_ERR,"fixture SIGPIPE handling");
+    SH_REQUIRE((fixture=late_exec_fixture(exec_path)),"prepare missing-interpreter ELF fixture");
+    SH_REQUIRE((source=shared_file("shared-original",SH_BYTES))>=0 &&
+               (owner=dup(source))>=0,"create original shared backing and independent FD");
+    old=mmap(NULL,SH_BYTES,PROT_READ|PROT_WRITE,MAP_SHARED,source,0);
+    SH_REQUIRE(old!=MAP_FAILED && !old[0] && !old[SH_BYTES-1],"map original two shared pages");
+    old[0]=0x43;old[SH_BYTES-1]=0x91;
+    SH_REQUIRE(close(source)==0,"close source descriptor with live map");source=-1;
+    SH_REQUIRE(ftruncate(owner,SH_PAGE)==-1 && errno==EBUSY,"shrink denied while mapping live");
+    SH_REQUIRE(ftruncate(owner,3*SH_PAGE)==0 && old[0]==0x43 && old[SH_BYTES-1]==0x91,"grow preserves backing");
+    SH_REQUIRE(munmap((void*)old,SH_PAGE)==-1 && errno==EINVAL &&
+               munmap((void*)old,0)==-1 && errno==EINVAL,"reject partial and zero shared unmap");
+    SH_REQUIRE(old[0]==0x43 && old[SH_BYTES-1]==0x91,"invalid unmap preserved old map");
+    SH_REQUIRE(pipe(cmd)==0 && pipe(reply)==0,"fixture pipes");
+    child=fork();
+    SH_REQUIRE(child>=0,"fork inherited mapping");
+    if (!child) {
+        close(cmd[1]);close(reply[0]);close(owner);
+        if (old[0]!=0x43 || old[SH_BYTES-1]!=0x91) _exit(71);
+        char *args[]={exec_path,NULL};
+        if (execve(exec_path,args,environ)!=-1 || errno!=ENOMEM) _exit(72);
+        // Actual candidate image failed to load its missing interpreter.
+        // Old mapped PTEs, owner and pipes must still be usable.
+        if (old[0]!=0x43 || old[SH_BYTES-1]!=0x91 || !byte_send(reply[1],'r') ||
+            !byte_wait(cmd[0],'g')) _exit(73);
+        if (old[0]!=0x43 || old[SH_BYTES-1]!=0x91) _exit(74);
+        old[0]=0x76;
+        if (munmap((void*)old,SH_BYTES)<0 || !byte_send(reply[1],'u') ||
+            !byte_wait(cmd[0],'x')) _exit(75);
+        _exit(0);
+    }
+    close(cmd[0]);cmd[0]=-1;close(reply[1]);reply[1]=-1;
+    SH_REQUIRE(byte_wait(reply[0],'r'),"child retained mapping after late exec failure");
+    uintptr_t old_address=(uintptr_t)old;
+    SH_REQUIRE(munmap((void*)old,SH_BYTES)==0,"parent exact whole unmap");old=MAP_FAILED;
+    SH_REQUIRE(ftruncate(owner,SH_PAGE)==-1 && errno==EBUSY,"shrink denied by child's inherited mapping alone");
+    SH_REQUIRE((replacement=shared_file("shared-replacement",SH_BYTES))>=0,"create separate replacement backing");
+    fresh=mmap(NULL,SH_BYTES,PROT_READ|PROT_WRITE,MAP_SHARED,replacement,0);
+    SH_REQUIRE(fresh!=MAP_FAILED && (uintptr_t)fresh==old_address && !fresh[0] && !fresh[SH_BYTES-1],
+               "safe same-gap replacement, distinct zeroed backing");
+    fresh[0]=0x29;fresh[SH_BYTES-1]=0x57;
+    SH_REQUIRE(byte_send(cmd[1],'g') && byte_wait(reply[0],'u'),"child old mapping verified and explicitly unmapped");
+    uint8_t old_data=0;
+    SH_REQUIRE(pread(owner,&old_data,1,0)==1 && old_data==0x76 &&
+               fresh[0]==0x29 && fresh[SH_BYTES-1]==0x57,"old and replacement bytes independent");
+    SH_REQUIRE(waitpid(child,NULL,WNOHANG)==0,"child still alive after explicitly dropping map");
+    SH_REQUIRE(ftruncate(owner,SH_PAGE)==0,"shrink succeeds after last inherited unmap");
+    SH_REQUIRE(byte_send(cmd[1],'x'),"allow child exit");
+    stage="child exit after inherited unmap";
+    ok=wait_fixture(child,0);child=-1;
+done:
+    if (!ok) printf("  shared mapping lifecycle: %s (errno %d)\n",stage,errno);
+    if (cmd[0]>=0) close(cmd[0]);
+    if (cmd[1]>=0) close(cmd[1]);
+    if (reply[0]>=0) close(reply[0]);
+    if (reply[1]>=0) close(reply[1]);
+    if (child>0) wait_fixture(child,0);
+    if (old!=MAP_FAILED && munmap((void*)old,SH_BYTES)<0) ok=0;
+    if (fresh!=MAP_FAILED && munmap((void*)fresh,SH_BYTES)<0) ok=0;
+    if (source>=0) close(source);
+    if (owner>=0) close(owner);
+    if (replacement>=0) close(replacement);
+    if (fixture) unlink(exec_path);
+    if (prev_sigpipe!=SIG_ERR) signal(SIGPIPE,prev_sigpipe);
+#undef SH_REQUIRE
+    if (ok) puts("linuxtest: native shared lease survived source close, fork, late exec failure and independent remap; last unmap released backing");
+    check(ok,"native shared lease: close, exact unmap, fork, late failed exec, separate same-gap backing and last unmap");
+}
+
+static void shared_map_exit(void) {
+    for (int with_exec=0;with_exec<2;++with_exec) {
+        int fd=shared_file("shared-exit",SH_PAGE);
+        volatile uint8_t *map=fd>=0?mmap(NULL,SH_PAGE,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0):MAP_FAILED;
+        if (map==MAP_FAILED) { if (fd>=0) close(fd);check(0,"shared exit mapping");return; }
+        map[0]=0x4c;
+        // In one round the child exits with a still-live inherited mapping.
+        // In the other a true exec retires its old image, then it exits.
+        // Parent keeps its own map until the child has finished in both.
+        pid_t child=fork();
+        if (!child) {
+            if (map[0]!=0x4c) _exit(76);
+            if (!with_exec) _exit(42);
+            char *args[]={"/bin/linuxtest","exit-with","42",NULL};
+            execve(args[0],args,environ);
+            _exit(77);
+        }
+        int ok=wait_fixture(child,42);
+        ok=(ftruncate(fd,0)==-1 && errno==EBUSY) && ok;
+        ok=munmap((void*)map,SH_PAGE)==0 && ok;
+        ok=ftruncate(fd,0)==0 && ok;
+        close(fd);
+        if (ok) printf("linuxtest: child %s retired inherited shared lease; final shrink verified\n",
+                       with_exec?"exec/exit":"exit");
+        check(ok,with_exec?"successful exec/exit retires inherited leases; final unmap releases backing":
+                           "child exit with inherited live map retires lease; final unmap releases backing");
+    }
+}
+
+struct shared_worker { atomic_uint *go; atomic_uint *ready; atomic_uint *active; atomic_uint *proceed; unsigned id,round; int error; const char *stage; };
+static void *shared_map_worker(void *arg) {
+    struct shared_worker *w=arg;
+    int fd=shared_file("shared-thread",SH_PAGE);
+    volatile uint8_t *p=MAP_FAILED;
+    if (fd<0) { w->stage="memfd";w->error=errno; }
+    atomic_fetch_add_explicit(w->ready,1,memory_order_release);
+    while (!atomic_load_explicit(w->go,memory_order_acquire)) sched_yield();
+    if (fd>=0) for (w->round=0;w->round<SH_ROUNDS;++w->round) {
+        uint8_t value=(uint8_t)(20+w->id*40+w->round);
+        w->stage="map";
+        p=mmap(NULL,SH_PAGE,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+        if (p==MAP_FAILED) { w->error=errno; break; }
+        p[0]=p[SH_PAGE-1]=value;
+        if (w->round==0) {
+            // Force the first fork to observe genuine active mapping
+            // leases. Further fork/map/unmap overlap is opportunistic.
+            atomic_fetch_add_explicit(w->active,1,memory_order_release);
+            while (!atomic_load_explicit(w->proceed,memory_order_acquire)) sched_yield();
+        }
+        sched_yield();
+        w->stage="own contents / busy resize";
+        if (p[0]!=value || p[SH_PAGE-1]!=value) { w->error=EIO; break; }
+        if (ftruncate(fd,0)!=-1 || errno!=EBUSY) { w->error=errno; break; }
+        w->stage="unmap / release";
+        if (munmap((void*)p,SH_PAGE)<0) { w->error=errno; break; }
+        p=MAP_FAILED;
+        // Another real fork may have inherited this transient mapping
+        // before its local unmap. EBUSY is correct until that child exits.
+        int shrunk=0;
+        for (unsigned waited=0;waited<SH_WAIT_MS;waited+=10) {
+            if (ftruncate(fd,0)==0) { shrunk=1;break; }
+            if (errno!=EBUSY) break;
+            struct timespec pause={0,10*1000*1000};
+            nanosleep(&pause,NULL);
+        }
+        if (!shrunk || ftruncate(fd,SH_PAGE)<0) { w->error=errno;break; }
+        w->stage=NULL;
+    }
+    if (p!=MAP_FAILED) munmap((void*)p,SH_PAGE);
+    if (fd>=0) close(fd);
+    return NULL;
+}
+static void concurrent_shared_maps(void) {
+    int stable=shared_file("stable-inherited",SH_PAGE);
+    volatile uint8_t *map=stable>=0?mmap(NULL,SH_PAGE,PROT_READ|PROT_WRITE,MAP_SHARED,stable,0):MAP_FAILED;
+    if (map==MAP_FAILED) { if (stable>=0) close(stable);check(0,"shared SMP stable map");return; }
+    map[0]=0x38;map[SH_PAGE-1]=0xb1;
+    atomic_uint go=0,ready=0,active=0,proceed=0;
+    struct shared_worker workers[2]={{.go=&go,.ready=&ready,.active=&active,.proceed=&proceed,.id=0},
+                                     {.go=&go,.ready=&ready,.active=&active,.proceed=&proceed,.id=1}};
+    pthread_t threads[2];
+    unsigned started=0;
+    for (;started<2;++started) if (pthread_create(&threads[started],NULL,shared_map_worker,&workers[started])) break;
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME,&deadline);deadline.tv_sec+=10;
+    int ok=started==2;
+    while (atomic_load_explicit(&ready,memory_order_acquire)<started) {
+        struct timespec now;clock_gettime(CLOCK_REALTIME,&now);
+        if (now.tv_sec>=deadline.tv_sec) { ok=0;break; }
+        sched_yield();
+    }
+    atomic_store_explicit(&go,1,memory_order_release);
+    while (ok && atomic_load_explicit(&active,memory_order_acquire)<started) {
+        struct timespec now;clock_gettime(CLOCK_REALTIME,&now);
+        if (now.tv_sec>=deadline.tv_sec) { ok=0;break; }
+        sched_yield();
+    }
+    if (ok) {
+        pid_t child=fork();
+        if (!child) _exit(map[0]==0x38 && map[SH_PAGE-1]==0xb1 ? 0 : 78);
+        ok=wait_fixture(child,0);
+    }
+    atomic_store_explicit(&proceed,1,memory_order_release);
+    if (ok) for (unsigned i=0;i<2;++i) {
+        // Child accesses only the stable, deliberately inherited map;
+        // worker maps may have changed before or after each real fork.
+        pid_t child=fork();
+        if (!child) _exit(map[0]==0x38 && map[SH_PAGE-1]==0xb1 ? 0 : 78);
+        if (!wait_fixture(child,0)) { ok=0;break; }
+    }
+    for (unsigned i=0;i<started;++i) {
+        int e=pthread_timedjoin_np(threads[i],NULL,&deadline);
+        if (e) {
+            printf("  FAIL shared SMP: worker %u join error %d\n",i,e);fflush(stdout);_Exit(1);
+        }
+        if (workers[i].stage) {
+            printf("  shared SMP worker %u round %u: %s (errno %d)\n",i,workers[i].round,
+                   workers[i].stage,workers[i].error);ok=0;
+        }
+    }
+    ok=(map[0]==0x38 && map[SH_PAGE-1]==0xb1) && ok;
+    ok=munmap((void*)map,SH_PAGE)==0 && ok;
+    ok=ftruncate(stable,0)==0 && ok;
+    close(stable);
+    if (ok) puts("linuxtest: native shared SMP maps and real fork of stable backing verified");
+    check(ok,"SMP shared maps: distinct worker backing, bounded map/unmap and real fork of stable inherited map");
+}
+
 static void processes(void) {
     int global = 5;
     pid_t pid = fork();
@@ -680,6 +1019,10 @@ int main(int argc, char** argv) {
     signals();
     unix_sockets();
     event_objects();
+    shared_map_rejections();
+    shared_map_inheritance();
+    shared_map_exit();
+    concurrent_shared_maps();
     if (net) network();
     if (!quiet || failed) printf("linuxtest: %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
