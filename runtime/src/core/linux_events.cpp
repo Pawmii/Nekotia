@@ -1,8 +1,8 @@
 // epoll, eventfd, timerfd and memfd for the Linux layer (linux_internal.hpp). All are anonymous VFS objects.
 //
-//   epoll    an interest list (fd, events, data); epoll_wait polls those files like poll() does (level
-//            triggered; EPOLLET is treated as level, which is correct for code that drains until EAGAIN;
-//            EPOLLONESHOT disarms an entry after it fires)
+//   epoll    bounded weak registrations of actual open File descriptions + original fd keys;
+//            final File close detaches them. Real device poll events, level-triggered subset
+//            (EPOLLET treated as level); EPOLLONESHOT disarms only the same registration generation.
 //   eventfd  a 64-bit counter (EFD_SEMAPHORE reads one at a time)
 //   timerfd  an expiry time and an interval on CLOCK_MONOTONIC / CLOCK_REALTIME; read gives the expirations.
 //            Waits on it are bounded by its next expiry (poll_timeout_cap), since nothing wakes pollers then
@@ -234,19 +234,30 @@ const vfs::DeviceOps kMemfdOps = {memfd_read, memfd_write, memfd_size, nullptr, 
 constexpr uint32_t kMaxInterest = 128;
 
 struct Interest {
-    int32_t fd;
-    uint32_t events;
-    uint64_t data;
-    bool armed;
+    vfs::FileWatch watch; // stable embedded weak membership; never move/copy
+    uint64_t generation = 0;
+    int32_t fd = -1;      // original numeric key, never relooked-up for readiness
+    uint32_t events = 0;
+    uint64_t data = 0;
+    bool armed = false;
 };
 
 struct Epoll {
-    Interest list[kMaxInterest];
-    uint32_t count;
-    sync::SpinLock lock;
+    Interest list[kMaxInterest]{};
+    uint64_t next_generation = 1;
+    uint32_t cursor = 0;
+    sync::SpinLock lock{};
 };
 
-void epoll_release(void* context) { heap::free(context); }
+void epoll_release(void* context) {
+    auto* ep = static_cast<Epoll*>(context);
+    // Last epoll File reference: no waiter/ctl/poll holds this Epoll now.
+    // The target File may independently be closing; each detach is safe
+    // even after its final-close invalidation. Never close a target here.
+    for (auto& it : ep->list) vfs::watch_detach(it.watch);
+    ep->~Epoll();
+    heap::free(ep);
+}
 uint32_t epoll_poll(void* context, uint32_t);
 const vfs::DeviceOps kEpollOps = {nullptr, nullptr, nullptr, nullptr, epoll_release, nullptr, epoll_poll, nullptr, nullptr};
 
@@ -256,25 +267,75 @@ constexpr uint32_t EPOLLIN = 1, EPOLLPRI = 2, EPOLLOUT = 4, EPOLLERR = 8, EPOLLH
 uint32_t wanted_of(uint32_t events) {
     return ((events & (EPOLLIN | EPOLLPRI)) ? vfs::kPollIn : 0) | ((events & EPOLLOUT) ? vfs::kPollOut : 0);
 }
+uint32_t events_of(uint32_t events, uint32_t ready) {
+    uint32_t result = 0;
+    if (ready & vfs::kPollIn) result |= events & (EPOLLIN | EPOLLPRI);
+    if (ready & vfs::kPollOut) result |= events & EPOLLOUT;
+    if (ready & vfs::kPollHup) result |= EPOLLHUP | (events & (EPOLLRDHUP | EPOLLIN));
+    return result; // no invented EPOLLERR or device event
+}
 
-uint32_t epoll_poll(void* context, uint32_t) {  // an epoll fd is readable when one of its files is ready
-    auto* ep = static_cast<Epoll*>(context);
-    Interest list[kMaxInterest];
-    uint32_t n;
-    {
-        sync::ScopedLock guard(ep->lock);
-        n = ep->count;
-        mem::copy(list, ep->list, n * sizeof(Interest));
+uint64_t direct_timer_cap(vfs::File* held, uint64_t timeout_ms) {
+    auto* t = static_cast<TimerFd*>(vfs::object_context(held, &kTimerFdOps));
+    if (!t) return timeout_ms;
+    sync::ScopedLock guard(t->lock);
+    if (!t->next_ms) return timeout_ms;
+    uint64_t now = now_of(t), left = t->next_ms > now ? t->next_ms - now : 0;
+    return left < timeout_ms ? left : timeout_ms;
+}
+
+struct Snapshot {
+    vfs::File* file;
+    uint64_t generation;
+    uint32_t slot, events;
+};
+
+// The Epoll File is held throughout. Under ep->lock take only checked
+// temporary File refs through weak watches. No target callback/close or
+// sleep under either lock. All refs are released before a blocking wait.
+uint32_t snapshot(Epoll* ep, Snapshot (&list)[kMaxInterest]) {
+    sync::ScopedLock guard(ep->lock);
+    uint32_t n = 0;
+    for (uint32_t step = 0; step < kMaxInterest; ++step) {
+        uint32_t i = (ep->cursor + step) % kMaxInterest;
+        const auto& it = ep->list[i];
+        if (!it.armed || !it.generation) continue;
+        if (auto* f = vfs::watch_acquire(it.watch)) list[n++] = {f, it.generation, i, it.events};
     }
-    for (uint32_t i = 0; i < n; ++i) {
-        if (!list[i].armed) continue;
-        vfs::File* f = sys::take(uint64_t(list[i].fd));
-        if (!f) continue;
-        uint32_t r = vfs::poll(f, wanted_of(list[i].events));
-        vfs::close(f);
-        if (r) return vfs::kPollIn;
+    return n;
+}
+
+uint32_t scan(Epoll* ep, EpollEvent* out, uint32_t max, uint64_t& timer_cap, bool consume) {
+    Snapshot list[kMaxInterest];
+    uint32_t n = snapshot(ep, list), got = 0;
+    for (uint32_t k = 0; k < n; ++k) {
+        const auto& item = list[k];
+        const uint32_t wanted = wanted_of(item.events);
+        uint32_t ev = events_of(item.events, vfs::poll(item.file, wanted));
+        if (wanted & vfs::kPollIn) timer_cap = direct_timer_cap(item.file, timer_cap);
+        if (ev && got < max) {
+            sync::ScopedLock guard(ep->lock);
+            auto& it = ep->list[item.slot];
+            // DEL/MOD/reuse cannot substitute a new File, data value or
+            // one-shot arm for a stale snapshot. A competing waiter must
+            // also observe the actual one-shot disarm before delivery.
+            if (it.armed && it.generation == item.generation && vfs::watch_matches(it.watch, item.file)) {
+                if (out) { out[got].events = ev; out[got].data = it.data; }
+                ++got;
+                if (consume) {
+                    if (it.events & EPOLLONESHOT) it.armed = false;
+                    ep->cursor = (item.slot + 1) % kMaxInterest;
+                }
+            }
+        }
+        vfs::close(item.file);
     }
-    return 0;
+    return got;
+}
+
+uint32_t epoll_poll(void* context, uint32_t) {
+    uint64_t timer_cap = ~0ull;
+    return scan(static_cast<Epoll*>(context), nullptr, 1, timer_cap, false) ? vfs::kPollIn : 0;
 }
 
 template <typename T>
@@ -337,32 +398,19 @@ int64_t timerfd_gettime(uint64_t fd, uint64_t& value_ms, uint64_t& interval_ms) 
 }
 
 uint64_t poll_timeout_cap(vfs::File* f, uint64_t timeout_ms) {
-    auto* t = static_cast<TimerFd*>(vfs::object_context(f, &kTimerFdOps));
-    if (!t) {
-        if (auto* ep = static_cast<Epoll*>(vfs::object_context(f, &kEpollOps))) {  // an epoll: its timers count too
-            Interest list[kMaxInterest];
-            uint32_t n;
-            {
-                sync::ScopedLock guard(ep->lock);
-                n = ep->count;
-                mem::copy(list, ep->list, n * sizeof(Interest));
-            }
-            for (uint32_t i = 0; i < n; ++i) {
-                FdRef timer;
-                auto* tt = object<TimerFd>(uint64_t(list[i].fd), &kTimerFdOps, timer);
-                if (!tt) continue;
-                sync::ScopedLock tg(tt->lock);
-                if (!tt->next_ms) continue;
-                uint64_t now = now_of(tt), left = tt->next_ms > now ? tt->next_ms - now : 0;
-                if (left < timeout_ms) timeout_ms = left;
-            }
+    // poll(epollfd) observes the same actual registered timer descriptions,
+    // not any numeric descriptor in the process currently polling it.
+    if (auto* ep = static_cast<Epoll*>(vfs::object_context(f, &kEpollOps))) {
+        Snapshot list[kMaxInterest];
+        uint32_t n = snapshot(ep, list);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (wanted_of(list[i].events) & vfs::kPollIn)
+                timeout_ms = direct_timer_cap(list[i].file, timeout_ms);
+            vfs::close(list[i].file);
         }
         return timeout_ms;
     }
-    sync::ScopedLock guard(t->lock);
-    if (!t->next_ms) return timeout_ms;
-    uint64_t now = now_of(t), left = t->next_ms > now ? t->next_ms - now : 0;
-    return left < timeout_ms ? left : timeout_ms;
+    return direct_timer_cap(f, timeout_ms);
 }
 
 int64_t memfd_create(uint32_t flags) {
@@ -423,95 +471,100 @@ bool memfd_size_of(vfs::File* f, uint64_t& size) {
 }
 
 int64_t epoll_create(uint32_t flags) {
-    auto* ep = static_cast<Epoll*>(heap::alloc_zeroed(sizeof(Epoll)));
-    if (!ep) return kErrNoMemory;
-    return install("epoll", &kEpollOps, ep, vfs::kRead, flags);
+    void* storage = heap::alloc(sizeof(Epoll));
+    if (!storage) return kErrNoMemory;
+    auto* ep = new (storage) Epoll{};
+    vfs::File* file = vfs::open_object("epoll", &kEpollOps, ep, vfs::kRead);
+    if (!file) { ep->~Epoll(); heap::free(ep); return kErrNoMemory; }
+    return sys::install(file, 0, sys::linux_fd_flags(flags));
 }
 
 int64_t epoll_ctl(uint64_t epfd, int op, int32_t fd, uint32_t events, uint64_t data) {
-    FdRef held;
+    FdRef held, target;
     auto* ep = object<Epoll>(epfd, &kEpollOps, held);
-    if (!ep) return kErrBadFd;
-    FdRef target;
-    if (!fd_acquire(uint64_t(fd), target)) return kErrBadFd;
-    if (uint64_t(fd) == epfd) return kErrBadArgument;
-    sync::ScopedLock guard(ep->lock);
-    Interest* found = nullptr;
-    for (uint32_t i = 0; i < ep->count; ++i)
-        if (ep->list[i].fd == fd) found = &ep->list[i];
-    switch (op) {
-        case 1:  // EPOLL_CTL_ADD
-            if (found) return kErrExists;
-            if (ep->count == kMaxInterest) return kErrNoMemory;
-            ep->list[ep->count++] = {fd, events, data, true};
-            return 0;
-        case 2:  // EPOLL_CTL_DEL
-            if (!found) return kErrNotFound;
-            *found = ep->list[--ep->count];
-            return 0;
-        case 3:  // EPOLL_CTL_MOD
-            if (!found) return kErrNotFound;
-            found->events = events;
-            found->data = data;
-            found->armed = true;
-            return 0;
+    if (!ep || !fd_acquire(uint64_t(fd), target)) return kErrBadFd;
+    if (held.file == target.file) return kErrBadArgument; // including dup alias to same epoll
+    // The native single-level subset has no epoll graph/cycle machinery.
+    // Ordinary event registration requires a real device poll callback;
+    // never inherit a nonpollable File's default byte-stream readiness.
+    if (vfs::object_context(target.file, &kEpollOps) || !vfs::supports_poll_events(target.file))
+        return kErrNotSupported;
+    int64_t result = kErrBadArgument;
+    {
+        sync::ScopedLock guard(ep->lock);
+        Interest *found = nullptr, *vacant = nullptr;
+        for (auto& it : ep->list) {
+            if (it.fd == fd && vfs::watch_matches(it.watch, target.file)) found = &it;
+            else if (!vacant && !vfs::watch_attached(it.watch)) vacant = &it;
+        }
+        switch (op) {
+            case 1: // EPOLL_CTL_ADD: key is numeric fd + open File description
+                if (found) { result = kErrExists; break; }
+                if (!vacant || !ep->next_generation || ep->next_generation == ~0ull) { result = kErrLimit; break; }
+                result = vfs::watch_attach(target.file, vacant->watch);
+                if (!result) {
+                    vacant->fd = fd;
+                    vacant->generation = ep->next_generation++;
+                    vacant->events = events;
+                    vacant->data = data;
+                    vacant->armed = true;
+                }
+                break;
+            case 2: // EPOLL_CTL_DEL: never delete a closed/reused numeric target
+                if (!found) { result = kErrNotFound; break; }
+                vfs::watch_detach(found->watch);
+                found->fd = -1;
+                found->generation = 0;
+                found->events = 0;
+                found->data = 0;
+                found->armed = false;
+                result = 0;
+                break;
+            case 3: // EPOLL_CTL_MOD: a new generation invalidates old snapshots
+                if (!found) { result = kErrNotFound; break; }
+                if (!ep->next_generation || ep->next_generation == ~0ull) { result = kErrLimit; break; }
+                found->generation = ep->next_generation++;
+                found->events = events;
+                found->data = data;
+                found->armed = true;
+                result = 0;
+                break;
+        }
     }
-    return kErrBadArgument;
+    if (!result) vfs::notify(); // empty or changing waiters must rescan current membership
+    return result;
 }
 
 int64_t epoll_wait(uint64_t epfd, EpollEvent* out, uint32_t max, uint64_t timeout_ms) {
     FdRef held;
     auto* ep = object<Epoll>(epfd, &kEpollOps, held);
     if (!ep) return kErrBadFd;
-    if (max == 0) return kErrBadArgument;
-    Interest list[kMaxInterest];
-    uint32_t n;
-    {
-        sync::ScopedLock guard(ep->lock);
-        n = 0;
-        for (uint32_t i = 0; i < ep->count; ++i)
-            if (ep->list[i].armed) list[n++] = ep->list[i];
+    if (!out || !max) return kErrBadArgument;
+    const bool infinite = timeout_ms == ~0ull;
+    const uint64_t start = time::uptime_ms();
+    const uint64_t until = timeout_ms > ~0ull - start ? ~0ull : start + timeout_ms;
+    for (;;) {
+        // Observe notification revision before taking any membership
+        // snapshot. ADD/MOD/DEL, actual device wake, or target final-close
+        // after this point changes it and cannot be lost before sleeping.
+        uint64_t observed = vfs::poll_revision();
+        uint64_t now = time::uptime_ms();
+        uint64_t remaining = infinite ? ~0ull : now < until ? until - now : 0;
+        uint64_t cap = remaining;
+        uint32_t got = scan(ep, out, max, cap, true);
+        if (got) return got;
+        if (sched::interrupt_pending(sched::current())) return kErrInterrupted;
+        now = time::uptime_ms();
+        if (!infinite && now >= until) return 0;
+        if (!infinite && until - now < cap) cap = until - now;
+        if (!cap) continue; // actual timer is due; re-evaluate readiness
+        // scan released ALL target refs. Watching a File cannot keep its
+        // endpoint alive or prevent the real last close while we sleep.
+        int64_t changed = vfs::wait_poll_change(observed, cap);
+        if (changed < 0) return changed;
+        // A device timer expiry or a membership/notify change both require
+        // a fresh scan with the original absolute timeout.
     }
-    vfs::File* files[kMaxInterest];
-    uint32_t wanted[kMaxInterest], ready[kMaxInterest], index[kMaxInterest];
-    uint32_t m = 0;
-    for (uint32_t i = 0; i < n; ++i) {
-        vfs::File* f = sys::take(uint64_t(list[i].fd));
-        if (!f) continue;  // closed meanwhile: as if removed
-        timeout_ms = poll_timeout_cap(f, timeout_ms);
-        files[m] = f;
-        wanted[m] = wanted_of(list[i].events);
-        index[m++] = i;
-    }
-    int64_t r = 0;
-    if (m) r = vfs::poll_wait(files, wanted, ready, m, timeout_ms);
-    else if (timeout_ms) {
-        if (timeout_ms == ~0ull) return kErrInterrupted;
-        sched::sleep_ms(timeout_ms);
-    }
-    uint32_t got = 0;
-    for (uint32_t k = 0; k < m; ++k) {
-        if (r > 0 && ready[k] && got < max) {
-            const Interest& it = list[index[k]];
-            uint32_t ev = 0;
-            if (ready[k] & vfs::kPollIn) ev |= it.events & (EPOLLIN | EPOLLPRI);
-            if (ready[k] & vfs::kPollOut) ev |= it.events & EPOLLOUT;
-            if (ready[k] & vfs::kPollHup) ev |= EPOLLHUP | (it.events & (EPOLLRDHUP | EPOLLIN));
-            if (ev) {
-                out[got].events = ev;
-                out[got].data = it.data;
-                ++got;
-                if (it.events & EPOLLONESHOT) {
-                    sync::ScopedLock guard(ep->lock);
-                    for (uint32_t i = 0; i < ep->count; ++i)
-                        if (ep->list[i].fd == it.fd) ep->list[i].armed = false;
-                }
-            }
-        }
-        vfs::close(files[k]);
-    }
-    if (r < 0) return r;
-    return got;
 }
 
 }  // namespace neko::linux::events

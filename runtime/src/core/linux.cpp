@@ -1989,18 +1989,21 @@ uint64_t dispatch(SyscallFrame* f) {
         case 213: r = ret(events::epoll_create(0)); break;
         case 291: r = ret(events::epoll_create(uint32_t(a))); break;
         case 233: {  // epoll_ctl
-            if (d) {
+            if (b == 2) r = events::epoll_ctl(a, int(b), int32_t(c), 0, 0); // DEL ignores event pointer
+            else {
+                if (b != 1 && b != 3) { r = -EINVAL; break; }
                 events::EpollEvent ev;
-                r = get(d, ev) ? ret(events::epoll_ctl(a, int(b), int32_t(c), ev.events, ev.data)) : -EFAULT;
-            } else {
-                r = b == 2 ? ret(events::epoll_ctl(a, int(b), int32_t(c), 0, 0)) : -EFAULT;
+                if (!d || !get(d, ev)) { r = -EFAULT; break; }
+                r = events::epoll_ctl(a, int(b), int32_t(c), ev.events, ev.data);
             }
+            r = r == kErrNotSupported ? -EPERM : r == kErrLimit ? -28 /* ENOSPC */ : ret(r);
             break;
         }
         case 232: case 281: {  // epoll_wait, epoll_pwait (the mask is not applied)
+            if (int32_t(c) <= 0) { r = -EINVAL; break; }
             uint32_t max = uint32_t(c) > 256 ? 256 : uint32_t(c);
             events::EpollEvent ev[256];
-            int64_t n = events::epoll_wait(a, ev, max ? max : 1, int32_t(d) < 0 ? ~0ull : uint64_t(int32_t(d)));
+            int64_t n = events::epoll_wait(a, ev, max, int32_t(d) < 0 ? ~0ull : uint64_t(int32_t(d)));
             if (n > 0 && !copy_to_user(reinterpret_cast<void*>(b), ev, uint64_t(n) * sizeof(events::EpollEvent))) n = kErrBadAddress;
             r = ret(n);
             break;

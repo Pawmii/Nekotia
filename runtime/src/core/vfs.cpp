@@ -50,6 +50,10 @@ struct File {
     uint32_t refs;
     uint32_t mapping_leases; // positive count, or exclusive unmapped resize bit
     void* per_open_context;
+    // Weak ordinary readiness subscriptions; no File ref held here. All
+    // linkage/access uses g_watch_lock and final close retires the list.
+    FileWatch* watches;
+    uint32_t watch_count;
 };
 
 namespace {
@@ -71,6 +75,31 @@ uint64_t g_initrd_bytes = 0;
 uint64_t g_initrd_entries = 0;
 constexpr uint32_t kMappingResize = 1u << 31;
 constexpr uint32_t kMaxMappingLeases = kMappingResize - 1;
+sync::SpinLock g_watch_lock;
+constexpr uint32_t kMaxFileWatches = 256; // bounded final-close work with IRQs masked
+
+// File refs just became zero; no new try_dup can succeed. The watch lock
+// serializes temporary ref acquisition and stable consumer record detach.
+// No callback, device operation, or File close occurs while it is held.
+void retire_watches(File* f) {
+    bool changed = false;
+    {
+        sync::ScopedLock guard(g_watch_lock);
+        uint32_t retired = 0;
+        for (auto* w = f->watches; w;) {
+            if (w->target != f || ++retired > kMaxFileWatches) panic("vfs: invalid File watch list");
+            auto* next = w->next;
+            w->target = nullptr;
+            w->previous = w->next = nullptr;
+            w = next;
+        }
+        if (retired != f->watch_count) panic("vfs: File watch count mismatch");
+        f->watches = nullptr;
+        f->watch_count = 0;
+        changed = retired != 0;
+    }
+    if (changed) notify();
+}
 
 struct Mount {
     Node* root;
@@ -902,6 +931,7 @@ void close(File* f) {
     if (!f || __atomic_sub_fetch(&f->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
     if (__atomic_load_n(&f->mapping_leases, __ATOMIC_ACQUIRE))
         panic("vfs: last File close with a live mapping or resize lease");
+    retire_watches(f); // weak event subscriptions cannot outlive the actual File
     Node* n = f->node;
     if (n->type == Type::Device) {
         if (n->per_open_ops) n->per_open_ops->close(f->per_open_context, f->flags);
@@ -1084,6 +1114,59 @@ int64_t acquire_current_per_open(int64_t fd, const PerOpenDeviceOps* ops, uint32
 // at its files again. Cheap enough for a handful of waiting programs, and nothing can be missed: a poller
 // is queued before it looks, so a notify() that comes after the look always reaches its semaphore.
 
+int64_t watch_attach(File* held, FileWatch& watch) {
+    if (!held) return kErrBadFd;
+    sync::ScopedLock guard(g_watch_lock);
+    if (watch.target || watch.previous || watch.next) return kErrBusy;
+    if (!__atomic_load_n(&held->refs, __ATOMIC_ACQUIRE)) return kErrBadFd;
+    if (held->watch_count >= kMaxFileWatches) return kErrLimit;
+    watch.target = held;
+    watch.next = held->watches;
+    if (watch.next) watch.next->previous = &watch;
+    held->watches = &watch;
+    ++held->watch_count;
+    return 0;
+}
+
+void watch_detach(FileWatch& watch) {
+    sync::ScopedLock guard(g_watch_lock);
+    File* target = watch.target;
+    if (!target) {
+        if (watch.previous || watch.next) panic("vfs: detached watch linkage");
+        return;
+    }
+    if (!target->watch_count || (watch.previous ? watch.previous->next != &watch : target->watches != &watch) ||
+        (watch.next && watch.next->previous != &watch)) panic("vfs: invalid watch unlink");
+    if (watch.previous) watch.previous->next = watch.next;
+    else target->watches = watch.next;
+    if (watch.next) watch.next->previous = watch.previous;
+    --target->watch_count;
+    watch.target = nullptr;
+    watch.previous = watch.next = nullptr;
+}
+
+bool watch_attached(const FileWatch& watch) {
+    sync::ScopedLock guard(g_watch_lock);
+    return watch.target != nullptr;
+}
+
+bool watch_matches(const FileWatch& watch, File* held) {
+    sync::ScopedLock guard(g_watch_lock);
+    return held && watch.target == held;
+}
+
+File* watch_acquire(const FileWatch& watch) {
+    sync::ScopedLock guard(g_watch_lock);
+    // Final close must take this same lock before freeing the target. If
+    // refs already reached zero, try_dup refuses resurrection safely.
+    return try_dup(watch.target);
+}
+
+bool supports_poll_events(File* held) {
+    return held && held->node->type == Type::Device && !held->node->per_open_ops &&
+           held->node->ops && held->node->ops->poll;
+}
+
 namespace {
 
 struct PollWaiter {
@@ -1092,6 +1175,14 @@ struct PollWaiter {
 };
 sync::SpinLock g_poll_lock;
 PollWaiter* g_pollers = nullptr;
+uint64_t g_poll_revision; // change sequence, not an object/capability identity
+
+void unlink_poller(PollWaiter& waiter) { // g_poll_lock held
+    for (PollWaiter** p = &g_pollers; *p; p = &(*p)->next) {
+        if (*p == &waiter) { *p = waiter.next; return; }
+    }
+    panic("vfs: missing poll subscription");
+}
 
 }  // namespace
 
@@ -1108,7 +1199,36 @@ uint32_t poll(File* f, uint32_t wanted) {
 
 void notify() {
     sync::ScopedLock guard(g_poll_lock);
+    ++g_poll_revision;
     for (PollWaiter* w = g_pollers; w; w = w->next) w->wake.signal();
+}
+
+uint64_t poll_revision() {
+    sync::ScopedLock guard(g_poll_lock);
+    return g_poll_revision;
+}
+
+int64_t wait_poll_change(uint64_t observed, uint64_t timeout_ms) {
+    PollWaiter w{};
+    {
+        sync::ScopedLock guard(g_poll_lock);
+        if (g_poll_revision != observed) return 1;
+        if (!timeout_ms) return 0;
+        w.next = g_pollers;
+        g_pollers = &w;
+    }
+    int64_t result;
+    if (timeout_ms == ~0ull) result = w.wake.wait_interruptible() ? 1 : kErrInterrupted;
+    else {
+        int status = w.wake.wait_for(timeout_ms);
+        result = status < 0 ? kErrInterrupted : status ? 1 : 0;
+    }
+    {
+        sync::ScopedLock guard(g_poll_lock);
+        if (!result && g_poll_revision != observed) result = 1;
+        unlink_poller(w);
+    }
+    return result;
 }
 
 int64_t poll_wait(File* const* files, const uint32_t* wanted, uint32_t* ready, uint32_t count, uint64_t timeout_ms) {
@@ -1156,12 +1276,7 @@ int64_t poll_wait(File* const* files, const uint32_t* wanted, uint32_t* ready, u
         }
     }
     sync::ScopedLock guard(g_poll_lock);
-    for (PollWaiter** pp = &g_pollers; *pp; pp = &(*pp)->next) {
-        if (*pp == &w) {
-            *pp = w.next;
-            break;
-        }
-    }
+    unlink_poller(w);
     return result;
 }
 

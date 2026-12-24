@@ -161,6 +161,30 @@ bool begin_unmapped_resize(File* held);
 void end_unmapped_resize(File* held);
 
 // ---- readiness
+// Kernel-only weak subscription to an actual open File description. This
+// is NOT a retained File ref, permission, FD, or device access grant. The
+// stable record must not be copied or moved while attached. Final File
+// close clears all its watches before any private context can be freed.
+struct FileWatch {
+    FileWatch() = default;
+    FileWatch(const FileWatch&) = delete;
+    FileWatch& operator=(const FileWatch&) = delete;
+    // VFS-private linkage; only the functions below read/write these fields.
+    File* target = nullptr;
+    FileWatch *previous = nullptr, *next = nullptr;
+};
+int64_t watch_attach(File* held, FileWatch& watch); // caller holds actual live File; bounded per File
+void watch_detach(FileWatch& watch);
+bool watch_attached(const FileWatch& watch);
+bool watch_matches(const FileWatch& watch, File* held); // exact identity; caller holds File
+File* watch_acquire(const FileWatch& watch); // temporary checked ref, release outside consumer locks
+// Unlike ordinary poll's always-ready fallback for regular byte streams,
+// an event subscription needs an actual existing device readiness method.
+bool supports_poll_events(File* held);
+// Observe before a readiness scan; wait only if no signal occurred since.
+// No long-lived target File refs or missed notify between scan and wait.
+uint64_t poll_revision();
+int64_t wait_poll_change(uint64_t observed, uint64_t timeout_ms); // 1 change, 0 timeout, Error
 uint32_t poll(File* f, uint32_t wanted);  // kPollIn | kPollOut | kPollHup now ready on f (wanted ∪ kPollHup)
 // Waits until any of `count` files is ready for what `wanted[i]` asks; ready[i] gets the bits. Returns how
 // many are ready, 0 after `timeout_ms` (~0 = wait for ever, 0 = just look) or kErrInterrupted.
