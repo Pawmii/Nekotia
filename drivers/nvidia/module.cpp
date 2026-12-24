@@ -42,6 +42,7 @@
 #include "pci_route_os.h"
 #include "rm_file_private.h"
 #include "rm_timer_os.h"
+#include "tdisp_platform.h"
 
 using namespace neko;
 
@@ -345,6 +346,11 @@ int64_t driver_load() {
     // probe/prerequisite path available; Boolean callbacks are not proof
     // of absence unless the latter gate independently establishes it.
     if (!neko_nv_cc_platform_start()) return proc::kErrIo;
+    // Only the private native report in this probe. A future full loader
+    // must independently start and check the *raw* TDISP gate before any
+    // vendor Boolean consumer. A legitimate blocked report is not a load
+    // error for the existing probe-only path and never allows protected map.
+    if (!neko_nv_tdisp_fixture_start()) return proc::kErrIo;
     const int static_config = neko_nv_acpi_static_config_check();
     if (static_config < 0) return proc::kErrIo;
     if (static_config)
@@ -620,6 +626,14 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             // Only completed private ordinary-clock producer/drain proof;
             // no active timer, RM callback, interrupt or device admission.
             return neko_nv_timer_fixture_status() ? 1 : proc::kErrIo;
+        case 0xd05a: {
+            if (arg) return proc::kErrBadArgument;
+            if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
+            // Independently measured native ordinary/no-service or blocked
+            // platform report. No TDI state, protected mapping or admission.
+            const int r = neko_nv_tdisp_fixture_check();
+            return (r == 1 || r == 2) ? r : proc::kErrIo;
+        }
         default: return proc::kErrNotSupported;
     }
 }

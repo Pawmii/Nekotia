@@ -15,6 +15,22 @@ import subprocess
 
 ROOTS = ("rm_init_rm", "rm_shutdown_rm")
 DRIVER_ROOTS = ("driver_load", "driver_unload", "driver_ioctl")
+# Identical TDISP source is compiled in two deliberately disjoint namespaces.
+# The raw ABI has an unpublished guard until a future measured full-loader
+# admission. The signed diagnostic never exports the vendor data or callbacks.
+TDISP_RAW_DEFS = {"os_tdisp_enabled": "D",
+                   "os_is_tdisp_tdi_run_state": "T", "os_map_device_paddr_range_protected": "T",
+                   "neko_nv_tdisp_platform_start": "T", "neko_nv_tdisp_platform_ready": "T",
+                   "neko_nv_tdisp_platform_check": "T"}
+TDISP_PRIVATE_DEFS = {"neko_nv_fixture_tdisp_enabled": "D",
+                       "neko_nv_fixture_tdisp_tdi_run_state": "T", "neko_nv_fixture_map_protected": "T",
+                       "neko_nv_tdisp_fixture_start": "T", "neko_nv_tdisp_fixture_ready": "T",
+                       "neko_nv_tdisp_fixture_check": "T"}
+
+
+def tdisp_alias_contract(raw_defs, private_defs):
+    return raw_defs == TDISP_RAW_DEFS and private_defs == TDISP_PRIVATE_DEFS and not set(raw_defs) & set(private_defs)
+
 # Actual pinned Linux-to-portable-RM interface calls for a PCI dGPU. These
 # are additional diagnostic roots only, not a runtime sequence to execute.
 # Do not pull them into the signed pre-OBJSYS probe or replace vendor code.
@@ -339,6 +355,9 @@ REVIEWED_BOUNDARIES = (
     ("optional-feature-contract", "i2c-adapter-registration-service",
      "nv-i2c.c !CONFIG_I2C/!CONFIG_I2C_MODULE: add NULL, no adapter to delete; osapi.c RmI2cRemoveGpuPorts deletes only live non-NULL add result; no transfer, device or false cleanup grant",
      "nv_i2c_add_adapter nv_i2c_del_adapter"),
+    ("optional-feature-contract", "tdisp-platform-service-admission",
+     "nv.c: nv_detect_conf_compute_platform only enables the TSM guest mechanism on active-CC AARCH64 with CONFIG_TSM_GUEST; os-interface.c protected-map unavailable branch. Native x86 has no service; exact measured ordinary CC admission required before raw Boolean consumption, unknown/active blocked, no TDI or mapping authority",
+     "os_tdisp_enabled os_is_tdisp_tdi_run_state os_map_device_paddr_range_protected"),
     ("optional-feature-contract", "virtualization-build-capability",
      "os-interface.c: independent non-VGPU_KVM, non-VGX, non-GRID and non-DEVICE_VM build branches explicitly report unsupported/absent; do not infer this from CPU vendor",
      "os_call_vgpu_vfio os_inject_vgx_msi os_is_grid_supported os_get_grid_csp_support os_device_vm_present"),
@@ -442,6 +461,18 @@ def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=No
         release_only.append({"release_object": user_diag.name,
             "full_native_provider": user_raw.name,
             "reason": "same actual CPU-only source, private diagnostic names in shipping; exact vendor ABI raw-only, no RM registration or DMA"})
+    # Unlike the shared-named CPU pin diagnostic, TDISP has *all* symbols
+    # privately renamed. Keep both distinct genuine objects in the raw link:
+    # the staged driver's own symbols may reference the private diagnostics,
+    # while real vendor units reference the actual raw ABI. No exclusion or
+    # duplicate-definition suppression is needed.
+    tdisp_diag, tdisp_raw = raw_by_name.get("tdisp-platform-diag.o"), raw_by_name.get("tdisp_platform.o")
+    if tdisp_diag is not None or tdisp_raw is not None:
+        if (not tdisp_diag or not tdisp_raw or
+                not source_identity(tdisp_diag, "tdisp_platform.c") or
+                not source_identity(tdisp_raw, "tdisp_platform.c") or
+                not tdisp_alias_contract(nm(tdisp_raw), nm(tdisp_diag))):
+            raise RuntimeError("unverified raw TDISP service contract or private diagnostic aliases")
     for p in vendor_units:
         compiled = COMPILED_REPLACEMENTS.get(p.name)
         if compiled and compiled[0] in raw_names:
@@ -508,6 +539,9 @@ def test():
     assert {"rm_init_private_state", "rm_init_adapter", "rm_shutdown_adapter", "rm_isr",
             "rm_isr_bh", "rm_isr_bh_unlocked", "rm_ioctl", "rm_cleanup_file_private"} <= set(DEVICE_ROOTS)
     assert not set(DEVICE_ROOTS) & (set(ROOTS) | set(DRIVER_ROOTS))
+    assert tdisp_alias_contract(dict(TDISP_RAW_DEFS), dict(TDISP_PRIVATE_DEFS))
+    assert not tdisp_alias_contract(dict(TDISP_RAW_DEFS), {**TDISP_PRIVATE_DEFS, "os_tdisp_enabled": "D"})
+    assert not tdisp_alias_contract({**TDISP_RAW_DEFS, "os_tdisp_enabled": "B"}, dict(TDISP_PRIVATE_DEFS))
     link = {"unresolved": [{"symbol": "os_queue_work_item"},
                            {"symbol": "neko_nv_full_rm_work_ready"}, {"symbol": "memcpy"}]}
     annotate_raw_link(link, {"memcpy"})
@@ -604,6 +638,29 @@ def main():
         "vendor_contract": "kernel-open/nvidia/os-interface.c non-AARCH64 status branch returns NV_ERR_NOT_SUPPORTED",
         "availability": "exact unsupported status, no whole-cache execution; no I/O coherence or DMA grant claimed",
         "limitation": "nv_dma_cache_invalidate is a distinct void ABI and remains unresolved until real mapping, cache and domain ownership; not a successful no-op or a replacement with WC SFENCE"})
+    # This profile is independently labelled as absence of a native service,
+    # not a functioning protected mapper or an enabled device. Verify that the
+    # release can only consume its private diagnostic namespace. The real ABI
+    # object is independently built and fed only into the non-shippable link.
+    tdisp_diag = next((p for p in a.raw_provider if p.name == "tdisp-platform-diag.o"), None)
+    tdisp_raw = next((p for p in raw_only if p.name == "tdisp_platform.o"), None)
+    if tdisp_diag is not None or tdisp_raw is not None:
+        if (not tdisp_diag or not tdisp_raw or not tdisp_alias_contract(nm(tdisp_raw), nm(tdisp_diag)) or
+                not source_identity(tdisp_diag, "tdisp_platform.c") or not source_identity(tdisp_raw, "tdisp_platform.c") or
+                set(TDISP_RAW_DEFS) & (set(prelink) | set(final)) or
+                not set(TDISP_PRIVATE_DEFS) <= (set(prelink) & set(final))):
+            raise RuntimeError("raw TDISP ABI leaked into release or exact private fixture/provider pair is missing")
+        report["conditional_native_profiles"].append({
+            "profile": "native-x86-measured-ordinary-tdisp-service-unavailable",
+            "raw_provider_artifact": tdisp_raw.name,
+            "raw_exact_pre_gc_symbols": sorted(TDISP_RAW_DEFS),
+            "signed_private_fixture_artifact": tdisp_diag.name,
+            "signed_private_alias_exports": sorted(TDISP_PRIVATE_DEFS),
+            "signed_raw_vendor_exports": [],
+            "vendor_contract": "nv.c AARCH64 active CC CONFIG_TSM_GUEST platform decision; os-interface.c unavailable protected-map contract",
+            "availability": "measured ordinary x86 profile lacks the TSM/TDISP protected mapping service; unknown/active CC remains blocked; actual device TDI state not established",
+            "future_raw_loader_gate": "actual neko_nv_tdisp_platform_start and neko_nv_tdisp_platform_ready required before any raw direct Boolean consumer; neither invoked by signed probe",
+            "limitation": "raw-only exact ABI presence and private diagnostic do not initialize OBJSYS, create a TDI, map registers, grant a device or DMA, or prove actual full RM readiness"})
     cap_hooks = ("os_nv_cap_validate_and_dup_fd", "os_nv_cap_close_fd", "nv_acquire_fabric_mgmt_cap")
     report["native_foundations"] = [{
         "facility": "kernel-typed-capability-file-reference",
