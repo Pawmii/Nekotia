@@ -286,8 +286,10 @@ test-nvidia-intel-iommu:
 test-nvidia-headless-reservation:
 	$(MAKE) BUILD=build/nvidia-headless-reservation NVIDIA=1 NVIDIA_FW_DIR= NV_HEADLESS_SMOKE=1 build/nvidia-headless-reservation/drivers/nvidia.sys check-nvidia test
 	@for mode in bios uefi; do log=build/nvidia-headless-reservation/test-$$mode.log; \
-	    grep -aFq 'nvtest: verified PCI reservation profile 1 (no DMA or IRQ grant)' "$$log" && \
-	    grep -aFq "nvtest: firmware boot type $$(if [ $$mode = bios ]; then echo 0; else echo 2; fi)" "$$log" || exit 1; done
+	    profile=$$(if [ $$mode = bios ]; then echo 1; else echo 2; fi); \
+	    grep -aFq "nvtest: verified PCI reservation profile $$profile (no DMA or IRQ grant)" "$$log" && \
+	    grep -aFq "nvtest: firmware boot type $$(if [ $$mode = bios ]; then echo 0; else echo 2; fi)" "$$log" || exit 1; \
+	    if [ $$mode = uefi ]; then grep -aFq '[nvidia] headless fixture firmware BME set; preattach denied, command unchanged' "$$log" || exit 1; fi; done
 
 ifeq ($(NV_HEADLESS_SMOKE),1)
 ifneq ($(NVIDIA):$(BUILD),1:build/nvidia-headless-reservation)

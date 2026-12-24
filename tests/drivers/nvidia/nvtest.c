@@ -143,10 +143,15 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, 0xd02d, ~0UL) == 1); // pure conversion fixture: never a live adapter/owner
     // Reservation is software lifetime only. Never force a real GPU or a
     // fixture with active DMA, display or interrupt source into preattach.
+    int boot = ioctl(fd, 0xd027, 0UL);
+    printf("nvtest: firmware boot type %u\n", (unsigned)boot);
+    if (no_gpu) CHECK(boot == 0 || boot == 2);  // host independently verifies provenance
     CHECK(ioctl(fd,0xd039,(unsigned long)count)==-1 && errno==EINVAL);
     if (no_gpu) {
-        unsigned long reservation = headless ? 1UL : 0UL;
-        CHECK(ioctl(fd,0xd038,2UL)==-1 && errno==EINVAL);
+        // On the measured fixture BIOS leaves BME clear; OVMF leaves BME set.
+        // Neither case may modify the firmware's PCI Command value.
+        unsigned long reservation = headless ? (boot==0 ? 1UL : 2UL) : 0UL;
+        CHECK(ioctl(fd,0xd038,3UL)==-1 && errno==EINVAL);
         CHECK(ioctl(fd,0xd038,reservation)==1);
         printf("nvtest: verified PCI reservation profile %lu (no DMA or IRQ grant)\n",reservation);
     }
@@ -164,9 +169,6 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, 0xd024, 0UL) == 1);
     int gsp_stage = ioctl(fd, 0xd026, 0UL);
     CHECK(gsp_stage == !!(expected_fw & 1));
-    int boot = ioctl(fd, 0xd027, 0UL);
-    printf("nvtest: firmware boot type %u\n", (unsigned)boot);
-    if (no_gpu) CHECK(boot == 0 || boot == 2);  // compare with expected BIOS/UEFI in host logs
     uint32_t input = 0x6e76636f, wrong = 0x12345678;
     static const uint32_t readonly = 0x6e76636f;
     CHECK(ioctl(fd, 0xd028, &input) == 1 && input == 0x6e76706f);
