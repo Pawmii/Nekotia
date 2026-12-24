@@ -1,6 +1,9 @@
 namespace Nekotia.Gui;
 
-/// <summary>Short UTF-8 labels with inline storage. Copying a label also copies its text.</summary>
+/// <summary>
+/// Short UTF-8 labels with inline storage, drawn with the smooth font: y is the top of a 16-pixel line, as with Font.
+/// Copying a label also copies its text.
+/// </summary>
 public unsafe struct Label
 {
     const int Capacity = 256;
@@ -54,7 +57,7 @@ public unsafe struct Label
     public static void Draw(ref Canvas canvas, int x, int y, string text, uint color, int scale = 1)
     {
         fixed (Canvas* c = &canvas) {
-            App.SystemFont->Draw(c, x, y, text, color, scale);
+            (scale > 1 ? App.LargeFont : App.UiFont)->Draw(c, x, y + 8 * scale, text, color);
         }
     }
 
@@ -62,7 +65,7 @@ public unsafe struct Label
     {
         fixed (Canvas* c = &canvas) {
             fixed (byte* p = _text) {
-                App.SystemFont->DrawClipped(c, x, y, p, color, maxWidth);
+                App.UiFont->Draw(c, x, y + 8, p, color, 255, maxWidth);
             }
         }
     }
@@ -71,7 +74,7 @@ public unsafe struct Label
     {
         fixed (Canvas* c = &canvas) {
             fixed (byte* p = _text) {
-                App.SystemFont->DrawCentered(c, box, p, color);
+                App.UiFont->DrawCentered(c, box, p, color);
             }
         }
     }

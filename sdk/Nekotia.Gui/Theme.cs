@@ -22,7 +22,7 @@ public static unsafe class Theme
     public static void Button(ref Canvas canvas, Rect r, string label, int state)
     {
         fixed (Canvas* c = &canvas) {
-            Button(c, App.SystemFont, r, label, state);
+            Button(c, App.UiFont, r, label, state);
         }
     }
 
@@ -43,6 +43,24 @@ public static unsafe class Theme
     }
 
     public static void Button(Canvas* c, Font* f, Rect r, string label, int state) => Button(c, f, r, Str.Bytes(label), state);
+
+    /// <summary>A push button; <paramref name="state"/>: 0 normal, 1 hovered, 2 pressed, 3 default (accent).</summary>
+    public static void Button(Canvas* c, SmoothFont* f, Rect r, byte* label, int state)
+    {
+        uint bg = state switch
+        {
+            1 => SurfaceHover,
+            2 => Border,
+            3 => Accent,
+            _ => Surface,
+        };
+        c->FillRoundRect(r, Radius, bg);
+        if (state != 3)
+            c->DrawRoundRect(r, Radius, Border);
+        f->DrawCentered(c, r.Offset(0, state == 2 ? 1 : 0), label, state == 3 ? 0x1E1B2B : Text);
+    }
+
+    public static void Button(Canvas* c, SmoothFont* f, Rect r, string label, int state) => Button(c, f, r, Str.Bytes(label), state);
 
     /// <summary>A sunken box for text input or lists.</summary>
     public static void Field(Canvas* c, Rect r, bool focused)
@@ -69,5 +87,11 @@ public static unsafe class Theme
     {
         int w = f->Draw(c, x, y, text, Accent);
         c->HLine(x + w + 8, y + f->Height / 2, width - w - 8, Border);
+    }
+
+    public static void Heading(Canvas* c, SmoothFont* f, int x, int y, int width, byte* text)
+    {
+        int w = f->Draw(c, x, y + 8, text, Accent);
+        c->HLine(x + w + 8, y + 8, width - w - 8, Border);
     }
 }

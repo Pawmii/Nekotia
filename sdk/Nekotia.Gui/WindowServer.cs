@@ -43,13 +43,22 @@ public unsafe struct ServerWindow
     public uint Tag;          // anything
 }
 
+/// <summary>A notification some program sent (<see cref="ServerEvent.Notify"/>).</summary>
+public unsafe struct ServerNote
+{
+    public int Window;                            // a window of the sender, or -1
+    public fixed byte Title[64];
+    public fixed byte Body[Protocol.MaxNote];
+}
+
 /// <summary>What happened, for the desktop to act on (<see cref="WindowServer.NextEvent"/>).</summary>
 public struct ServerEvent
 {
-    public const uint WindowNew = 1, WindowGone = 2, Damage = 3, Title = 4, Resized = 5, MoveRequest = 6;
+    public const uint WindowNew = 1, WindowGone = 2, Damage = 3, Title = 4, Resized = 5, MoveRequest = 6,
+        Notify = 7, DragStart = 8;
 
     public uint Type;
-    public int Window;   // index for WindowServer.Get
+    public int Window;   // index for WindowServer.Get; Notify: for WindowServer.Note
     public Rect Rect;    // Damage: window coordinates; MoveRequest: X/Y; Resized: old size in W/H
 }
 
@@ -82,10 +91,19 @@ public static unsafe class WindowServer
     static byte* _clipboard;         // the clipboard's text (UTF-8), _clipboardLength bytes
     static long _clipboardLength;
     public const int MaxClipboard = 1 << 20;
+    const int MaxNotes = 8;
+    static ServerNote* _notes;       // the last few, a ring
+    static int _nextNote;
+    static byte* _drag;              // the dragged text and its label
+    static byte* _dragLabel;
+    static int _dragLength;
     static int* _pollClient;         // poll slot → client
     static int _pollCount;
 
     public static int ListenFd => _listener;
+
+    /// <summary>What applications are told the desktop is called; set it before Start.</summary>
+    public static string Name = "desktop";
 
     /// <summary>Starts listening under <see cref="Protocol.ServiceName"/>. False when another server runs.</summary>
     public static bool Start(int screenWidth, int screenHeight)
@@ -98,6 +116,9 @@ public static unsafe class WindowServer
         _windows = Memory.NewArray<ServerWindow>(MaxWindows);
         _queue = Memory.NewArray<ServerEvent>(QueueSize);
         _pollClient = Memory.NewArray<int>(MaxClients + 1);
+        _notes = Memory.NewArray<ServerNote>(MaxNotes);
+        _drag = Memory.NewArray<byte>(Protocol.MaxDrag);
+        _dragLabel = Memory.NewArray<byte>(64);
         _screenWidth = screenWidth;
         _screenHeight = screenHeight;
         return true;
@@ -264,6 +285,7 @@ public static unsafe class WindowServer
             w.Width = _screenWidth;
             w.Height = _screenHeight;
             w.Value = Protocol.Version;
+            w.SetText(Str.Bytes(Name));
             SendTo(c, &w);
             return;
         }
@@ -273,6 +295,10 @@ public static unsafe class WindowServer
         }
         if (m->Type == Protocol.ClipboardGet) {
             SendClipboard(c);
+            return;
+        }
+        if (m->Type == Protocol.Notify) {
+            TakeNote(c, m, fd);
             return;
         }
         if (m->Type == Protocol.CreateWindow) {
@@ -340,11 +366,55 @@ public static unsafe class WindowServer
             case Protocol.Destroy:
                 Kill(win);
                 break;
+            case Protocol.DragStart:
+                _dragLength = ReadText(fd, m->Width, _drag, Protocol.MaxDrag);
+                CopyText(_dragLabel, m);
+                if (_dragLength > 0)
+                    Queue(ServerEvent.DragStart, win, new Rect(0, 0, 0, 0));
+                break;
             case Protocol.Move:
                 Queue(ServerEvent.MoveRequest, win, new Rect(m->X, m->Y, 0, 0));
                 break;
         }
     }
+
+    /// Text a client attached, into `buffer`, NUL-terminated; its length.
+    static int ReadText(int fd, int length, byte* buffer, int capacity)
+    {
+        buffer[0] = 0;
+        if (fd < 0 || length <= 0)
+            return 0;
+        if (length > capacity - 1)
+            length = capacity - 1;
+        File.Seek(fd, 0, File.SeekSet);
+        long n = File.ReadBytes(fd, buffer, (ulong)length);
+        if (n < 0)
+            n = 0;
+        buffer[n] = 0;
+        return (int)n;
+    }
+
+    static void TakeNote(int client, Message* m, int fd)
+    {
+        int slot = _nextNote;
+        _nextNote = (_nextNote + 1) % MaxNotes;
+        ServerNote* note = &_notes[slot];
+        note->Window = -1;
+        for (int i = 0; i < MaxWindows && note->Window < 0; i++) {
+            if (_windows[i].Used && !_windows[i].Dying && _windows[i].Client == client)
+                note->Window = i;
+        }
+        CopyText(note->Title, m);
+        ReadText(fd, m->Width, note->Body, Protocol.MaxNote);
+        Queue(ServerEvent.Notify, slot, new Rect(0, 0, 0, 0));
+    }
+
+    /// <summary>The notification of a Notify event; read it at once, the place is used again.</summary>
+    public static ServerNote* Note(int slot) => &_notes[slot];
+
+    /// <summary>What is being dragged: the text and the label its program gave it.</summary>
+    public static byte* DragText => _drag;
+    public static byte* DragLabel => _dragLabel;
 
     static void SetClipboard(int fd, int length)
     {
@@ -390,13 +460,14 @@ public static unsafe class WindowServer
         return _clipboardLength;
     }
 
-    static void CopyTitle(ServerWindow* w, Message* m)
+    static void CopyText(byte* to, Message* m)
     {
-        for (int i = 0; i < 63; i++) {
-            w->Title[i] = m->Text[i];
-        }
-        w->Title[63] = 0;
+        for (int i = 0; i < 63; i++)
+            to[i] = m->Text[i];
+        to[63] = 0;
     }
+
+    static void CopyTitle(ServerWindow* w, Message* m) => CopyText(w->Title, m);
 
     /// <summary>The window is going: the desktop gets WindowGone and calls Release when it has let go of it.</summary>
     static void Kill(int i)
@@ -514,6 +585,39 @@ public static unsafe class WindowServer
         m.Codepoint = code;   // the button, for PointerButton
         m.Mods = mods;
         SendWindow(index, &m);
+    }
+
+    /// <summary>The dragged text is over the window (Protocol.DragOver) or has left it (Protocol.DragLeave).</summary>
+    public static void SendDrag(int index, uint type, int x, int y)
+    {
+        Message m = default;
+        m.Type = type;
+        m.X = x;
+        m.Y = y;
+        SendWindow(index, &m);
+    }
+
+    /// <summary>The dragged text was let go over the window.</summary>
+    public static void SendDrop(int index, int x, int y)
+    {
+        ServerWindow* w = Get(index);
+        if (w == null || !w->Used || w->Dying || !_clients[w->Client].Used || _dragLength <= 0)
+            return;
+        long shm = SharedMemory.Create((ulong)_dragLength);
+        if (shm < 0)
+            return;
+        File.WriteBytes((int)shm, _drag, (ulong)_dragLength);
+        Message m = default;
+        m.Type = Protocol.Drop;
+        m.Window = w->Id;
+        m.X = x;
+        m.Y = y;
+        m.Width = _dragLength;
+        Flush(w->Client);   // after the DragOver messages that still wait
+        long r = Channel.Send(_clients[w->Client].Fd, &m, (ulong)sizeof(Message), (int)shm);
+        File.Close((int)shm);
+        if (r == Process.ErrBusy)
+            SendDrag(index, Protocol.DragLeave, 0, 0);   // nobody listens: the drop is lost, its mark must not stay
     }
 
     public static void SendFocus(int index, bool focused)
