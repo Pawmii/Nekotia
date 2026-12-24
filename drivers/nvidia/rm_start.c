@@ -35,6 +35,12 @@ void neko_nv_early_rcdb_assert_status(NvU32 status, NvU32 line, NvU64 ip)
 {
     early_assert(status, line, ip);
 }
+// Read the genuine early journal latch for private prepublication fixtures.
+// Never clear, suppress or fabricate an assertion result.
+int neko_nv_early_assertions_clear(void)
+{
+    return __atomic_load_n(&assertion_count, __ATOMIC_ACQUIRE) == 0;
+}
 
 NvBool NV_API_CALL os_is_isr(void)
 {

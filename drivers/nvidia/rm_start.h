@@ -9,6 +9,8 @@ extern "C" {
 int neko_nv_thread_state_start(void);
 void neko_nv_thread_state_stop(void);
 int neko_nv_thread_state_check(void);
+// Read-only actual early assertion latch; never resets reporting.
+int neko_nv_early_assertions_clear(void);
 // Integration-only private allocation-failure/retry fixture before any
 // published control file. Status after publication never arms failures.
 int neko_nv_thread_init_failure_check(void);
