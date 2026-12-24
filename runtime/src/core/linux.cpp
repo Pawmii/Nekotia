@@ -704,9 +704,16 @@ int64_t do_mmap(uint64_t addr, uint64_t length, uint64_t prot, uint64_t flags, i
         vfs::Stat st{};
         int64_t status = vfs::fstat(input.file, st);
         if (status < 0) return ret(status);
-        if (st.type == vfs::Type::Device) { // no positioned file access or regular-file size limit for devices
+        if (st.type == vfs::Type::Device) {
+            // Native Device ABI supports only offset-zero readable Shared
+            // mappings, optionally writable, no execute or PROT_NONE and
+            // no private-copy/device MAP_FIXED semantics. Keep the exact
+            // already-held File; a sibling may rebind the numeric FD.
             if (fixed || offset) return -EINVAL;
-            return ret(sys::sys_mmap(uint64_t(fd), length, (prot & 2) ? 1 : 0));
+            if (flags != 1 || !(prot & 1) || (prot & ~3ull)) return -EOPNOTSUPP;
+            uint32_t required = vfs::kRead | ((prot & 2) ? vfs::kWrite : 0);
+            if ((vfs::flags(input.file) & required) != required) return -EACCES;
+            return ret(sys::map_held_file(input.file, length, (prot & 2) ? 1 : 0));
         }
         if (st.type != vfs::Type::File || !(vfs::flags(input.file) & vfs::kRead)) return -EACCES;
         if (length > uint64_t(INT64_MAX) || offset > uint64_t(INT64_MAX) - length) return -EINVAL;
@@ -745,7 +752,10 @@ int64_t do_mmap(uint64_t addr, uint64_t length, uint64_t prot, uint64_t flags, i
 }
 
 int64_t do_munmap(uint64_t addr, uint64_t length) {
-    if (addr >= kUserMapBase && addr < kUserMapLimit) return ret(sys::unmap_mapping(self(), addr));
+    if (addr >= kUserMapBase && addr < kUserMapLimit) {
+        if (!length) return -EINVAL; // Linux has no native whole-map sentinel
+        return ret(sys::unmap_mapping(self(), addr, length));
+    }
     if (addr >= kUserAllocBase && addr < kUserAllocLimit) return ret(sys::sys_unmap(addr, length));
     return 0;  // the image, the stack, brk: nothing to give back this way
 }

@@ -161,6 +161,10 @@ constexpr uint64_t kUserEnd = 0x0000800000000000ull;  // first non-canonical add
 
 enum class State : uint8_t { Running = 0, Exited = 1 };
 
+// Complete Shared mapping: exactly one checked VFS mapping lease and File
+// ref for all these PTEs. Sorted disjoint page-aligned spans; kernel-only.
+struct SharedMapping { uint64_t start, size; vfs::File* file; };
+
 struct Process {
     uint32_t pid;
     uint32_t parent;     // pid of the parent process; 0 = started by the kernel
@@ -190,7 +194,12 @@ struct Process {
     uint64_t sig_handlers[kMaxSignal + 1];  // 0 default, 1 ignore, else the handler's address
     uint64_t sig_entry;                     // the runtime's trampoline (set with the first sigaction)
     volatile uint32_t sig_pending;          // raised, not delivered yet (bit = signal)
-    struct { uint64_t start, size; vfs::File* file; } maps[kMaxMappings];  // mmap()s, sorted by start; each holds its file
+    // Lock order: sleepable mapping_lock -> lock -> VMM/PMM. Hold the
+    // mapping lock across complete PTE construction/rollback/unmap/fork
+    // and address-space replacement; never call a device under the spin lock.
+    // The spin lock still protects committed maps for read-only snapshots.
+    sync::Mutex mapping_lock;
+    SharedMapping maps[kMaxMappings];
     uint32_t map_count;
     vfs::Node* cwd;      // working directory
     sync::Semaphore exited;  // signalled once the address space is gone
@@ -332,9 +341,12 @@ bool smap_enabled();
 namespace neko::vmm {
 uint64_t* space_create();                       // new PML4 sharing the kernel half; nullptr when out of memory
 void space_destroy(uint64_t* pml4);             // frees every user page and table (must not be active anywhere)
-// fork(): every user page of `from` into the empty space `to` — own pages copied, shared ones (Shared) shared.
-// Own pages copied, or -1 when out of memory (`to` is then partly filled: destroy it).
-int64_t space_copy(uint64_t* from, uint64_t* to);
+// fork(): copy own pages, and only Shared leaves within complete, verified
+// mapping spans whose exact backing File mapping refs the caller already
+// retained for `to`. Source mapping transaction held throughout. Returns
+// own pages copied or native negative error; destroy partial `to` before
+// dropping its retained mapping references.
+int64_t space_copy(uint64_t* from, uint64_t* to, const proc::SharedMapping* maps, uint32_t count);
 bool space_map(uint64_t* pml4, uint64_t virt, uint64_t phys, PageFlags flags);  // user page; false if taken / OOM
 void space_add_flags(uint64_t* pml4, uint64_t virt, PageFlags flags);  // widen a mapped page (segments sharing a page)
 uint64_t space_unmap(uint64_t* pml4, uint64_t virt);          // the frame it had (not freed), or ~0

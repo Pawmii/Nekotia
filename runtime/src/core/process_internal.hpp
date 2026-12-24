@@ -69,9 +69,11 @@ int64_t sys_unmap(uint64_t address, uint64_t length);
 int64_t sys_protect(uint64_t address, uint64_t length, uint64_t flags);
 int64_t sys_futex_wait(uint64_t address, uint64_t expected, uint64_t timeout_ms);
 int64_t sys_futex_wake(uint64_t address, uint64_t count);
+// Caller already retains the exact File for this operation; no numeric fd relookup.
+int64_t map_held_file(vfs::File* source, uint64_t length, uint64_t flags);
 int64_t sys_mmap(uint64_t fd, uint64_t length, uint64_t flags);
 int64_t sys_alloc(uint64_t bytes);
-int64_t unmap_mapping(Process* p, uint64_t address);
+int64_t unmap_mapping(Process* p, uint64_t address, uint64_t length); // native length=0 whole map
 }  // namespace sys
 
 }  // namespace neko::proc

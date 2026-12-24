@@ -48,6 +48,7 @@ struct File {
     uint64_t offset;
     uint32_t flags;
     uint32_t refs;
+    uint32_t mapping_leases; // positive count, or exclusive unmapped resize bit
     void* per_open_context;
 };
 
@@ -68,6 +69,8 @@ uint64_t g_open_files = 0;
 uint64_t g_heap_bytes = 0;
 uint64_t g_initrd_bytes = 0;
 uint64_t g_initrd_entries = 0;
+constexpr uint32_t kMappingResize = 1u << 31;
+constexpr uint32_t kMaxMappingLeases = kMappingResize - 1;
 
 struct Mount {
     Node* root;
@@ -889,6 +892,8 @@ File* try_dup(File* f) {
 
 void close(File* f) {
     if (!f || __atomic_sub_fetch(&f->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
+    if (__atomic_load_n(&f->mapping_leases, __ATOMIC_ACQUIRE))
+        panic("vfs: last File close with a live mapping or resize lease");
     Node* n = f->node;
     if (n->type == Type::Device) {
         if (n->per_open_ops) n->per_open_ops->close(f->per_open_context, f->flags);
@@ -900,6 +905,61 @@ void close(File* f) {
         --g_open_files;
     }
     heap::free(f);
+}
+
+int64_t retain_mapping(File* source, File*& held) {
+    held = nullptr;
+    if (!source) return kErrBadFd;
+    if (source->node->type != Type::Device || source->node->per_open_ops || !source->node->ops || !source->node->ops->map)
+        return kErrNotSupported;
+    if (!(source->flags & kRead)) return kErrAccess; // Shared x86 PTEs are readable
+    File* ref = try_dup(source);
+    if (!ref) return kErrLimit;
+    // The checked File ref prevents final close while committing this separate
+    // lease. No wrapping count or racing shrink is accepted.
+    uint32_t state = __atomic_load_n(&ref->mapping_leases, __ATOMIC_ACQUIRE);
+    while (!(state & kMappingResize) && state < kMaxMappingLeases) {
+        if (__atomic_compare_exchange_n(&ref->mapping_leases, &state, state + 1, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            held = ref;
+            return 0;
+        }
+    }
+    // Source still owns a live ref; even under a proc lock this cannot be
+    // the last close or run a native device callback.
+    close(ref);
+    return state & kMappingResize ? kErrBusy : kErrLimit;
+}
+
+void release_mapping(File* held) {
+    if (!held) panic("vfs: missing mapping owner");
+    uint32_t state = __atomic_load_n(&held->mapping_leases, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (!state || state & kMappingResize) panic("vfs: invalid mapping lease release");
+        if (__atomic_compare_exchange_n(&held->mapping_leases, &state, state - 1, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+    }
+    close(held);
+}
+
+bool mapping_active(const File* held) {
+    if (!held) return false;
+    uint32_t state = __atomic_load_n(&held->mapping_leases, __ATOMIC_ACQUIRE);
+    return state && !(state & kMappingResize);
+}
+
+bool begin_unmapped_resize(File* held) {
+    if (!held) return false;
+    uint32_t expected = 0;
+    return __atomic_compare_exchange_n(&held->mapping_leases, &expected, kMappingResize, false,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+void end_unmapped_resize(File* held) {
+    uint32_t expected = kMappingResize;
+    if (!held || !__atomic_compare_exchange_n(&held->mapping_leases, &expected, 0, false,
+                                              __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        panic("vfs: invalid unmapped resize lease release");
 }
 
 uint32_t flags(File* f) { return f ? f->flags : 0; }
@@ -1082,10 +1142,14 @@ int64_t poll_wait(File* const* files, const uint32_t* wanted, uint32_t* ready, u
 }
 
 int64_t map(File* f, uint64_t offset, uint64_t& phys, bool& write_combining) {
+    phys = ~uint64_t(0);
     write_combining = false;
-    if (!f || f->node->type != Type::Device || f->node->per_open_ops || !f->node->ops->map)
+    if (!f || f->node->type != Type::Device || f->node->per_open_ops || !f->node->ops || !f->node->ops->map)
         return kErrNotSupported;
-    return f->node->ops->map(f->node->context, offset, phys, write_combining);
+    if (offset & (pmm::kPageSize - 1)) return kErrBadArgument;
+    if (!mapping_active(f) || !(f->flags & kRead)) return kErrAccess;
+    int64_t result = f->node->ops->map(f->node->context, offset, phys, write_combining);
+    return result == 0 && phys == ~uint64_t(0) ? kErrIo : result;
 }
 
 int64_t control(File* f, uint64_t request, uint64_t arg) {

@@ -127,7 +127,7 @@ bool is_stack_guard(uint64_t) { return false; }
 Stats stats() { return Stats{}; }
 uint64_t* space_create() { return nullptr; }
 void space_destroy(uint64_t*) {}
-int64_t space_copy(uint64_t*, uint64_t*) { return -1; }
+int64_t space_copy(uint64_t*, uint64_t*, const proc::SharedMapping*, uint32_t) { return proc::kErrNotSupported; }
 bool space_map(uint64_t*, uint64_t, uint64_t, PageFlags) { return false; }
 void space_add_flags(uint64_t*, uint64_t, PageFlags) {}
 uint64_t space_translate(uint64_t*, uint64_t) { return ~0ull; }

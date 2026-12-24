@@ -492,14 +492,23 @@ void close_files(Process* p) {
     }
     vfs::node_release(p->cwd);
     p->cwd = nullptr;
-    // mmap()s: their frames are not ours (vmm leaves Shared pages alone), only the files go.
-    for (uint32_t i = 0; i < p->map_count; ++i) vfs::close(p->maps[i].file);
+    // Only inactive/unpublished spaces reach this path, after their PTEs
+    // have gone. Mapping leases are independent of ordinary FDs.
+    if (p->pml4 && p->map_count) panic("proc: dropping mapping owners before space teardown");
+    if (p->mapping_lock.is_locked()) panic("proc: teardown with live mapping transaction");
+    for (uint32_t i = 0; i < p->map_count; ++i) {
+        vfs::release_mapping(p->maps[i].file);
+        p->maps[i] = {};
+    }
     p->map_count = 0;
 }
 
 void release(Process* p) {
-    close_files(p);
+    // Failed/unpublished child has no active CPU. Destroy copied Shared
+    // leaves before dropping the actual mapping owners.
     vmm::space_destroy(p->pml4);
+    p->pml4 = nullptr;
+    close_files(p);
     heap::free(p);
 }
 
@@ -673,8 +682,20 @@ void fork_main(uint64_t arg) {
 
 }  // namespace
 
+// Map transactions and fork/exec can sleep, unlike low-level slot lookup.
+// Never take the transaction mutex from an IRQ or other atomic context.
+namespace {
+Process* mapping_current() {
+    Process* p = fd_current();
+    if (!p) return nullptr;
+    cpu::InterruptGuard irq;
+    return (irq.flags & (1u << 9)) ? p : nullptr;
+}
+}
+
 int64_t fork_current(const SyscallFrame* f, uint64_t stack, bool vfork) {
-    Process* parent = current();
+    Process* parent = mapping_current();
+    if (!parent) return kErrBadArgument;
     auto* p = static_cast<Process*>(heap::alloc_zeroed(sizeof(Process)));
     auto* start = static_cast<ForkStart*>(heap::alloc(sizeof(ForkStart)));
     if (!p || !start) {
@@ -688,38 +709,49 @@ int64_t fork_current(const SyscallFrame* f, uint64_t stack, bool vfork) {
         return kErrLimit;
     }
     p->pml4 = vmm::space_create();
-    if (!p->pml4 || vmm::space_copy(parent->pml4, p->pml4) < 0) {
-        if (p->pml4) vmm::space_destroy(p->pml4);
+    if (!p->pml4) {
         heap::free(p);
         heap::free(start);
         return kErrNoMemory;
     }
     p->pml4_phys = pmm::virt_to_phys(p->pml4);
-    bool inherited = true;
+    int64_t inherited = 0;
     {
-        sync::ScopedLock guard(parent->lock);
-        for (uint32_t i = 0; i < kMaxFiles; ++i) {
-            if (!parent->files[i]) continue;
-            vfs::File* held = vfs::try_dup(parent->files[i]);
-            if (!held) { inherited = false; break; }
-            publish_slot(p, i, held, parent->fd_flags[i], parent->sockets[i], parent->dir_index[i]);
+        // Hold the transaction from owner snapshot through full PTE copy.
+        // Parent unmap or an incomplete mmap cannot race this fork.
+        sync::MutexGuard transaction(parent->mapping_lock);
+        {
+            sync::ScopedLock guard(parent->lock);
+            for (uint32_t i = 0; i < kMaxFiles; ++i) {
+                if (!parent->files[i]) continue;
+                vfs::File* held = vfs::try_dup(parent->files[i]);
+                if (!held) { inherited = kErrLimit; break; }
+                publish_slot(p, i, held, parent->fd_flags[i], parent->sockets[i], parent->dir_index[i]);
+            }
+            p->alloc_next = parent->alloc_next;
+            mem::copy(p->holes, parent->holes, sizeof(p->holes));
+            p->hole_count = parent->hole_count;
+            p->brk_start = parent->brk_start;
+            p->brk_end = parent->brk_end;
+            if (parent->map_count > kMaxMappings) panic("proc: Shared mapping count overflow");
+            for (uint32_t i = 0; inherited == 0 && i < parent->map_count; ++i) {
+                const auto& source = parent->maps[i];
+                vfs::File* held = nullptr;
+                inherited = vfs::retain_mapping(source.file, held);
+                if (inherited < 0) break;
+                p->maps[p->map_count++] = {source.start, source.size, held};
+            }
         }
-        p->alloc_next = parent->alloc_next;
-        p->user_pages = parent->user_pages;
-        mem::copy(p->holes, parent->holes, sizeof(p->holes));
-        p->hole_count = parent->hole_count;
-        for (uint32_t i = 0; inherited && i < parent->map_count; ++i) {
-            vfs::File* held = vfs::try_dup(parent->maps[i].file);
-            if (!held) { inherited = false; break; }
-            p->maps[i] = parent->maps[i];
-            p->maps[i].file = held;
-            ++p->map_count;
+        if (inherited == 0) {
+            const int64_t copied = vmm::space_copy(parent->pml4, p->pml4, p->maps, p->map_count);
+            if (copied < 0) inherited = copied;
+            else p->user_pages = uint64_t(copied); // actual private leaves, not mutable parent statistic
         }
     }
-    if (!inherited) {
-        release(p);
+    if (inherited < 0) {
+        release(p); // inactive copied PTEs gone before mapping lease drop
         heap::free(start);
-        return kErrLimit;
+        return inherited;
     }
     p->cwd = vfs::cwd_retain();
     mem::copy(p->name, parent->name, sizeof(p->name));
@@ -727,8 +759,6 @@ int64_t fork_current(const SyscallFrame* f, uint64_t stack, bool vfork) {
     mem::copy(p->linux_actions, parent->linux_actions, sizeof(p->linux_actions));
     p->sig_entry = parent->sig_entry;
     p->linux_abi = parent->linux_abi;
-    p->brk_start = parent->brk_start;
-    p->brk_end = parent->brk_end;
     p->umask = parent->umask;
     mem::copy(p->exe, parent->exe, sizeof(p->exe));
     p->parent = parent->pid;
@@ -767,7 +797,8 @@ int64_t fork_current(const SyscallFrame* f, uint64_t stack, bool vfork) {
 
 int64_t exec_current(SyscallFrame* f, const char* path, const char* const* argv, uint32_t argc, const char* const* envp,
                      uint32_t envc) {
-    Process* p = current();
+    Process* p = mapping_current();
+    if (!p) return kErrBadArgument;
     {
         sync::ScopedLock guard(g_lock);
         if (p->threads > 1) return kErrBusy;  // other threads would have to be ended first: not supported yet
@@ -805,21 +836,16 @@ int64_t exec_current(SyscallFrame* f, const char* path, const char* const* argv,
         return kErrLimit;
     }
 
-    // The new address space is built aside; only when it is complete does the old one go.
-    uint64_t* old_pml4 = p->pml4;
-    uint64_t old_phys = p->pml4_phys, old_pages = p->user_pages, old_alloc = p->alloc_next;
-    uint64_t old_brk_start = p->brk_start, old_brk_end = p->brk_end;
-    uint64_t* fresh = vmm::space_create();
+    // Build the image in a genuinely unpublished scratch root. Loading can
+    // sleep/preempt; never expose new CR3 to the scheduler until commit.
+    void* storage = heap::alloc(sizeof(Process));
+    auto* candidate = storage ? new (storage) Process{} : nullptr;
+    if (candidate) candidate->pml4 = vmm::space_create();
     StartInfo start{p, 0, 0, 0, 0};
-    if (fresh) {
-        sync::ScopedLock guard(p->lock);
-        p->pml4 = fresh;
-        p->pml4_phys = pmm::virt_to_phys(fresh);
-        p->user_pages = 0;
-    }
-    bool loaded = fresh && load_image(p, image, elf, start) && load_interpreter(p, elf, start);
+    bool loaded = candidate && candidate->pml4 && load_image(candidate, image, elf, start) &&
+                  load_interpreter(candidate, elf, start);
     if (loaded && elf.linux_abi) {
-        loaded = build_linux_stack_from(p, path, *a, elf, start);
+        loaded = build_linux_stack_from(candidate, path, *a, elf, start);
     } else if (loaded) {  // a Nekotia program: its arguments as one string
         char args[512];
         uint64_t n = 0;
@@ -828,38 +854,61 @@ int64_t exec_current(SyscallFrame* f, const char* path, const char* const* argv,
             for (const char* c = argv[i]; *c && n + 1 < sizeof(args); ++c) args[n++] = *c;
         }
         args[n] = 0;
-        loaded = build_stack(p, base_name(path), args, start);
+        loaded = build_stack(candidate, base_name(path), args, start);
     }
     heap::free(a);
     heap::free(image);
     if (!loaded) {
-        sync::ScopedLock guard(p->lock);
-        p->pml4 = old_pml4, p->pml4_phys = old_phys, p->user_pages = old_pages;
-        p->alloc_next = old_alloc, p->brk_start = old_brk_start, p->brk_end = old_brk_end;
-        if (fresh) vmm::space_destroy(fresh);
-        return kErrNoMemory;
+        if (candidate) {
+            vmm::space_destroy(candidate->pml4);
+            candidate->~Process();
+            heap::free(candidate);
+        }
+        return kErrNoMemory; // old root, maps, FDs, identity and image unchanged
     }
-#if !NEKO_HOSTED
-    __asm__ volatile("mov %0, %%cr3" : : "r"(p->pml4_phys) : "memory");
-#endif
-    vmm::space_destroy(old_pml4);
 
-    // What does not survive exec: mappings, the memory bookkeeping, close-on-exec files, handlers.
-    vfs::File* to_close[kMaxFiles + kMaxMappings];
-    uint32_t closing = 0;
+    vfs::File* to_close[kMaxFiles];
+    vfs::File* old_mappings[kMaxMappings];
+    uint32_t closing = 0, mapping_count = 0;
     {
-        sync::ScopedLock guard(p->lock);
-        for (uint32_t i = 0; i < p->map_count; ++i) to_close[closing++] = p->maps[i].file;
-        p->map_count = 0;
-        p->hole_count = 0;
-        p->alloc_next = kUserAllocBase;
-        ++p->fd_image;  // only committed exec changes image identity
-        for (uint32_t i = 0; i < kMaxFiles; ++i) {
-            if (p->files[i] && (p->fd_flags[i] & sys::kFdCloexec))
-                to_close[closing++] = clear_slot(p, i);
-            p->dir_index[i] = 0;
+        sync::MutexGuard transaction(p->mapping_lock);
+        uint64_t* old_pml4;
+        {
+            sync::ScopedLock guard(p->lock);
+            old_pml4 = p->pml4;
+            p->pml4 = candidate->pml4;
+            p->pml4_phys = pmm::virt_to_phys(p->pml4);
+            p->user_pages = candidate->user_pages;
+            p->alloc_next = kUserAllocBase;
+            p->brk_start = candidate->brk_start;
+            p->brk_end = candidate->brk_end;
+            candidate->pml4 = nullptr;
+#if !NEKO_HOSTED
+            // Publication and CR3 switch on the same CPU with IF masked
+            // by the Process lock. Exec admits only a single live thread.
+            __asm__ volatile("mov %0, %%cr3" : : "r"(p->pml4_phys) : "memory");
+#endif
+        }
+        vmm::space_destroy(old_pml4); // inactive on all CPUs before owners drop
+        {
+            sync::ScopedLock guard(p->lock);
+            for (uint32_t i = 0; i < p->map_count; ++i) {
+                old_mappings[mapping_count++] = p->maps[i].file;
+                p->maps[i] = {};
+            }
+            p->map_count = 0;
+            p->hole_count = 0;
+            ++p->fd_image;  // image identity changes only on committed exec
+            for (uint32_t i = 0; i < kMaxFiles; ++i) {
+                if (p->files[i] && (p->fd_flags[i] & sys::kFdCloexec))
+                    to_close[closing++] = clear_slot(p, i);
+                p->dir_index[i] = 0;
+            }
         }
     }
+    candidate->~Process();
+    heap::free(candidate);
+    for (uint32_t i = 0; i < mapping_count; ++i) vfs::release_mapping(old_mappings[i]);
     for (uint32_t i = 0; i < closing; ++i) vfs::close(to_close[i]);
     for (uint32_t s = 0; s <= kMaxSignal; ++s) {
         if (p->sig_handlers[s] != 1) p->sig_handlers[s] = 0;  // handlers go, "ignore" stays
@@ -1899,11 +1948,11 @@ bool in_alloc_area(Process* p, uint64_t address, uint64_t length) {
            address + length <= p->alloc_next;
 }
 
-int64_t unmap_mapping(Process* p, uint64_t address);
+int64_t unmap_mapping(Process* p, uint64_t address, uint64_t length);
 
 int64_t sys_unmap(uint64_t address, uint64_t length) {
     Process* p = current();
-    if (address >= kUserMapBase && address < kUserMapLimit) return unmap_mapping(p, address);
+    if (address >= kUserMapBase && address < kUserMapLimit) return unmap_mapping(p, address, length);
     length = mem::align_up(length, kPage);
     {
         sync::ScopedLock guard(p->lock);
@@ -2012,71 +2061,126 @@ int64_t mkdir_op(const char* p) { return vfs::mkdir(p); }
 
 // ---- mmap: objects (shared memory, framebuffers) in the mapping area
 
-int64_t unmap_mapping(Process* p, uint64_t address) {
-    uint64_t size = 0;
+// Caller holds the mapping transaction and the actual File mapping ref.
+// Native checked TLB acknowledgement in space_unmap_range must complete
+// before releasing the owner. A missing/foreign-type invariant violation
+// cannot be treated as a successful release of backing.
+void clear_shared_pages(Process* p, uint64_t address, uint64_t pages) {
+    if (!pages) return;
+    auto check_foreign = [](uint64_t frame, void*) {
+        if (!(frame & 1)) panic("proc: non-Shared page in device mapping transaction");
+    };
+    if (vmm::space_unmap_range(p->pml4, address, pages, check_foreign, nullptr) != pages)
+        panic("proc: incomplete Shared mapping teardown");
+}
+
+int64_t unmap_mapping(Process* p, uint64_t address, uint64_t length) {
+    if (!p || p != mapping_current()) return kErrBadArgument;
     vfs::File* file = nullptr;
     {
-        sync::ScopedLock guard(p->lock);
-        for (uint32_t i = 0; i < p->map_count; ++i) {
-            if (p->maps[i].start != address) continue;
-            size = p->maps[i].size;
-            file = p->maps[i].file;
-            for (uint32_t j = i + 1; j < p->map_count; ++j) p->maps[j - 1] = p->maps[j];
-            --p->map_count;
-            break;
+        sync::MutexGuard transaction(p->mapping_lock);
+        uint32_t slot;
+        uint64_t size;
+        {
+            sync::ScopedLock guard(p->lock);
+            for (slot = 0; slot < p->map_count; ++slot) if (p->maps[slot].start == address) break;
+            if (slot == p->map_count) return kErrBadArgument; // whole mapping, by start
+            file = p->maps[slot].file;
+            size = p->maps[slot].size;
+            // Native Device.Unmap(address) passes 0 for the whole mapping.
+            // A supplied byte length must cover exactly the original
+            // rounded extent; partial Shared unmap is not implemented.
+            if (length && (length > kUserMapLimit - kUserMapBase || mem::align_up(length, kPage) != size))
+                return kErrBadArgument;
+        }
+        if (!vfs::mapping_active(file) || !size || (size & (kPage - 1)))
+            panic("proc: Shared mapping lost its backing owner");
+        // Keep both committed map record and its File lease until PTEs
+        // no longer exist on any CPU. Fork/new map cannot interleave.
+        clear_shared_pages(p, address, size / kPage);
+        {
+            sync::ScopedLock guard(p->lock);
+            if (slot >= p->map_count || p->maps[slot].start != address || p->maps[slot].file != file)
+                panic("proc: mapping record changed inside transaction");
+            for (uint32_t j = slot + 1; j < p->map_count; ++j) p->maps[j-1] = p->maps[j];
+            p->maps[--p->map_count] = {};
         }
     }
-    if (!file) return kErrBadArgument;  // only whole mappings, by their start address
-    vmm::space_unmap_range(p->pml4, address, size / kPage, nullptr, nullptr);  // frames stay the object's
-    vfs::close(file);
+    vfs::release_mapping(file); // callbacks outside both mapping and proc locks
     return 0;
 }
 
-int64_t sys_mmap(uint64_t fd, uint64_t length, uint64_t flags) {
-    Process* p = current();
-    if (length == 0 || length > kUserMapLimit - kUserMapBase || (flags & ~1ull)) return kErrBadArgument;
-    bool write = flags & 1;
-    vfs::File* f = take(fd);
-    if (!f) return kErrBadFd;
-    if (write && !(vfs::flags(f) & vfs::kWrite)) {
-        vfs::close(f);
-        return kErrAccess;
-    }
-    uint64_t size = mem::align_up(length, kPage);
-    uint64_t at = 0;
+int64_t map_held_file(vfs::File* source, uint64_t length, uint64_t flags) {
+    Process* p = mapping_current();
+    if (!p || length == 0 || length > kUserMapLimit - kUserMapBase || (flags & ~1ull)) return kErrBadArgument;
+    if (!source) return kErrBadFd;
+    const bool write = flags & 1;
+    // Native x86 Shared mappings are readable; never turn a write-only FD
+    // into read access or a read-only FD into a writable PTE.
+    const uint32_t required = vfs::kRead | (write ? vfs::kWrite : 0);
+    if ((vfs::flags(source) & required) != required) return kErrAccess;
+    const uint64_t size = mem::align_up(length, kPage);
+    vfs::File* file = nullptr;
+    int64_t result = vfs::retain_mapping(source, file);
+    if (result < 0) return result;
     {
-        // First gap that fits (the table is sorted by address); the entry reserves the range at once.
-        sync::ScopedLock guard(p->lock);
+        sync::MutexGuard transaction(p->mapping_lock);
         uint32_t slot = 0;
-        uint64_t cursor = kUserMapBase;
-        for (; slot < p->map_count; ++slot) {
-            if (p->maps[slot].start - cursor >= size) break;
-            cursor = p->maps[slot].start + p->maps[slot].size + kPage;  // a guard page between mappings
+        uint64_t at = 0;
+        {
+            // Reserve the gap by serialization (not a partially published
+            // map record); the source's held owner spans all device calls.
+            sync::ScopedLock guard(p->lock);
+            uint64_t cursor = kUserMapBase, previous_end = kUserMapBase;
+            for (; slot < p->map_count; ++slot) {
+                const auto& m = p->maps[slot];
+                if (m.start < previous_end || m.start >= kUserMapLimit || !m.size ||
+                    (m.start & (kPage - 1)) || (m.size & (kPage - 1)) ||
+                    m.size > kUserMapLimit - m.start) panic("proc: invalid Shared map order");
+                // The following committed mapping also needs its guard page
+                // when reusing an interior gap; don't underflow on adjacency.
+                if (m.start >= cursor && size + kPage <= m.start - cursor) break;
+                previous_end = m.start + m.size;
+                cursor = previous_end + kPage;
+            }
+            if (p->map_count == kMaxMappings) result = kErrLimit;
+            else if (cursor >= kUserMapLimit || size > kUserMapLimit - cursor) result = kErrNoMemory;
+            else at = cursor;
         }
-        if (p->map_count == kMaxMappings || cursor + size > kUserMapLimit) {
-            vfs::close(f);
-            return p->map_count == kMaxMappings ? kErrLimit : kErrNoMemory;
+        if (!result) {
+            uint64_t mapped = 0;
+            for (uint64_t off = 0; off < size; off += kPage) {
+                uint64_t phys = 0;
+                bool wc = false;
+                const int64_t e = vfs::map(file, off, phys, wc); // no proc spin lock held
+                if (e != 0) { result = e < 0 ? e : kErrIo; break; }
+                vmm::PageFlags pf = vmm::PageFlags::Shared | (write ? vmm::PageFlags::Write : vmm::PageFlags::None) |
+                                    (wc ? vmm::PageFlags::WriteCombining : vmm::PageFlags::None);
+                if (!vmm::space_map(p->pml4, at + off, phys, pf)) { result = kErrNoMemory; break; }
+                ++mapped;
+            }
+            if (result < 0) {
+                clear_shared_pages(p, at, mapped); // actual installed prefix, never clear somebody else's PTE
+            } else {
+                sync::ScopedLock guard(p->lock);
+                if (mapped != size / kPage || p->map_count == kMaxMappings || slot > p->map_count)
+                    panic("proc: incomplete Shared map publication");
+                for (uint32_t j = p->map_count; j > slot; --j) p->maps[j] = p->maps[j - 1];
+                p->maps[slot] = {at, size, file};
+                ++p->map_count;
+                file = nullptr; // transfer the dedicated mapping lease+File to the committed record
+                result = int64_t(at);
+            }
         }
-        for (uint32_t j = p->map_count; j > slot; --j) p->maps[j] = p->maps[j - 1];
-        p->maps[slot] = {cursor, size, f};
-        ++p->map_count;
-        at = cursor;
     }
-    int64_t e = 0;
-    for (uint64_t off = 0; off < size && e == 0; off += kPage) {
-        uint64_t phys = 0;
-        bool wc = false;
-        e = vfs::map(f, off, phys, wc);
-        if (e < 0) break;
-        vmm::PageFlags pf = vmm::PageFlags::Shared | (write ? vmm::PageFlags::Write : vmm::PageFlags::None) |
-                            (wc ? vmm::PageFlags::WriteCombining : vmm::PageFlags::None);
-        if (!vmm::space_map(p->pml4, at + off, phys, pf)) e = kErrNoMemory;
-    }
-    if (e < 0) {
-        unmap_mapping(p, at);  // what got mapped, and the file
-        return e;
-    }
-    return int64_t(at);
+    if (file) vfs::release_mapping(file); // all partial PTEs already cleared and acknowledged
+    return result;
+}
+
+int64_t sys_mmap(uint64_t fd, uint64_t length, uint64_t flags) {
+    if (!length || length > kUserMapLimit - kUserMapBase || (flags & ~1ull)) return kErrBadArgument;
+    FdRef source;
+    return fd_acquire(fd, source) ? map_held_file(source.file, length, flags) : kErrBadFd;
 }
 
 // ---- poll, ioctl

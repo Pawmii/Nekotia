@@ -141,13 +141,28 @@ uint32_t flags(File* f);
 File* open_object(const char* name, const DeviceOps* ops, void* context, uint32_t flags);
 void* object_context(File* f, const DeviceOps* ops);  // its context when f is such an object, else nullptr
 
+// A user mapping has its own checked File reference plus a mapping lease.
+// Caller holds a live source ref. Successful retain returns the dedicated
+// mapping ref (not an FD); release only AFTER all corresponding PTEs and
+// checked TLB aliases are gone, or their inactive space is destroyed.
+// This is backing lifetime, not permission or a device DMA mapping grant.
+int64_t retain_mapping(File* source, File*& held);
+void release_mapping(File* held);
+bool mapping_active(const File* held); // factual positive count, caller already owns a ref
+// Exclusive resize gate: only the exact native anonymous memfd implementation
+// uses it for shrink. Cannot succeed with an in-flight, mapped or inherited
+// lease. A mapping retain cannot succeed during this exclusive gate. Caller
+// retains File until end; not authorization for general movable device backing.
+bool begin_unmapped_resize(File* held);
+void end_unmapped_resize(File* held);
+
 // ---- readiness
 uint32_t poll(File* f, uint32_t wanted);  // kPollIn | kPollOut | kPollHup now ready on f (wanted ∪ kPollHup)
 // Waits until any of `count` files is ready for what `wanted[i]` asks; ready[i] gets the bits. Returns how
 // many are ready, 0 after `timeout_ms` (~0 = wait for ever, 0 = just look) or kErrInterrupted.
 int64_t poll_wait(File* const* files, const uint32_t* wanted, uint32_t* ready, uint32_t count, uint64_t timeout_ms);
 void notify();  // something may have become ready: wake every poll_wait (callable from IRQ handlers)
-int64_t map(File* f, uint64_t offset, uint64_t& phys, bool& write_combining);  // for mmap
+int64_t map(File* f, uint64_t offset, uint64_t& phys, bool& write_combining);  // caller holds mapping lease
 int64_t control(File* f, uint64_t request, uint64_t arg);                       // for ioctl
 
 // ---- names

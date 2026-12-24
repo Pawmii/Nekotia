@@ -11,6 +11,7 @@
 #include <neko/sched.hpp>
 #include <neko/smp.hpp>
 #include <neko/user_pin.hpp>
+#include <neko/vfs.hpp>
 #include "../../core/user_pin_internal.hpp"
 
 extern "C" char __kernel_start[], __text_start[], __text_end[], __rodata_start[], __rodata_end[];
@@ -580,33 +581,54 @@ void space_destroy(uint64_t* pml4) {
     --g_table_pages;
 }
 
-int64_t space_copy(uint64_t* from, uint64_t* to) {
-    if (!from || !to || from == to) return -1;
+int64_t space_copy(uint64_t* from, uint64_t* to, const proc::SharedMapping* maps, uint32_t count) {
+    if (!from || !to || from == to || from == g_pml4 || to == g_pml4 ||
+        count > proc::kMaxMappings || (count && !maps)) return proc::kErrBadArgument;
+    // The caller holds the source mapping transaction and has already
+    // retained a real mapping/File lease for each child's complete span.
+    // Never blindly copy foreign frames based on a software PTE bit alone.
+    uint64_t previous_end = proc::kUserMapBase;
+    uint64_t shared_seen[proc::kMaxMappings]{};
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& m = maps[i];
+        if (m.start < previous_end || m.start >= proc::kUserMapLimit || (m.start & (kPage - 1)) ||
+            !m.size || (m.size & (kPage - 1)) || m.size > proc::kUserMapLimit - m.start ||
+            !vfs::mapping_active(m.file)) return proc::kErrIo;
+        previous_end = m.start + m.size;
+    }
     // The source process is current and cannot destroy its address space
-    // during fork; unmap does not reclaim intermediate page tables. Read
-    // each table pointer under the VMM lock, and hold that lock across each
-    // leaf lookup + copy. This prevents copying a freed/reused user frame.
+    // during fork; unmap does not reclaim intermediate tables. Keep the
+    // per-leaf VMM lock during ordinary private frame lookup + copy.
     int64_t copied = 0;
     for (int i = 0; i < 256; ++i) {
         uint64_t* pdpt;
         {
             sync::ScopedLock guard(g_vm_lock);
-            if (!(from[i] & kPresent)) continue;
-            pdpt = table(from[i]);
+            uint64_t e = from[i];
+            if (!(e & kPresent)) continue;
+            if ((e & (kUser | kWritable)) != (kUser | kWritable) || (e & (kHuge | kNoExecute)))
+                        return proc::kErrIo;
+            pdpt = table(e);
         }
         for (int j = 0; j < 512; ++j) {
             uint64_t* pd;
             {
                 sync::ScopedLock guard(g_vm_lock);
-                if (!(pdpt[j] & kPresent)) continue;
-                pd = table(pdpt[j]);
+                uint64_t e = pdpt[j];
+                if (!(e & kPresent)) continue;
+                if ((e & (kUser | kWritable)) != (kUser | kWritable) || (e & (kHuge | kNoExecute)))
+                        return proc::kErrIo;
+                pd = table(e);
             }
             for (int k = 0; k < 512; ++k) {
                 uint64_t* pt;
                 {
                     sync::ScopedLock guard(g_vm_lock);
-                    if (!(pd[k] & kPresent)) continue;
-                    pt = table(pd[k]);
+                    uint64_t e = pd[k];
+                    if (!(e & kPresent)) continue;
+                    if ((e & (kUser | kWritable)) != (kUser | kWritable) || (e & (kHuge | kNoExecute)))
+                        return proc::kErrIo;
+                    pt = table(e);
                 }
                 for (int l = 0; l < 512; ++l) {
                     sync::ScopedLock guard(g_vm_lock);
@@ -614,27 +636,44 @@ int64_t space_copy(uint64_t* from, uint64_t* to) {
                     if (!(e & kPresent)) continue;
                     uint64_t virt = (uint64_t(i) << 39) | (uint64_t(j) << 30) | (uint64_t(k) << 21) | (uint64_t(l) << 12);
                     uint64_t phys = e & kAddress;
-                    if (!(e & kForeign)) {
-                        // Fork copies the source page; it does not inherit
-                        // any lease or the original frame's ownership tag.
-                        if (!pmm::user_backing::mapped(phys)) return -1;
+                    const bool foreign = (e & kForeign) != 0;
+                    if (foreign) {
+                        if (!(e & kUser) || (e & kGlobal) || (g_nx && !(e & kNoExecute)) ||
+                            pmm::user_backing::tagged(phys)) return proc::kErrIo;
+                        uint32_t mapped = 0;
+                        for (; mapped < count; ++mapped) {
+                            const auto& m = maps[mapped];
+                            if (virt >= m.start && virt - m.start < m.size) break;
+                        }
+                        if (mapped == count || ++shared_seen[mapped] > maps[mapped].size / kPage)
+                            return proc::kErrIo;
+                        const uint32_t rights = vfs::flags(maps[mapped].file);
+                        if (!(rights & vfs::kRead) || ((e & kWritable) && !(rights & vfs::kWrite)))
+                            return proc::kErrIo;
+                    } else {
+                        // The disjoint device mapping area must not contain
+                        // an unaccounted private PTE in a Shared owner span.
+                        if (virt >= proc::kUserMapBase && virt < proc::kUserMapLimit) return proc::kErrIo;
+                        if (!pmm::user_backing::mapped(phys)) return proc::kErrIo;
+                        // Fork copies private backing; never inherits user pin leases.
                         void* page = pmm::user_backing::allocate();
-                        if (!page) return -1;
+                        if (!page) return proc::kErrNoMemory;
                         mem::copy(page, pmm::phys_to_virt(phys), kPage);
                         phys = pmm::virt_to_phys(page);
                     }
                     uint64_t* dst = entry_in(to, virt, 0, true, true);
-                    if (!dst || (*dst & kPresent) ||
-                        (!(e & kForeign) && !pmm::user_backing::adopt(phys))) {
-                        if (!(e & kForeign)) pmm::free_page(pmm::phys_to_virt(phys));
-                        return -1;
+                    if (!dst || (*dst & kPresent) || (!foreign && !pmm::user_backing::adopt(phys))) {
+                        if (!foreign) pmm::free_page(pmm::phys_to_virt(phys));
+                        return dst ? proc::kErrIo : proc::kErrNoMemory;
                     }
                     *dst = phys | (e & ~kAddress);
-                    if (!(e & kForeign)) ++copied;
+                    if (!foreign) ++copied;
                 }
             }
         }
     }
+    for (uint32_t i = 0; i < count; ++i)
+        if (shared_seen[i] != maps[i].size / kPage) return proc::kErrIo;
     return copied;
 }
 

@@ -385,18 +385,31 @@ bool memfd_truncate(uint64_t fd, uint64_t size, int64_t& result) {
         return true;
     }
     sync::ScopedLock guard(m->lock);
-    uint64_t pages = (size + kPage - 1) / kPage;
-    if (!grow_table(m, pages)) {
-        result = kErrNoMemory;
-        return true;
-    }
-    for (uint64_t i = pages; i < m->capacity; ++i)  // shrinking: the pages past the end go (mappings keep theirs? no:
-        if (m->frames[i]) {                          // like Linux, touching them afterwards is the program's bug)
-            pmm::free_page(m->frames[i]);
-            m->frames[i] = nullptr;
+    const uint64_t pages = (size + kPage - 1) / kPage;
+    if (size == m->size) { result = 0; return true; }
+    if (size < m->size) {
+        // Native Shared PTEs cannot yet implement Linux SIGBUS/revocation
+        // after shrink. Refuse shrink while any actual File alias has a
+        // mapping lease (including in-flight maps and inherited children).
+        // The exclusive gate competes atomically with map/clone retain;
+        // no observed count race may return a live frame to PMM.
+        if (!vfs::begin_unmapped_resize(held.file)) { result = kErrBusy; return true; }
+        for (uint64_t i = pages; i < m->capacity; ++i) {
+            if (m->frames[i]) {
+                pmm::free_page(m->frames[i]);
+                m->frames[i] = nullptr;
+            }
         }
-    if (size % kPage && m->frames[size / kPage]) mem::set(static_cast<uint8_t*>(m->frames[size / kPage]) + size % kPage, 0, kPage - size % kPage);
-    m->size = size;
+        if (size % kPage && m->frames[size / kPage])
+            mem::set(static_cast<uint8_t*>(m->frames[size / kPage]) + size % kPage, 0, kPage - size % kPage);
+        m->size = size;
+        vfs::end_unmapped_resize(held.file);
+    } else {
+        // Growth preserves all existing page backing; enlarging the sparse
+        // pointer table never invalidates a committed Shared PTE.
+        if (!grow_table(m, pages)) { result = kErrNoMemory; return true; }
+        m->size = size;
+    }
     result = 0;
     return true;
 }
