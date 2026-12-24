@@ -107,13 +107,14 @@ static void large_readonly_mapping(void) {
     if (!made) { unlink(name); return; }
     fd = open(name,O_RDONLY);
     if (fd < 0) { check(0,"large read-only file reopened"); unlink(name); return; }
+    check(lseek(fd,37,SEEK_SET) == 37,"select nonzero original offset before mapping");
     size_t rounded = (length+4095) & ~(size_t)4095;
     unsigned char *m = mmap(NULL,rounded,PROT_READ,MAP_PRIVATE,fd,(off_t)prefix);
     int filled = m != MAP_FAILED && !memcmp(m+chunk-2,"ABCD",4) &&
         !memcmp(m+length-3,"END",3) && !m[length] && !m[rounded-1];
     check(filled,"read-only file mapping: nonzero offset, bytes after 1 MiB, zero-filled final page");
     if (m != MAP_FAILED) {
-        check(pread(fd,m+chunk,1,0) == -1 && errno == EFAULT && lseek(fd,0,SEEK_CUR) == 0,
+        check(pread(fd,m+chunk,1,0) == -1 && errno == EFAULT && lseek(fd,0,SEEK_CUR) == 37,
               "large file mapping retains read-only permissions and does not move the shared file offset");
         munmap(m,rounded);
     }

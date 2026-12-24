@@ -106,6 +106,9 @@ int64_t unpack_tar(const char* directory, const void* data, uint64_t size);
 int64_t open(const char* path, uint32_t flags, File*& out);
 inline int64_t open(const uint8_t* path, uint32_t flags, File*& out) { return open(reinterpret_cast<const char*>(path), flags, out); }
 int64_t read(File* f, void* buffer, uint64_t length);         // bytes read, 0 at the end
+// Positioned read of a regular file: caller holds a File reference, shared descriptor offset is untouched.
+// Devices/directories deliberately do not enter this path.
+int64_t read_at(File* f, uint64_t offset, void* buffer, uint64_t length);
 int64_t write(File* f, const void* buffer, uint64_t length);  // bytes written
 int64_t seek(File* f, int64_t offset, int32_t whence);        // new offset
 int64_t truncate(File* f, uint64_t size);

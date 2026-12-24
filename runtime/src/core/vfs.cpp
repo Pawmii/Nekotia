@@ -726,6 +726,21 @@ int64_t read(File* f, void* buffer, uint64_t length) {
     return int64_t(count);
 }
 
+int64_t read_at(File* f, uint64_t offset, void* buffer, uint64_t length) {
+    if (!f) return kErrBadFd;
+    if (!(f->flags & kRead)) return kErrAccess;
+    Node* n = f->node;
+    if (n->type != Type::File) return kErrNotSupported;
+    if (!length) return 0;
+    if (!buffer || offset > ~uint64_t(0) - length || length > uint64_t(INT64_MAX)) return kErrBadArgument;
+    if (n->fs_ops) return n->fs_ops->read(n->fs, n, offset, buffer, length);
+    Locked guard;
+    if (offset >= n->size) return 0;
+    uint64_t count = n->size - offset < length ? n->size - offset : length;
+    mem::copy(buffer, n->data + offset, count);
+    return int64_t(count);
+}
+
 int64_t write(File* f, const void* buffer, uint64_t length) {
     if (!f) return kErrBadFd;
     if (!(f->flags & kWrite)) return kErrAccess;

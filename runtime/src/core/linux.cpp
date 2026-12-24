@@ -668,26 +668,54 @@ int64_t do_brk(uint64_t want) {
     return int64_t(want);
 }
 
+// The descriptor may be closed or rebound by another thread while mmap is filling pages.
+struct MappingInput {
+    vfs::File* file = nullptr;
+    ~MappingInput() { if (file) vfs::close(file); }
+};
+
+int64_t copy_mapped_file(vfs::File* file, uint64_t at, uint64_t offset, uint64_t length) {
+    constexpr uint64_t max_chunk = 16 * 1024;
+    uint64_t chunk = length < max_chunk ? length : max_chunk;
+    void* bounce = heap::alloc(chunk);
+    if (!bounce) return -ENOMEM;
+    int64_t error = 0;
+    for (uint64_t done = 0; done < length;) {
+        uint64_t request = length - done < chunk ? length - done : chunk;
+        int64_t n = vfs::read_at(file, offset + done, bounce, request);
+        if (n < 0) { error = ret(n); break; }
+        if (n == 0) break; // true EOF; final partial page stays zero-filled
+        if (uint64_t(n) > request) { error = -EIO; break; }
+        void* dst = reinterpret_cast<void*>(at + done);
+        if (!check_write(dst, uint64_t(n)) || !copy_to_user(dst, bounce, uint64_t(n))) {
+            error = -EFAULT; break;
+        }
+        done += uint64_t(n); // a positive short read is progress, not EOF
+    }
+    heap::free(bounce);
+    return error;
+}
+
 int64_t do_mmap(uint64_t addr, uint64_t length, uint64_t prot, uint64_t flags, int64_t fd, uint64_t offset) {
     if (length == 0 || (offset & (pmm::kPageSize - 1))) return -EINVAL;
-    if (length > kUserAllocLimit - kUserAllocBase) return -ENOMEM;
+    if (length > ~uint64_t(0) - (pmm::kPageSize - 1)) return -ENOMEM;
     uint64_t size = mem::align_up(length, pmm::kPageSize);
     bool anonymous = flags & 0x20, fixed = flags & 0x10;
+    MappingInput input;
     if (!anonymous) {
-        if (offset > uint64_t(INT64_MAX) - length) return -EINVAL;
-        vfs::File* f = take(uint64_t(fd));
-        if (!f) return -EBADF;
+        input.file = take(uint64_t(fd));
+        if (!input.file) return -EBADF;
         vfs::Stat st{};
-        int64_t status = vfs::fstat(f, st);
-        bool readable = vfs::flags(f) & vfs::kRead;
-        vfs::close(f);
+        int64_t status = vfs::fstat(input.file, st);
         if (status < 0) return ret(status);
-        if (st.type == vfs::Type::Device) { // reject unsupported device requests before touching any reserved pages
+        if (st.type == vfs::Type::Device) { // no positioned file access or regular-file size limit for devices
             if (fixed || offset) return -EINVAL;
             return ret(sys::sys_mmap(uint64_t(fd), length, (prot & 2) ? 1 : 0));
         }
-        if (st.type != vfs::Type::File || !readable) return -EACCES;
+        if (st.type != vfs::Type::File || !(vfs::flags(input.file) & vfs::kRead)) return -EACCES;
+        if (length > uint64_t(INT64_MAX) || offset > uint64_t(INT64_MAX) - length) return -EINVAL;
     }
+    if (size > kUserAllocLimit - kUserAllocBase) return -ENOMEM;
     if (fixed) {
         // Only inside memory the program has reserved. Fill non-executable, apply final rights below.
         uint64_t end = self()->alloc_next;
@@ -708,19 +736,8 @@ int64_t do_mmap(uint64_t addr, uint64_t length, uint64_t prot, uint64_t flags, i
         if (r < 0) return -ENOMEM;
         at = uint64_t(r);
     }
-    int64_t error = 0;
-    if (!anonymous) {
-        // The bounce-buffer syscall deliberately caps a read at 1 MiB. A positive short read
-        // is progress, not EOF: otherwise the rest of a large executable mapping contains zeros.
-        uint64_t copied = 0;
-        while (copied < length) {
-            int64_t n = do_pread(uint64_t(fd), at + copied, length - copied, int64_t(offset + copied), false);
-            if (n < 0) { error = n; break; }
-            if (n == 0) break; // genuine EOF, last partial page remains zero-filled
-            if (uint64_t(n) > length - copied) { error = -EIO; break; }
-            copied += uint64_t(n);
-        }
-    }
+    // One retained file, explicit offsets: dup/close/read on the original fd cannot redirect the fill.
+    int64_t error = input.file ? copy_mapped_file(input.file, at, offset, length) : 0;
     if (!error && (!(prot & 2) || (prot & 4) || fixed))
         error = ret(sys::sys_protect(at, size, (prot & 2 ? 1 : 0) | (prot & 4 ? 2 : 0)));
     if (error < 0) {
