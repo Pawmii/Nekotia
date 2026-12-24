@@ -7,6 +7,7 @@
 
 #include "arch.hpp"
 #include "deadline_timer_internal.hpp"
+#include "device_mmio_internal.hpp"
 #include <neko/deadline_timer.hpp>
 
 #include <neko/block.hpp>
@@ -92,6 +93,11 @@ void init_physical_memory() {
     neko::pmm::init(hhdm);
 
     auto* map = memmap_request.response;
+#if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
+    // The complete Limine inventory is lost when reclaiming bootloader
+    // storage; retain an immutable bounded copy for the dedicated fixture.
+    neko::device_mmio::capture_boot_inventory(map);
+#endif
     g_info.MemoryMapEntries = map->entry_count;
 
     for (uint64_t i = 0; i < map->entry_count; ++i) {
@@ -290,6 +296,10 @@ uint64_t g_kernel_stack_top = 0;
     neko::sched::init(g_kernel_stack_top, kKernelStackSize);
     init_framebuffer();
     init_strings();
+#if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
+    if (boot_token("test") && boot_token("owned-mmio-test"))
+        neko::device_mmio::enable_fixture_profile();
+#endif
     neko::log::configure(g_cmdline);
     g_info.Hosted = false;
 

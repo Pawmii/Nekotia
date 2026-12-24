@@ -2,6 +2,7 @@
 // bridges, BAR decoding with size probing, and configuration-space helpers for drivers.
 #include <neko/pci.hpp>
 #include <neko/runtime.hpp>
+#include "device_mmio_internal.hpp"
 
 namespace neko::pci {
 namespace {
@@ -19,6 +20,13 @@ uint16_t g_config_sizes[kMaxDevices];
 uint32_t g_count = 0;
 bool g_scanned_buses[256];
 bool g_ecam_inventory_valid=true, g_inventory_valid=false;
+#if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
+// Dedicated test-only evidence of the reachable enumeration *before* the
+// conservative ordinary completeness gate rejects uncovered MCFG buses.
+// Remember each restored raw BAR to catch a later legacy reassignment.
+bool g_fixture_reachable_valid = false;
+uint32_t g_fixture_boot_bars[kMaxDevices][6]{};
+#endif
 sync::SpinLock g_legacy_lock;  // 0xCF8 address + 0xCFC data must not interleave
 struct Reservation {
     const void* owner;
@@ -220,6 +228,14 @@ void scan_function(uint16_t seg, uint8_t bus, uint8_t dev, uint8_t fn) {
         d.irq_pin = uint8_t(irq >> 8);
         g_config_sizes[g_count - 1] = detect_config_size(d);
         probe_bars(d);
+#if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
+        if (device_mmio::fixture_profile_authorized()) {
+            uint32_t bars = type == 0 ? 6 : type == 1 ? 2 : 0;
+            for (uint32_t bar = 0; bar < bars; ++bar)
+                g_fixture_boot_bars[g_count - 1][bar] =
+                    inventory_read32(seg, bus, dev, fn, uint16_t(0x10 + bar * 4));
+        }
+#endif
     } else g_inventory_valid=false; // device table truncated
 
     if (type == 1) {  // PCI-to-PCI bridge: its secondary bus
@@ -272,6 +288,9 @@ void init() {
     } else {
         scan_bus(0, 0);
     }
+#if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
+    g_fixture_reachable_valid = device_mmio::fixture_profile_authorized() && g_inventory_valid;
+#endif
     // Only segment zero is enumerated. An advertised second segment or an
     // undiscovered aperture root means absence cannot be established.
     for (uint32_t i=0;i<g_ecam_count;++i) {
@@ -664,5 +683,89 @@ void* map_bar(uint32_t index, uint32_t bar) {
     if (!d || bar >= 6 || (d->bar_flags[bar] & kBarIo) || d->bar_address[bar] == 0) return nullptr;
     return vmm::map_mmio(d->bar_address[bar], d->bar_size[bar]);
 }
+
+#if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
+bool fixture_verify_pci_inventory() {
+    if (!device_mmio::fixture_profile_authorized() || !g_fixture_reachable_valid ||
+        !g_ecam_count || !g_count) return false;
+    // Recheck each actual enumerated function and any bridge's declared
+    // secondary/subordinate bus extent. Never rescan with BAR probing.
+    for (uint32_t i = 0; i < g_count; ++i) {
+        const auto& d = g_devices[i];
+        uint32_t cls, header;
+        if (d.segment || config_read(i, 8, 4, cls) != ConfigResult::Ok ||
+            config_read(i, 0xc, 4, header) != ConfigResult::Ok ||
+            cls != ((uint32_t(d.class_code) << 24) | (uint32_t(d.subclass) << 16) |
+                    (uint32_t(d.prog_if) << 8) | d.revision) ||
+            ((header >> 16) & 0x7f) != d.header_type || d.header_type > 1) return false;
+        if (d.header_type == 1) {
+            uint32_t buses;
+            if (config_read(i, 0x18, 4, buses) != ConfigResult::Ok) return false;
+            uint8_t primary = uint8_t(buses), secondary = uint8_t(buses >> 8),
+                    subordinate = uint8_t(buses >> 16);
+            const Ecam* aperture = ecam_for(d.segment, secondary);
+            if (primary != d.bus || !secondary || secondary == d.bus ||
+                subordinate < secondary || !aperture || subordinate > aperture->end_bus ||
+                !g_scanned_buses[secondary]) return false;
+        }
+        uint32_t bars = d.header_type == 0 ? 6 : 2;
+        for (uint32_t bar = 0; bar < bars; ++bar) {
+            uint32_t live;
+            if (config_read(i, 0x10 + bar * 4, 4, live) != ConfigResult::Ok ||
+                live != g_fixture_boot_bars[i][bar]) return false;
+            // No unknown nonzero decoded address. The upper half of a
+            // real 64-bit BAR is not a separate resource.
+            if (bar && (d.bar_flags[bar - 1] & kBar64)) continue;
+            if (!d.bar_size[bar] && (live & ((live & 1) ? ~3u : ~15u))) return false;
+        }
+        // Expansion ROM size is not tracked by the ordinary BAR inventory.
+        // Refuse an enabled ROM rather than guessing its decode span.
+        uint32_t rom;
+        if (config_read(i, d.header_type == 0 ? 0x30 : 0x38, 4, rom) != ConfigResult::Ok ||
+            (rom & 1)) return false;
+    }
+    // The ordinary global completeness bit is NOT changed. In this fixed
+    // TCG test only, verify no unknown function zero lies on any advertised
+    // uncovered bus. A live function or transport error fails closed; no
+    // probing/writing anything on such a bus. The central fixture includes
+    // no physical passthrough, hotplug or unconventional ARI topology.
+    for (uint32_t i = 0; i < g_ecam_count; ++i) {
+        const auto& e = g_ecam[i];
+        if (e.segment) return false;
+        for (unsigned bus = e.start_bus; bus <= e.end_bus; ++bus) {
+            if (g_scanned_buses[bus]) continue;
+            for (uint8_t dev = 0; dev < 32; ++dev) {
+                uint32_t id;
+                if (!raw_read(0, uint8_t(bus), dev, 0, 0, 4, id) || id != 0xffffffffu)
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool fixture_bar_fact(uint32_t index, FixtureBarFact& out) {
+    if (!device_mmio::fixture_profile_authorized()) return false;
+    // This is a factual lookup, not a mapping or reservation capability.
+    sync::ScopedLock guard(g_reservation_lock);
+    const auto* d = dev_at(index);
+    if (!d || d->segment != 0 || d->header_type != 0 ||
+        d->vendor_id != 0x1b36 || d->device_id != 0x0005 ||
+        d->class_code != 0xff || d->subclass != 0 || d->prog_if != 0 || d->revision != 0 ||
+        d->irq_pin || d->bar_flags[0] || d->bar_size[0] != pmm::kPageSize ||
+        !d->bar_address[0] || (d->bar_address[0] & (pmm::kPageSize - 1))) return false;
+    uint32_t cls, header, command;
+    if (config_read(index, 8, 4, cls) != ConfigResult::Ok || cls != 0xff000000u ||
+        config_read(index, 0xc, 4, header) != ConfigResult::Ok || ((header >> 16) & 0x7f) != 0 ||
+        config_read(index, 4, 2, command) != ConfigResult::Ok) return false;
+    display::ApertureSpan spans[6]{};
+    uint32_t span_count = 0;
+    // Re-use actual live BAR/ECAM/all-known-aperture overlap checks. Only
+    // the one documented 4KiB MMIO BAR is used; other BARs are not mapped.
+    if (aperture_spans(index, spans, span_count) != R::Reserved) return false;
+    out = {index, command, d->bar_address[0], d->bar_size[0]};
+    return true;
+}
+#endif
 
 }  // namespace neko::pci
