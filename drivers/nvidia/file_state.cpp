@@ -6,6 +6,7 @@
 #include <neko/firmware_boot.hpp>
 #include "bridge.h"
 #include "file_state.h"
+#include "process_os.h"
 
 using namespace neko;
 namespace {
@@ -13,6 +14,8 @@ constexpr char path[] = "/dev/nvidiactl";
 constexpr uint32_t kMaxCount = 0x7fffffffu;
 struct ControlState {
     uint32_t accepted;
+    sync::SpinLock pid_lock;
+    void* retained_pid;
 };
 uint64_t live_states;
 
@@ -24,7 +27,11 @@ int64_t open_control(void*, uint32_t, void*& state) {
 }
 
 void close_control(void* context, uint32_t) {
-    heap::free(context);
+    auto* s = static_cast<ControlState*>(context);
+    // Last VFS reference: no racing control operation can still use this
+    // token. Release it even if a process exited without explicit put.
+    neko_nv_pid_token_put(s->retained_pid);
+    heap::free(s);
     __atomic_sub_fetch(&live_states, 1ull, __ATOMIC_RELAXED);
 }
 
@@ -105,4 +112,50 @@ extern "C" int64_t neko_nv_ctl_checks(int64_t fd) {
     uint32_t count = __atomic_load_n(&s->accepted, __ATOMIC_RELAXED);
     vfs::close(file);
     return count;
+}
+
+extern "C" int64_t neko_nv_ctl_pid_ref(int64_t fd, uint32_t command) {
+    if (command > 2) return proc::kErrBadArgument;
+    vfs::File* file;
+    void* context;
+    int64_t result = vfs::acquire_current_per_open(fd, &ops, vfs::kRead, file, context);
+    if (result < 0) return result;
+    auto* s = static_cast<ControlState*>(context);
+    if (command == 0) {
+        // Acquire only the caller's own PID. A user-supplied integer is
+        // never converted to a Process or PID reference.
+        void* token = neko_nv_pid_token_get();
+        uint32_t pid = 0;
+        if (!token) result = neko_nv_pid() ? proc::kErrNoMemory : proc::kErrNotSupported;
+        else if (!neko_nv_pid_token_value(token, &pid)) result = proc::kErrIo;
+        else if (pid > kMaxCount) result = proc::kErrLimit;
+        else {
+            sync::ScopedLock guard(s->pid_lock);
+            if (s->retained_pid) result = proc::kErrBusy;
+            else {
+                s->retained_pid = token;
+                token = nullptr;
+                result = pid;
+            }
+        }
+        neko_nv_pid_token_put(token);
+    } else if (command == 1) {
+        // The inherited/shared open file owns this immutable ID even after
+        // the capturing process has exited; no live Process is referenced.
+        sync::ScopedLock guard(s->pid_lock);
+        uint32_t pid = 0;
+        result = !s->retained_pid ? int64_t(proc::kErrNotFound) :
+            !neko_nv_pid_token_value(s->retained_pid, &pid) ? int64_t(proc::kErrIo) : int64_t(pid);
+    } else {
+        void* token;
+        {
+            sync::ScopedLock guard(s->pid_lock);
+            token = s->retained_pid;
+            s->retained_pid = nullptr;
+        }
+        result = token ? 0 : proc::kErrNotFound;
+        neko_nv_pid_token_put(token);
+    }
+    vfs::close(file);
+    return result;
 }
