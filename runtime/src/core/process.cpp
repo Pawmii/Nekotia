@@ -1792,7 +1792,7 @@ int64_t sys_open(uint64_t path, uint64_t flags) {
 }
 
 int64_t sys_close(uint64_t fd) {
-    Process* p = current();
+    Process* p = fd_current();
     if (!p || fd >= kMaxFiles) return kErrBadFd;
     vfs::File* f;
     {
@@ -2201,6 +2201,9 @@ int64_t install_file(vfs::File* f) {
 
 int64_t install_socket_file(vfs::File* f, uint8_t kind, uint32_t ip, uint16_t port, bool connected) {
     if (!f) return kErrNoMemory;
+    // An IRQ interrupted in a synchronous socket call must not inspect or
+    // consume that thread's stack-owned request.
+    if (!fd_current()) { vfs::close(f); return kErrNoSyscall; }
     sched::Thread* t = sched::current();
     SocketInstallRequest* req = t ? t->socket_install : nullptr;
     if (!req) return install_file(f);
