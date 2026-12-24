@@ -14,12 +14,35 @@ typedef struct {
     uint64_t physical;
 } NekoNvHostFrame;
 
-void *neko_nv_pages(uint32_t count, int contiguous);
-// CPU-only placement of actual owned RAM, whole rounded contiguous backing
-// or each scatter frame below 4GiB. No DMA/address-domain authorization.
-void *neko_nv_pages_below_4g(uint32_t count, int contiguous);
-void neko_nv_release_pages(void *base, uint32_t count, int contiguous);
-uint64_t neko_nv_physical(void *base, uint32_t index, int contiguous);
+// Private native CPU backing lease. A trusted owning record retains this
+// exact tuple until release. Owner is an opaque stable kernel consumer
+// cookie (never dereferenced); lease identity is monotonic, never recycled.
+// Compound and scatter backing both require the exact owner and geometry.
+// Low placement is CPU RAM only; no DMA/device/user authorization.
+typedef struct {
+    uint64_t identity;
+    void *base;
+    uint32_t count, compound_pages;
+    uint8_t contiguous, low_only;
+    uint16_t reserved;
+} NekoNvBacking;
+int neko_nv_backing_acquire(const void *owner, uint32_t count, int contiguous,
+                            int low_only, NekoNvBacking *out);
+// On refusal leaves output untouched. Only requested pages, never padding.
+int neko_nv_backing_frame(const void *owner, const NekoNvBacking *lease,
+                          uint32_t index, uint64_t *physical);
+// Exact release clears lease on success. On mismatch no backing is freed.
+// Uncertain native scatter retirement is fail-stop with backing retained.
+int neko_nv_backing_release(const void *owner, NekoNvBacking *lease);
+// An already-unpublished RM owner must release its exact backing; failure
+// here is an internal invariant fault, never an excuse to free by address.
+void neko_nv_backing_retire(const void *owner, NekoNvBacking *lease);
+// Snapshot actual CPU-frame metadata for a retained, exact RM kernel mapping.
+// Caller holds the mapping until done; frame must intersect its byte span.
+// No general VA translation, no device/PFN import or user grant.
+int neko_nv_mapping_cpu_frame(void *allocation, void *address, void *mapping,
+                              uint32_t index, uint64_t *physical);
+int neko_nv_backing_check(void);
 // Physical compound geometry of the native allocation (including buddy
 // padding, which is never handed out as an independently owned frame).
 uint32_t neko_nv_compound_pages(uint32_t count, int contiguous);

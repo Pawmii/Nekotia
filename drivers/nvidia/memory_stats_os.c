@@ -61,7 +61,9 @@ static int check_live_pages(NvBool contiguous)
     if (!neko_nv_page_usage(&usage) || usage.live_backing_bytes < bytes ||
         usage.unused_pool_bytes || os_get_reclaimable_memory_usage()) goto done;
     cpu = nv_alloc_kernel_mapping(NULL, held, 0, 0, 1, &map);
-    if (!cpu || *cpu || !pte[0] || neko_nv_physical(cpu, 0, contiguous) != pte[0]) goto done;
+    uint64_t actual = 0;
+    if (!cpu || *cpu || !pte[0] ||
+        !neko_nv_mapping_cpu_frame(held, cpu, map, 0, &actual) || actual != pte[0]) goto done;
     *cpu = 0x6d;
     if (os_get_page(pte[0]) != NV_OK) goto done;
     pin = 1;
@@ -76,17 +78,19 @@ static int check_live_pages(NvBool contiguous)
         usage.unused_pool_bytes || os_get_reclaimable_memory_usage()) goto done;
     cpu = nv_alloc_kernel_mapping(NULL, held, 0, 0, 1, &map);
     if (!cpu || *cpu != 0x6d) goto done;
+    void *stale = map;
     nv_free_kernel_mapping(NULL, held, cpu, map);
     map = NULL;
     if (os_put_page(pte[0]) != NV_OK) goto done;
     pin = 0;
-    // Last put runs destroy_allocation/PMM release before returning. Verify
-    // descriptors are retired AND the native scatter alias (if used) is gone.
-    // The contiguous path uses permanent HHDM and has no alias to remove.
-    // Only compare the saved scatter virtual address to the page tables.
+    // Last put runs destroy_allocation/exact backing release before returning.
+    // The exact lower owner checks actual scatter alias withdrawal in
+    // integration before release returns; here stale allocation/map metadata
+    // must no longer resolve.
     NvU32 count = 7;
+    actual = 19;
     if (nv_get_num_phys_pages(held, &count) != NV_ERR_INVALID_ARGUMENT || count != 7 ||
-        (!contiguous && neko_nv_physical(cpu, 0, 0) != ~(NvU64)0) ||
+        neko_nv_mapping_cpu_frame(held, cpu, stale, 0, &actual) || actual != 19 ||
         !neko_nv_page_usage(&usage) || usage.unused_pool_bytes ||
         os_get_reclaimable_memory_usage()) goto done;
     ok = 1;

@@ -14,20 +14,45 @@ static_assert(pmm::kPageSize == NEKO_NV_PAGE_SIZE);
 // the trusted CPU-only scatter allocator, not an adapter, client or DMA grant.
 uint8_t scatter_owner;
 struct Range {
-    vmm::nvidia_ram::Lease lease;
+    const void* owner;
+    NekoNvBacking backing;
+    uint64_t first_physical; // stored only at real PMM compound acquisition
+    vmm::nvidia_ram::Lease scatter;
     Range* next;
     bool releasing;
 };
 sync::SpinLock lock{};
 sync::SpinLock registry_lock{};
 Range* ranges;
+uint64_t next_identity = 1; // under lock; exhaustion refuses, never recycles
+
+bool empty(const NekoNvBacking& b) {
+    return !b.identity && !b.base && !b.count && !b.compound_pages &&
+           !b.contiguous && !b.low_only && !b.reserved;
 }
+bool same(const NekoNvBacking& a, const NekoNvBacking& b) {
+    return a.identity == b.identity && a.base == b.base && a.count == b.count &&
+           a.compound_pages == b.compound_pages && a.contiguous == b.contiguous &&
+           a.low_only == b.low_only && a.reserved == b.reserved;
+}
+Range* find_locked(const void* owner, const NekoNvBacking& backing) {
+    if (!owner || !backing.identity) return nullptr;
+    for (auto* range = ranges; range; range = range->next)
+        if (range->owner == owner && !range->releasing && same(range->backing, backing)) return range;
+    return nullptr;
+}
+
+bool frame_extent(uint64_t physical, uint64_t bytes, bool low) {
+    const uint64_t end = low ? pmm::kLowRamLimit : (1ull << 52);
+    return physical && !(physical & (pmm::kPageSize - 1)) && bytes &&
+           physical < end && bytes <= end - physical;
+}
+} // namespace
 
 extern "C" uint32_t neko_nv_compound_pages(uint32_t count, int contiguous) {
     if (!count) return 0;
     if (!contiguous) return 1; // native scatter owner holds actual order-0 frames
     if (count > (1u << pmm::kMaxOrder)) return 0;
-    // PMM alloc_contiguous rounds to a buddy block of exactly this order.
     uint32_t frames = 1;
     while (frames < count) frames <<= 1;
     return frames;
@@ -35,107 +60,136 @@ extern "C" uint32_t neko_nv_compound_pages(uint32_t count, int contiguous) {
 extern "C" void neko_nv_page_registry_lock() { registry_lock.lock(); }
 extern "C" void neko_nv_page_registry_unlock() { registry_lock.unlock(); }
 
-namespace {
-void* allocate_cpu_pages(uint32_t count, int contiguous, bool low_only) {
-    if (!count || count > pmm::free_pages()) return nullptr;
-    if (contiguous) {
-        if (count > (1u << pmm::kMaxOrder)) return nullptr;
-        if (!low_only) return pmm::alloc_contiguous(count);
-        uint32_t order = 0;
-        while ((1u << order) < count) ++order;
-        // The actual whole rounded buddy block, not just requested pages,
-        // belongs in the low CPU RAM index. No high fallback.
-        return pmm::alloc_order_below_4g(order);
-    }
+extern "C" int neko_nv_backing_acquire(const void* owner, uint32_t count, int contiguous,
+                                       int low_only, NekoNvBacking* out) {
+    if (!owner || !out || !empty(*out) || (contiguous != 0 && contiguous != 1) ||
+        (low_only != 0 && low_only != 1) || !count || count > pmm::free_pages()) return 0;
+    uint32_t compound = neko_nv_compound_pages(count, contiguous);
+    if (!compound) return 0;
     auto* range = static_cast<Range*>(heap::alloc_zeroed(sizeof(Range)));
-    if (!range) return nullptr;
-    // Actual PMM backing and a unique VA are created by the native service.
-    // Never allocate/map/free PMM storage or take its VMM lock while holding
-    // the module list lock, and do not invent physical/device addresses.
-    auto status = low_only ? vmm::nvidia_ram::acquire_below_4g(&scatter_owner, count, range->lease) :
-                             vmm::nvidia_ram::acquire(&scatter_owner, count, range->lease);
-    if (status != vmm::nvidia_ram::Result::Ok) {
-        // Native quarantine retains all affected frames/table storage and VA;
-        // the void RM free ABI cannot represent an unsafe partial lifetime.
-        if (status == vmm::nvidia_ram::Result::Quarantined)
-            panic("NVIDIA scatter allocation quarantined");
-        heap::free(range);
-        return nullptr;
+    if (!range) return 0;
+    // Consume a distinct identity before allocation; failed attempts leave
+    // harmless gaps. The opaque owner cookie is never dereferenced.
+    uint64_t identity = 0;
+    {
+        sync::ScopedLock guard(lock);
+        if (next_identity != ~uint64_t(0)) identity = next_identity++;
     }
-    if (!range->lease.id || !range->lease.base || range->lease.pages != count)
-        panic("invalid native NVIDIA scatter lease");
+    if (!identity) { heap::free(range); return 0; }
+    range->owner = owner;
+    range->backing = {identity, nullptr, count, compound, uint8_t(contiguous), uint8_t(low_only), 0};
+    if (contiguous) {
+        uint32_t order = 0;
+        while ((1u << order) < compound) ++order;
+        void* base = low_only ? pmm::alloc_order_below_4g(order) : pmm::alloc_contiguous(count);
+        if (!base) { heap::free(range); return 0; }
+        // Only the actual PMM return, never a caller-supplied VA, is converted.
+        const uint64_t first = pmm::virt_to_phys(base), whole = uint64_t(compound) * pmm::kPageSize;
+        if (!frame_extent(first, whole, low_only) || (first & (whole - 1))) {
+            pmm::free_contiguous(base, count);
+            heap::free(range);
+            return 0;
+        }
+        range->backing.base = base;
+        range->first_physical = first;
+    } else {
+        auto status = low_only ? vmm::nvidia_ram::acquire_below_4g(&scatter_owner, count, range->scatter) :
+                                 vmm::nvidia_ram::acquire(&scatter_owner, count, range->scatter);
+        if (status != vmm::nvidia_ram::Result::Ok) {
+            if (status == vmm::nvidia_ram::Result::Quarantined)
+                panic("NVIDIA scatter allocation quarantined");
+            heap::free(range);
+            return 0;
+        }
+        if (!range->scatter.id || !range->scatter.base || range->scatter.pages != count)
+            panic("invalid native NVIDIA scatter lease");
+        range->backing.base = reinterpret_cast<void*>(range->scatter.base);
+    }
     {
         sync::ScopedLock guard(lock);
         range->next = ranges;
         ranges = range;
     }
-    return reinterpret_cast<void*>(range->lease.base);
-}
-} // namespace
-
-extern "C" void* neko_nv_pages(uint32_t count, int contiguous) {
-    return allocate_cpu_pages(count, contiguous, false);
-}
-extern "C" void* neko_nv_pages_below_4g(uint32_t count, int contiguous) {
-    return allocate_cpu_pages(count, contiguous, true);
+    // Only the returned lease permits queries and release. No caller can
+    // substitute a raw base/count or change mode/low geometry.
+    *out = range->backing;
+    return 1;
 }
 
-extern "C" uint64_t neko_nv_physical(void* base, uint32_t index, int contiguous) {
-    if (contiguous) {
-        auto* p = static_cast<uint8_t*>(base) + uint64_t(index) * pmm::kPageSize;
-        return pmm::virt_to_phys(p);
-    }
-    vmm::nvidia_ram::Lease lease{};
+extern "C" int neko_nv_backing_frame(const void* owner, const NekoNvBacking* backing,
+                                     uint32_t index, uint64_t* out) {
+    if (!backing || !out) return 0;
+    vmm::nvidia_ram::Lease scatter{};
+    bool low = false;
     {
         sync::ScopedLock guard(lock);
-        for (const auto* range = ranges; range; range = range->next) {
-            if (range->lease.base != reinterpret_cast<uint64_t>(base)) continue;
-            if (!range->releasing && index < range->lease.pages) lease = range->lease;
-            break;
+        const auto* range = find_locked(owner, *backing);
+        if (!range || index >= range->backing.count) return 0;
+        low = range->backing.low_only;
+        if (range->backing.contiguous) {
+            const uint64_t physical = range->first_physical + uint64_t(index) * pmm::kPageSize;
+            if (!frame_extent(physical, pmm::kPageSize, low)) return 0;
+            *out = physical;
+            return 1;
+        }
+        scatter = range->scatter;
+    }
+    uint64_t physical = 0;
+    // Native VMM rejects a retired exact lease. Callers must retain their
+    // CPU backing ownership throughout use of the metadata; no IOVA here.
+    if (vmm::nvidia_ram::physical(&scatter_owner, scatter, index, physical) !=
+        vmm::nvidia_ram::Result::Ok || !frame_extent(physical, pmm::kPageSize, low)) return 0;
+    *out = physical;
+    return 1;
+}
+
+extern "C" int neko_nv_backing_release(const void* owner, NekoNvBacking* backing) {
+    if (!backing) return 0;
+    Range* range = nullptr;
+    {
+        sync::ScopedLock guard(lock);
+        range = find_locked(owner, *backing);
+        if (!range) return 0;
+        range->releasing = true;
+    }
+    // No caller-provided raw base/count or derived PFN. Keep the real owner
+    // in the registry until the backing release actually completes.
+    if (range->backing.contiguous) {
+        pmm::free_contiguous(range->backing.base, range->backing.count);
+    } else {
+        auto scatter = range->scatter;
+        // VMM owns alias + frames; no physical reuse until strict checked
+        // local/all-CPU invalidation. A quarantine is fail-stop, not success.
+        if (vmm::nvidia_ram::release(&scatter_owner, scatter) != vmm::nvidia_ram::Result::Ok ||
+            scatter.id || scatter.base || scatter.pages)
+            panic("NVIDIA scatter lease retirement failed; backing retained");
+        // Preserve the old actual withdrawal test for EVERY retired scatter
+        // owner in integration (including GSP and last physical-page pin),
+        // but use the exact retiring record rather than a caller's raw VA.
+        // Native arena VAs are never recycled. This only reads page tables;
+        // checked invalidation and safe PMM return are owned by release().
+        if (sysinfo::integration_test_requested()) {
+            const uint64_t va = range->scatter.base;
+            for (uint32_t i = 0; i < range->scatter.pages; ++i)
+                if (vmm::translate(va + uint64_t(i) * pmm::kPageSize) != ~uint64_t(0))
+                    panic("NVIDIA retired scatter arena still mapped");
         }
     }
-    uint64_t physical = ~uint64_t(0);
-    // Lookup can race a trusted owner retiring its range; the native lease
-    // rejects the retired incarnation. Never derive a PFN from a stale VA.
-    // This is CPU-physical metadata for owned RAM, NOT a device address.
-    if (lease.id && vmm::nvidia_ram::physical(&scatter_owner, lease, index, physical) ==
-            vmm::nvidia_ram::Result::Ok) return physical;
-    return ~uint64_t(0);
-}
-
-extern "C" void neko_nv_release_pages(void* base, uint32_t count, int contiguous) {
-    if (contiguous) {
-        pmm::free_contiguous(base, count);
-        return;
-    }
-    Range* range = nullptr;
-    vmm::nvidia_ram::Lease lease{};
-    {
-        sync::ScopedLock guard(lock);
-        for (auto* candidate = ranges; candidate; candidate = candidate->next)
-            if (candidate->lease.base == reinterpret_cast<uint64_t>(base)) { range = candidate; break; }
-        if (!range || range->releasing || range->lease.pages != count)
-            panic("invalid NVIDIA scatter page range");
-        // Block new metadata lookups/duplicate release while the native VMM
-        // retires this range; keep its module owner until acknowledgement.
-        range->releasing = true;
-        lease = range->lease;
-    }
-    // The native range owns both the alias and data frames. It releases them
-    // only after local and all-CPU strict checked invalidation, and retains
-    // any uncertain backing/table pages in a quarantine. Do not translate,
-    // directly unmap arbitrary VAs, or return physical pages here.
-    if (vmm::nvidia_ram::release(&scatter_owner, lease) != vmm::nvidia_ram::Result::Ok ||
-        lease.id || lease.base || lease.pages)
-        panic("NVIDIA scatter lease retirement failed; backing retained");
     {
         sync::ScopedLock guard(lock);
         auto** link = &ranges;
         while (*link && *link != range) link = &(*link)->next;
-        if (!*link || !range->releasing) panic("lost NVIDIA scatter owner");
+        if (!*link || !range->releasing) panic("lost NVIDIA backing owner");
         *link = range->next;
     }
+    *backing = {};
     heap::free(range);
+    return 1;
+}
+
+extern "C" void neko_nv_backing_retire(const void* owner, NekoNvBacking* backing) {
+    if (!neko_nv_backing_release(owner, backing))
+        panic("NVIDIA backing owner retirement invariant failed; backing retained");
 }
 
 // Independent actual native lease/arena exercise. Existing 0xd023 also holds
@@ -200,9 +254,88 @@ extern "C" int neko_nv_scatter_lease_check() {
 }
 
 namespace {
+bool denied(const void* owner, NekoNvBacking altered) {
+    const NekoNvBacking before = altered;
+    uint64_t frame = 19;
+    return !neko_nv_backing_frame(owner, &altered, 0, &frame) && frame == 19 &&
+           !neko_nv_backing_release(owner, &altered) && same(before, altered);
+}
+bool wrong_backing(const void* owner, const void* wrong, const NekoNvBacking& a,
+                   const NekoNvBacking& b) {
+    if (!denied(wrong, a)) return false;
+    NekoNvBacking m = a;
+    m.identity = b.identity;
+    if (!denied(owner, m)) return false;
+    m = a; m.base = b.base;
+    if (!denied(owner, m)) return false;
+    m = a; ++m.count;
+    if (!denied(owner, m)) return false;
+    m = a; ++m.compound_pages;
+    if (!denied(owner, m)) return false;
+    m = a; m.contiguous ^= 1;
+    if (!denied(owner, m)) return false;
+    m = a; m.low_only ^= 1;
+    if (!denied(owner, m)) return false;
+    m = a; m.reserved = 1;
+    if (!denied(owner, m)) return false;
+    uint64_t frame = 19;
+    return !neko_nv_backing_frame(owner, &a, a.count, &frame) && frame == 19;
+}
+bool retire_checked(const void* owner, NekoNvBacking& lease) {
+    if (empty(lease)) return true;
+    const auto stale = lease;
+    if (!neko_nv_backing_release(owner, &lease) || !empty(lease) || !denied(owner, stale)) return false;
+    if (!stale.contiguous) {
+        const uint64_t va = reinterpret_cast<uint64_t>(stale.base);
+        for (uint32_t i = 0; i < stale.count; ++i)
+            if (vmm::translate(va + uint64_t(i) * pmm::kPageSize) != ~uint64_t(0)) return false;
+    }
+    return true;
+}
+
+bool backing_case(int contiguous) {
+    uint8_t owner_a = 0, owner_b = 0;
+    NekoNvBacking a{}, b{};
+    bool ok = [&]() {
+        if (!neko_nv_backing_acquire(&owner_a, 3, contiguous, 0, &a) ||
+            !neko_nv_backing_acquire(&owner_b, 3, contiguous, 0, &b) ||
+            !a.identity || !b.identity || a.identity == b.identity || a.base == b.base ||
+            a.compound_pages != (contiguous ? 4u : 1u) ||
+            !wrong_backing(&owner_a, &owner_b, a, b) ||
+            !wrong_backing(&owner_b, &owner_a, b, a)) return false;
+        // A live output cannot be overwritten by another acquire.
+        const auto prior = a;
+        if (neko_nv_backing_acquire(&owner_a, 1, contiguous, 0, &a) || !same(prior, a)) return false;
+        uint64_t p = 0, q = 0;
+        if (!neko_nv_backing_frame(&owner_a, &a, 2, &p) ||
+            !neko_nv_backing_frame(&owner_b, &b, 2, &q) || p == q) return false;
+        auto* ap = static_cast<uint8_t*>(a.base);
+        auto* bp = static_cast<uint8_t*>(b.base);
+        // Independent comparison with known live own backing only. Never
+        // use a caller's raw address as authority to query or release RAM.
+        const uint64_t off = 2 * pmm::kPageSize;
+        if (p != (contiguous ? pmm::virt_to_phys(ap + off) : vmm::translate(reinterpret_cast<uint64_t>(ap + off))) ||
+            q != (contiguous ? pmm::virt_to_phys(bp + off) : vmm::translate(reinterpret_cast<uint64_t>(bp + off))) ||
+            ap[0] || bp[0]) return false;
+        ap[0] = 0x5a; bp[0] = 0xa5;
+        const auto stale = a;
+        if (!retire_checked(&owner_a, a) ||
+            !neko_nv_backing_acquire(&owner_a, 3, contiguous, 0, &a) ||
+            a.identity == stale.identity || !denied(&owner_a, stale) ||
+            !denied(&owner_b, stale) || !wrong_backing(&owner_a, &owner_b, a, b)) return false;
+        uint64_t again = 0;
+        // Actual other live owner unaffected by stale/replayed lease;
+        // replacement backing is zeroed even if PMM reused the block.
+        return bp[0] == 0xa5 && !static_cast<uint8_t*>(a.base)[0] &&
+               neko_nv_backing_frame(&owner_b, &b, 2, &again) && again == q;
+    }();
+    ok &= retire_checked(&owner_a, a);
+    ok &= retire_checked(&owner_b, b);
+    return ok;
+}
+
 bool low_extent(uint64_t physical, uint64_t bytes) {
-    return physical && !(physical & (pmm::kPageSize - 1)) && bytes && physical < pmm::kLowRamLimit &&
-           bytes <= pmm::kLowRamLimit - physical;
+    return frame_extent(physical, bytes, true);
 }
 bool zero_bytes(const void* storage, uint64_t bytes) {
     const auto* p = static_cast<const uint8_t*>(storage);
@@ -211,62 +344,72 @@ bool zero_bytes(const void* storage, uint64_t bytes) {
 }
 } // namespace
 
+extern "C" int neko_nv_backing_check() {
+    uint8_t owner = 0;
+    NekoNvBacking empty_out{};
+    if (neko_nv_backing_acquire(nullptr, 1, 1, 0, &empty_out) ||
+        neko_nv_backing_acquire(&owner, 0, 1, 0, &empty_out) ||
+        neko_nv_backing_acquire(&owner, 1, 2, 0, &empty_out) ||
+        neko_nv_backing_acquire(&owner, 1, 1, 2, &empty_out) ||
+        neko_nv_backing_acquire(&owner, (1u << pmm::kMaxOrder) + 1, 1, 0, &empty_out) ||
+        !empty(empty_out)) return 0;
+    return backing_case(1) && backing_case(0);
+}
+
 extern "C" int neko_nv_dma32_host_check() {
     if (!sysinfo::integration_test_requested() || !pmm::diagnostic_low_ram()) return 0;
     constexpr uint32_t count = 3, ordinary_count = 2;
     const uint64_t page = pmm::kPageSize;
-    void* contiguous = neko_nv_pages_below_4g(count, 1);
-    void* scatter = neko_nv_pages_below_4g(count, 0);
-    void* ordinary = neko_nv_pages(ordinary_count, 0);
-    bool ok = contiguous && scatter && ordinary;
-    const uint64_t scatter_va = reinterpret_cast<uint64_t>(scatter), ordinary_va = reinterpret_cast<uint64_t>(ordinary);
+    uint8_t owner_c = 0, owner_s = 0, owner_o = 0;
+    NekoNvBacking contiguous{}, scatter{}, ordinary{};
+    bool ok = neko_nv_backing_acquire(&owner_c, count, 1, 1, &contiguous) &&
+              neko_nv_backing_acquire(&owner_s, count, 0, 1, &scatter) &&
+              neko_nv_backing_acquire(&owner_o, ordinary_count, 0, 0, &ordinary);
     if (ok) {
-        const uint32_t rounded = neko_nv_compound_pages(count, 1);
-        const uint64_t base = neko_nv_physical(contiguous, 0, 1), whole = uint64_t(rounded) * page;
-        uint64_t low[count]{}, any[ordinary_count]{};
-        ok = rounded == 4 && low_extent(base, whole) && !(base & (whole - 1)) &&
-             zero_bytes(contiguous, whole) && zero_bytes(scatter, count * page) &&
-             zero_bytes(ordinary, ordinary_count * page);
+        const uint32_t rounded = contiguous.compound_pages;
+        const uint64_t whole = uint64_t(rounded) * page;
+        uint64_t base = 0, low[count]{}, any[ordinary_count]{};
+        ok = wrong_backing(&owner_c, &owner_s, contiguous, scatter) &&
+             wrong_backing(&owner_s, &owner_o, scatter, ordinary) &&
+             rounded == 4 && neko_nv_backing_frame(&owner_c, &contiguous, 0, &base) &&
+             low_extent(base, whole) && !(base & (whole - 1)) &&
+             zero_bytes(contiguous.base, whole) && zero_bytes(scatter.base, count * page) &&
+             zero_bytes(ordinary.base, ordinary_count * page);
+        const uint64_t scatter_va = reinterpret_cast<uint64_t>(scatter.base);
         for (uint32_t i = 0; ok && i < count; ++i) {
-            low[i] = neko_nv_physical(scatter, i, 0);
-            ok = neko_nv_physical(contiguous, i, 1) == base + i * page && low_extent(low[i], page) &&
+            uint64_t p = 0;
+            ok = neko_nv_backing_frame(&owner_c, &contiguous, i, &p) && p == base + i * page &&
+                 neko_nv_backing_frame(&owner_s, &scatter, i, &low[i]) && low_extent(low[i], page) &&
                  (low[i] < base || low[i] - base >= whole) &&
                  low[i] == vmm::translate(scatter_va + i * page);
             for (uint32_t j = 0; ok && j < i; ++j) ok = low[i] != low[j];
         }
-        // A simultaneous ordinary allocation is an independent owner. It
-        // may also use low memory, but must not alias either constrained
-        // allocation. Do not claim an ordinary allocation is above 4GiB.
+        // Ordinary placement may also use low memory; prove real independent
+        // ownership, not a fabricated high address.
         for (uint32_t i = 0; ok && i < ordinary_count; ++i) {
-            any[i] = neko_nv_physical(ordinary, i, 0);
-            ok = any[i] && any[i] != ~uint64_t(0) && (any[i] < base || any[i] - base >= whole);
+            ok = neko_nv_backing_frame(&owner_o, &ordinary, i, &any[i]) &&
+                 (any[i] < base || any[i] - base >= whole);
             for (uint32_t j = 0; ok && j < count; ++j) ok = any[i] != low[j];
             for (uint32_t j = 0; ok && j < i; ++j) ok = any[i] != any[j];
         }
         if (ok) {
-            auto* a = static_cast<uint8_t*>(contiguous);
-            auto* b = static_cast<uint8_t*>(scatter);
-            auto* c = static_cast<uint8_t*>(ordinary);
-            a[whole - 1] = 0x5a; // actual rounded buddy padding, not vendor-visible frame metadata
+            auto* a = static_cast<uint8_t*>(contiguous.base);
+            auto* b = static_cast<uint8_t*>(scatter.base);
+            auto* c = static_cast<uint8_t*>(ordinary.base);
+            a[whole - 1] = 0x5a; // actual rounded buddy padding, not an exposed frame
             b[page - 1] = 0xa5; b[page] = 0x96; c[0] = 0x69;
+            uint64_t frame = 19;
             ok = a[whole - 1] == 0x5a && b[page - 1] == 0xa5 && b[page] == 0x96 && c[0] == 0x69 &&
-                 neko_nv_physical(scatter, count, 0) == ~uint64_t(0);
+                 !neko_nv_backing_frame(&owner_s, &scatter, count, &frame) && frame == 19 &&
+                 !neko_nv_backing_frame(&owner_c, &contiguous, count, &frame) && frame == 19;
         }
     }
-    if (ordinary) neko_nv_release_pages(ordinary, ordinary_count, 0);
-    if (scatter) neko_nv_release_pages(scatter, count, 0);
-    if (contiguous) neko_nv_release_pages(contiguous, count, 1);
-    // Both actual scatter ranges underwent native checked TLB retirement.
-    if (scatter_va) for (uint32_t i = 0; i < count; ++i)
-        ok &= vmm::translate(scatter_va + i * page) == ~uint64_t(0);
-    if (ordinary_va) for (uint32_t i = 0; i < ordinary_count; ++i)
-        ok &= vmm::translate(ordinary_va + i * page) == ~uint64_t(0);
+    ok &= retire_checked(&owner_o, ordinary);
+    ok &= retire_checked(&owner_s, scatter);
+    ok &= retire_checked(&owner_c, contiguous);
     pmm::LowRamStats stats{};
     const bool consistent = pmm::diagnostic_low_ram();
     if (!ok || !consistent || !pmm::low_ram_stats(stats) || !stats.total_below) return 0;
-    // Report actual PMM usable inventory and separately whether any high
-    // frames are currently free. In a low-only guest do not claim a proof
-    // using mixed low/high availability or facts about the physical host.
     term::write(stats.free_above ? "[nvidia] real PMM free RAM at/above 4GiB present after low-RAM check\n" :
                                    "[nvidia] real PMM free RAM at/above 4GiB absent after low-RAM check\n");
     return stats.total_above ? 2 : 1;

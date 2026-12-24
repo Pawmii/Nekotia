@@ -214,12 +214,13 @@ typedef struct KernelMapping {
 typedef struct Allocation {
     NvU64 cookie;
     nv_state_t *nativeOwner; // currently always NULL (actual deviceless host allocation)
-    NvU8 *base;
+    NvU8 *base; // derived from the actual native backing lease
+    NekoNvBacking backing;
     NvU32 count, compoundPages;
     NvBool contiguous, quarantined;
     // Each reference protects the actual PMM block(s), not just descriptors.
     // Keep categories distinct, especially the allocation owner vs raw-page pins.
-    NvU64 refs, ownerRefs, explicitRefs, kernelRefs, testRefs, pagePins;
+    NvU64 refs, ownerRefs, explicitRefs, kernelRefs, testRefs, inspectRefs, pagePins;
     // Each kernel reference has one real immutable per-map record. A raw
     // repeated unmap or the same returned VA must not consume another ref.
     KernelMapping *mappings;
@@ -272,7 +273,7 @@ typedef struct {
     const HostRangeTest *test;
 } HostRangePin;
 
-typedef enum { RefOwner, RefExplicit, RefKernel, RefTest } RefKind;
+typedef enum { RefOwner, RefExplicit, RefKernel, RefTest, RefInspect } RefKind;
 
 static Allocation *find_handle_locked(const void *handle)
 {
@@ -314,6 +315,7 @@ static NvU64 *ref_count(Allocation *a, RefKind kind)
         case RefExplicit: return &a->explicitRefs;
         case RefKernel: return &a->kernelRefs;
         case RefTest: return &a->testRefs;
+        case RefInspect: return &a->inspectRefs;
     }
     return NULL;
 }
@@ -342,7 +344,7 @@ static Allocation *retire_locked(Allocation *a)
     if (a->refs) return NULL;
     // Inconsistent metadata is not authority to return live backing. A
     // kernel map's record and reference must retire together, never alone.
-    if (a->mappings || a->kernelRefs || a->ownerRefs || a->explicitRefs || a->testRefs || a->pagePins) {
+    if (a->mappings || a->kernelRefs || a->ownerRefs || a->explicitRefs || a->testRefs || a->inspectRefs || a->pagePins) {
         // Fail closed without freeing or republishing uncertain backing:
         // later lookup/ref operations refuse, and memory usage reports an
         // inconsistent/quarantined owner rather than reusable RAM.
@@ -359,7 +361,7 @@ static Allocation *retire_locked(Allocation *a)
 static void destroy_allocation(Allocation *a)
 {
     if (!a) return;
-    neko_nv_release_pages(a->base, a->count, a->contiguous);
+    neko_nv_backing_retire(cookie_token(a->cookie), &a->backing);
     portMemFree(a);
 }
 
@@ -528,24 +530,44 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 count, NvU64 pageSize
         return NV_ERR_NOT_SUPPORTED;
     NvU32 compoundPages = neko_nv_compound_pages(count, contiguous);
     if (!compoundPages) return NV_ERR_NO_MEMORY;
-    // Neither branch exposes previous frame contents, even when zeroed is false.
-    NvU8 *base = neko_nv_pages(count, contiguous);
-    if (!base) return NV_ERR_NO_MEMORY;
-    // count is 32-bit; the native object size and arithmetic are 64-bit.
+    // Reserve the stable RM owner identity before acquiring real RAM. It
+    // remains unpublished until both backing and descriptors are valid.
+    // Failed attempts leave harmless gaps, and no metadata proportional to
+    // the requested frames is allocated before native admission.
+    neko_nv_page_registry_lock();
+    const NvU64 cookie = reserve_cookie_locked(OWNER_COOKIE_TAG, &next_owner_id);
+    neko_nv_page_registry_unlock();
+    if (!cookie) return NV_ERR_INSUFFICIENT_RESOURCES;
+    NekoNvBacking backing = {0};
+    if (!neko_nv_backing_acquire(cookie_token(cookie), count, contiguous, 0, &backing))
+        return NV_ERR_NO_MEMORY;
+    // Neither branch exposes previous frame contents. Count is 32-bit;
+    // native metadata arithmetic is 64-bit.
     Allocation *a = portMemAllocNonPaged(sizeof(*a) + (NvU64)count * sizeof(a->frames[0]));
     if (!a) {
-        neko_nv_release_pages(base, count, contiguous);
+        neko_nv_backing_retire(cookie_token(cookie), &backing);
         return NV_ERR_NO_MEMORY;
     }
     portMemSet(a, 0, sizeof(*a));
-    a->base = base;
+    a->cookie = cookie;
+    a->backing = backing;
+    a->base = backing.base;
+    if (!a->base || backing.count != count || backing.compound_pages != compoundPages ||
+        backing.contiguous != contiguous || backing.low_only || backing.reserved) {
+        destroy_allocation(a);
+        return NV_ERR_INVALID_STATE;
+    }
     a->nativeOwner = nv; // no nonNULL device allocation is admitted above
     a->count = count;
     a->contiguous = contiguous;
     a->compoundPages = compoundPages;
     a->ownerRefs = a->refs = 1;
     for (NvU32 i = 0; i < count; ++i) {
-        NvU64 addr = neko_nv_physical(base, i, contiguous);
+        uint64_t addr = 0;
+        if (!neko_nv_backing_frame(cookie_token(a->cookie), &a->backing, i, &addr)) {
+            destroy_allocation(a);
+            return NV_ERR_INVALID_ADDRESS;
+        }
         const NvU64 physicalEnd = (NvU64)1 << 52;
         NvU64 compoundBytes = (NvU64)compoundPages * NEKO_NV_PAGE_SIZE;
         if (!addr || addr >= physicalEnd || (addr & (NEKO_NV_PAGE_SIZE - 1)) != 0 ||
@@ -558,16 +580,9 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 count, NvU64 pageSize
         a->frames[i].pins = 0;
     }
     neko_nv_page_registry_lock();
-    a->cookie = reserve_cookie_locked(OWNER_COOKIE_TAG, &next_owner_id);
-    if (a->cookie) {
-        a->next = allocations;
-        allocations = a;
-    }
+    a->next = allocations;
+    allocations = a;
     neko_nv_page_registry_unlock();
-    if (!a->cookie) {
-        destroy_allocation(a);
-        return NV_ERR_INSUFFICIENT_RESOURCES; // PTE array untouched, no reused cookie
-    }
     for (NvU32 i = 0; i < (contiguous ? 1 : count); ++i)
         pte[i] = a->frames[i].descriptor.physical;
     *handle = cookie_token(a->cookie);
@@ -666,6 +681,38 @@ void NV_API_CALL nv_free_kernel_mapping(nv_state_t *nv, void *handle, void *addr
     }
     portMemFree(removed);
     destroy_allocation(retired);
+}
+
+int neko_nv_mapping_cpu_frame(void *handle, void *address, void *mapping,
+                              uint32_t index, uint64_t *physical)
+{
+    if (!physical || !valid_cookie(cookie_value(mapping), MAP_COOKIE_TAG)) return 0;
+    Allocation *a = NULL;
+    const NvU64 cookie = cookie_value(mapping);
+    // Acquire our own internal reference before dropping the C registry
+    // lock. The lower VMM query must never run under that lock. The caller
+    // retains its exact mapping for the duration of use of this metadata.
+    neko_nv_page_registry_lock();
+    Allocation *candidate = find_handle_locked(handle);
+    if (candidate && !candidate->nativeOwner && index < candidate->count) {
+        for (KernelMapping *m = candidate->mappings; m; m = m->next) {
+            if (m->cookie != cookie || m->address != address ||
+                !map_range_valid(candidate, m->byteOffset, m->bytes) ||
+                m->address != candidate->base + m->byteOffset) continue;
+            const NvU64 pageAt = (NvU64)index * os_page_size;
+            if (pageAt < m->byteOffset + m->bytes && pageAt + os_page_size > m->byteOffset &&
+                retain_locked(candidate, RefInspect))
+                a = candidate;
+            break;
+        }
+    }
+    neko_nv_page_registry_unlock();
+    if (!a) return 0;
+    uint64_t addr = 0;
+    const int ok = neko_nv_backing_frame(handle, &a->backing, index, &addr);
+    if (!release(handle, RefInspect, NULL) || !ok) return 0;
+    *physical = addr;
+    return 1;
 }
 
 NV_STATUS NV_API_CALL nv_dma_map_alloc(nv_dma_device_t *dev, NvU64 count, NvU64 *addresses,
@@ -808,12 +855,12 @@ static int check_frame_list(void *handle, NvU64 *pte)
     // Caller holds an actual native allocation reference throughout. Copy
     // immutable CPU geometry from its exact internal record, not a token cast.
     NvBool contiguous = NV_FALSE;
-    NvU8 *base = NULL;
+    NekoNvBacking backing = {0};
     neko_nv_page_registry_lock();
     Allocation *a = find_handle_locked(handle);
-    if (a && a->count == 3 && a->refs) { contiguous = a->contiguous; base = a->base; }
+    if (a && a->count == 3 && a->refs) { contiguous = a->contiguous; backing = a->backing; }
     neko_nv_page_registry_unlock();
-    if (!base) return 0;
+    if (!backing.identity) return 0;
     NekoNvHostFrame guard = {0};
     const NekoNvHostFrame *out[4] = { &guard, &guard, &guard, &guard };
     NvU32 n = 17;
@@ -835,8 +882,9 @@ static int check_frame_list(void *handle, NvU64 *pte)
         out[0] != first || out[3] != &guard) return 0;
     for (NvU32 i = 0; i < n; ++i) {
         NvU64 expected = contiguous ? pte[0] + i * os_page_size : pte[i];
+        uint64_t actual = 0;
         if (!out[i] || out[i] == &guard || out[i]->physical != expected ||
-            out[i]->physical != neko_nv_physical(base, i, contiguous))
+            !neko_nv_backing_frame(handle, &backing, i, &actual) || out[i]->physical != actual)
             return 0;
         for (NvU32 j = 0; j < i; ++j)
             if (out[i] == out[j] || out[i]->physical == out[j]->physical) return 0;
@@ -921,7 +969,7 @@ static int kernel_identity_state(void *handle, NvU32 ownerRefs, NvU32 kernelRefs
     neko_nv_page_registry_lock();
     Allocation *a = find_handle_locked(handle);
     if (a && !a->nativeOwner && a->ownerRefs == ownerRefs && a->kernelRefs == kernelRefs &&
-        a->refs == (NvU64)ownerRefs + kernelRefs && !a->explicitRefs && !a->testRefs && !a->pagePins) {
+        a->refs == (NvU64)ownerRefs + kernelRefs && !a->explicitRefs && !a->testRefs && !a->inspectRefs && !a->pagePins) {
         NvU32 seen = 0;
         ok = 1;
         for (KernelMapping *m = a->mappings; m; m = m->next) {
@@ -944,7 +992,7 @@ static int check_kernel_identity(NvBool contiguous)
     void *m1 = NULL, *m2 = NULL, *m3 = NULL, *newMap = NULL;
     void *stale1 = NULL, *stale2 = NULL, *stale3 = NULL;
     NvU8 *p1 = NULL, *p2 = NULL, *p3 = NULL, *newCpu = NULL;
-    void *scatterBase = NULL;
+    uint64_t frame = 19;
     NvU64 sentinel = 0;
     void *bad = &sentinel;
     NvU32 n = 17;
@@ -963,8 +1011,14 @@ static int check_kernel_identity(NvBool contiguous)
     if (!p1 || p1 != p2 || !p3 || p3 == p1 || !m1 || !m2 || !m3 ||
         m1 == m2 || m1 == m3 || m2 == m3 || m1 == owner ||
         !kernel_identity_state(held, 1, 3) || !kernel_identity_state(other, 1, 0)) goto done;
-    scatterBase = (void *)((NvUPtr)p1 - (os_page_size - 1));
-    if (p1[0] || p1[1] || p3[0]) goto done;
+    if (p1[0] || p1[1] || p3[0] ||
+        !neko_nv_mapping_cpu_frame(held, p1, m1, 0, &frame) || frame != pte[0] ||
+        !neko_nv_mapping_cpu_frame(held, p1, m1, 1, &frame) ||
+        frame != (contiguous ? pte[0] + os_page_size : pte[1])) goto done;
+    frame = 19;
+    if (neko_nv_mapping_cpu_frame(held, p1, m1, 2, &frame) || frame != 19 ||
+        neko_nv_mapping_cpu_frame(held, p1 + 1, m1, 0, &frame) || frame != 19 ||
+        neko_nv_mapping_cpu_frame(other, p1, m1, 0, &frame) || frame != 19) goto done;
     p1[0] = 0x5a; p1[1] = 0xa5; p3[0] = 0x69;
     if (p2[0] != 0x5a || p2[1] != 0xa5) goto done;
 
@@ -998,7 +1052,11 @@ static int check_kernel_identity(NvBool contiguous)
     // Replaying the first map (same returned address as the second!) may
     // never retire the actually retained second or third mapping.
     nv_free_kernel_mapping(NULL, held, p2, stale1);
-    if (!kernel_identity_state(held, 0, 2) || p2[0] != 0x5a || p2[1] != 0xa5 || p3[0] != 0x69) goto done;
+    frame = 19;
+    if (neko_nv_mapping_cpu_frame(held, p2, stale1, 1, &frame) || frame != 19 ||
+        !neko_nv_mapping_cpu_frame(held, p2, m2, 1, &frame) ||
+        frame != (contiguous ? pte[0] + os_page_size : pte[1]) ||
+        !kernel_identity_state(held, 0, 2) || p2[0] != 0x5a || p2[1] != 0xa5 || p3[0] != 0x69) goto done;
     stale3 = m3;
     nv_free_kernel_mapping(NULL, held, p3, m3);
     if (!kernel_identity_state(held, 0, 1)) goto done;
@@ -1009,7 +1067,8 @@ static int check_kernel_identity(NvBool contiguous)
     n = 17;
     if (nv_get_num_phys_pages(held, &n) != NV_ERR_INVALID_ARGUMENT || n != 17) goto done;
     m2 = NULL;
-    if (!contiguous && neko_nv_physical(scatterBase, 0, 0) != ~(NvU64)0) goto done;
+    frame = 19;
+    if (neko_nv_mapping_cpu_frame(held, p2, stale2, 0, &frame) || frame != 19) goto done;
 
     // A real later allocation and map may reuse heap/backing resources,
     // but identities are never recycled. Old cookies cannot name them.
@@ -1027,7 +1086,10 @@ static int check_kernel_identity(NvBool contiguous)
         nv_get_num_phys_pages(held, &n) != NV_ERR_INVALID_ARGUMENT || n != 17) goto done;
     nv_free_kernel_mapping(NULL, fresh, newCpu, stale1);
     nv_free_kernel_mapping(NULL, held, newCpu, newMap);
-    if (!kernel_identity_state(fresh, 1, 1) || *newCpu != 0x96) goto done;
+    frame = 19;
+    if (neko_nv_mapping_cpu_frame(fresh, newCpu, stale1, 0, &frame) || frame != 19 ||
+        !neko_nv_mapping_cpu_frame(fresh, newCpu, newMap, 0, &frame) || frame != newPte[0] ||
+        !kernel_identity_state(fresh, 1, 1) || *newCpu != 0x96) goto done;
     nv_free_kernel_mapping(NULL, fresh, newCpu, newMap);
     if (!kernel_identity_state(fresh, 1, 0) || !kernel_identity_state(other, 1, 0)) goto done;
     newMap = NULL;
@@ -1048,9 +1110,11 @@ done:
 int neko_nv_pages_check(void)
 {
     if (!check_constraints() || !check_pages(NV_TRUE) || !check_pages(NV_FALSE) ||
-        !neko_nv_scatter_lease_check() || !check_kernel_identity(NV_TRUE) || !check_kernel_identity(NV_FALSE))
+        !neko_nv_scatter_lease_check() || !neko_nv_backing_check() ||
+        !check_kernel_identity(NV_TRUE) || !check_kernel_identity(NV_FALSE))
         return 0;
     neko_nv_log("[nvidia] native nonrecycled CPU allocation and kernel mapping identities verified; no DMA grant\n");
+    neko_nv_log("[nvidia] native typed compound/scatter CPU backing owner and exact map-frame metadata verified; no DMA grant\n");
     return 1;
 }
 

@@ -123,8 +123,9 @@ static int alloc_host(HostAllocation *a, NvU32 count, NvBool contiguous)
     }
     for (NvU32 i = 0; i < count; ++i) {
         NvU64 addr = a->physical[i];
+        uint64_t actual = 0;
         if ((addr & (NEKO_NV_PAGE_SIZE - 1)) ||
-            addr != neko_nv_physical(a->cpu, i, contiguous))
+            !neko_nv_mapping_cpu_frame(a->owner, a->cpu, a->mapping, i, &actual) || addr != actual)
             return 0;
     }
     return 1;
