@@ -154,7 +154,7 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
         }
         case 0xd027: return neko_nv_firmware_boot();
         case 0xd028: return neko_nv_user_copy_check(reinterpret_cast<void*>(arg)) ? 1 : proc::kErrBadAddress;
-        case 0xd029: return neko_nv_mmio_check() ? 1 : proc::kErrIo;
+        case 0xd029: return arg <= 1 && neko_nv_mmio_check(arg == 1) ? 1 : proc::kErrIo;
         case 0xd02a: {
             int result = neko_nv_bindata_stage_check();
             return result < 0 ? proc::kErrIo : result;
