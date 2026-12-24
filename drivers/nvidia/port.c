@@ -7,6 +7,7 @@
 #include "port.h"
 #include "bridge.h"
 #include "gpu_lock_boot.h"
+#include "registry_boot.h"
 
 #ifdef __use_altstack__
 #error "Nekotia uses the kernel thread stack for RM calls"
@@ -207,7 +208,7 @@ static int native_base_dependents(void)
     // files and real vendor lifecycle; this does not claim global RM exists.
     return !neko_nv_control_events_absent() || nvidia_caps_root ||
            neko_nv_log_resources_live() || threadStateDatabase.spinlock ||
-           !neko_nv_gpu_lock_boot_clean() || SYS_GET_INSTANCE();
+           !neko_nv_gpu_lock_boot_clean() || !neko_nv_registry_boot_clean() || SYS_GET_INSTANCE();
 }
 
 int neko_nv_port_base_idle(void)

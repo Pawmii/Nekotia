@@ -103,9 +103,16 @@ bool stop_prerequisites() {
         resources.vendor_log = false;
     }
     if (resources.registry) {
-        if (!neko_nv_registry_stop()) return false;
+        if (!neko_nv_registry_stop()) {
+            if (!neko_nv_registry_boot_clean())
+                panic("nvidia: live registry owner cannot be retired");
+            return false;
+        }
         resources.registry = false;
     }
+    // A real unresolved registry owner prevents retirement of its module.
+    if (!neko_nv_registry_boot_clean())
+        panic("nvidia: global registry ownership unverified; refuse module retirement");
     if (resources.thread_state) {
         neko_nv_thread_state_stop();
         resources.thread_state = false;
@@ -132,7 +139,11 @@ bool start_prerequisites() {
     if (!resources.thread_state) goto failed;
     term::write("[nvidia] upstream RM thread-state database and TLS allocated (full RM not initialized)\n");
     resources.registry = neko_nv_registry_start();
-    if (!resources.registry) goto failed;
+    if (!resources.registry) {
+        if (!neko_nv_registry_boot_clean())
+            panic("nvidia: global registry construction did not reach cold state");
+        goto failed;
+    }
     resources.vendor_log = neko_nv_log_vendor_start();
     if (!resources.vendor_log) goto failed;
     neko_nv_log_apply_registry();
@@ -217,6 +228,16 @@ bool check_base_resource_handoff() {
               neko_nv_log_vendor_absent() && neko_nv_control_events_absent();
     }
     if (ok) {
+        // The actual mandatory global registry predecessor, at cold,
+        // root-only prepublication state with no SYS-dependent work.
+        ok = neko_nv_registry_boot_check();
+        if (!neko_nv_registry_boot_clean())
+            panic("nvidia: global registry fixture left unverified native owner");
+        ok &= neko_nv_port_base_check() && neko_nv_caps_root_check() &&
+              neko_nv_log_sink_check() && neko_nv_log_vendor_absent() &&
+              neko_nv_control_events_absent();
+    }
+    if (ok) {
         // Actual NvLog/TLS reference and DBG lock, before any global
         // thread-state database. Check actual nested reference and lock
         // identity, and distinct native sink + root ownership.
@@ -241,6 +262,8 @@ bool check_base_resource_handoff() {
     // Roll back the unpublished root-only profile to actual cold state.
     if (!neko_nv_gpu_lock_boot_clean())
         panic("nvidia: global GPU-lock registry owner still live before base rollback");
+    if (!neko_nv_registry_boot_clean())
+        panic("nvidia: global registry owner still live before base rollback");
     if (vendor && !neko_nv_log_vendor_stop()) return false;
     if (root && !neko_nv_caps_root_stop()) return false;
     if (sink && !neko_nv_log_sink_stop()) return false;

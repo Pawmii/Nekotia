@@ -23,6 +23,8 @@ UNITS = {
                        "9dc3b7e985b9979c00338c5f764fee6fccb688d97252d3ae18142b911b9f63b6"),
     "os_stubs.c": ("src/kernel/os/os_stubs.c",
                    "f2a170a49b0d78e2d5e7f2362a02067b83fadaf9887ee4b320f5bf947fb4e432"),
+    "registry.c": ("arch/nvalloc/unix/src/registry.c",
+                   "aaf57cff951cf235a9a1a0a62592a00f1b8f08157a74b4f1b738d8180c908485"),
 }
 
 
@@ -540,8 +542,119 @@ NV_STATUS osInitGetAcpiTable(void)
     return source, changes
 
 
+def registry_derivative(source):
+    changes = []
+    def replace(old, new, name):
+        nonlocal source
+        source = exact(source, old, new, name, changes)
+
+    replace('#include <nvos.h>\n', '#include <nvos.h>\n#include <osapi.h>\n#include "registry_boot.h"\n',
+            "actual upstream destroy declaration and native private registry lifetime fixture declarations")
+    replace("static nv_reg_entry_t *the_registry = NULL;",
+            """static nv_reg_entry_t *the_registry = NULL;
+/* Serialized global RM construction; never infer ownership from an
+ * adapter flag or from the presence of individual default keys. */
+static NvBool nativeRegistryInitializing;
+static NvU64 nativeRegistryGeneration, nativeRegistryLastGeneration;
+int neko_nv_registry_native_idle(void)
+{
+    return !nativeRegistryInitializing && !nativeRegistryGeneration && !the_registry;
+}
+int neko_nv_registry_native_seed_allowed(void)
+{
+    return nativeRegistryInitializing && !nativeRegistryGeneration && !the_registry;
+}
+uint64_t neko_nv_registry_native_generation(void)
+{
+    return nativeRegistryGeneration;
+}
+int neko_nv_registry_native_count_is(uint32_t expected)
+{
+    /* A bounded count of the real initial DWORD default list, before
+     * any optional vendor policy writes. No pointer leaves this unit. */
+    const nv_reg_entry_t *entry = the_registry;
+    if (!expected || expected > 1024) return 0;
+    for (NvU32 i = 0; i < expected; ++i)
+    {
+        if (!entry || !entry->regParmStr || entry->type != NV_REGISTRY_ENTRY_TYPE_DWORD)
+            return 0;
+        entry = entry->next;
+    }
+    return entry == NULL;
+}""",
+            "real global head, owner generation, and bounded seeded-list observers")
+    replace("    new_reg = portMemAllocNonPaged(sizeof(nv_reg_entry_t));",
+            "    new_reg = (nv == NULL && neko_nv_registry_alloc_fault(NEKO_NV_REGISTRY_ALLOC_NODE)) ?\n"
+            "        NULL : portMemAllocNonPaged(sizeof(nv_reg_entry_t));",
+            "private global registry node-allocation failure site")
+    replace("        new_ParmStr = portMemAllocNonPaged(parm_size);",
+            "        new_ParmStr = (nv == NULL && neko_nv_registry_alloc_fault(NEKO_NV_REGISTRY_ALLOC_NAME)) ?\n"
+            "            NULL : portMemAllocNonPaged(parm_size);",
+            "private global registry name-allocation failure site")
+    replace("""NV_STATUS RmInitRegistry(void)
+{
+    NV_STATUS rmStatus;
+
+    rmStatus = os_registry_init();
+    if (rmStatus != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "failed to initialize the OS registry!\\n");
+    }
+
+    return rmStatus;
+}""",
+            """NV_STATUS RmInitRegistry(void)
+{
+    NV_STATUS rmStatus;
+
+    /* The native loader serializes this singleton. The probe must release
+     * its private generation before actual vendor system construction. */
+    if (!neko_nv_registry_native_idle())
+        return NV_ERR_STATE_IN_USE;
+    if (nativeRegistryLastGeneration == NV_U64_MAX)
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    nativeRegistryInitializing = NV_TRUE;
+    rmStatus = os_registry_init();
+    if (rmStatus != NV_OK)
+    {
+        NV_PRINTF(LEVEL_ERROR, "failed to initialize the OS registry!\\n");
+        /* Retire ONLY this partial global list, not a previous owner. */
+        RmDestroyRegistry(NULL);
+    }
+    else
+    {
+        nativeRegistryGeneration = ++nativeRegistryLastGeneration;
+    }
+    nativeRegistryInitializing = NV_FALSE;
+
+    return rmStatus;
+}""",
+            "checked single real global generation and partial-seed rollback")
+    replace("""        regFreeEntry(entry);
+    }
+
+    return NV_OK;
+}
+
+static void regCountEntriesAndSize""",
+            """        regFreeEntry(entry);
+    }
+
+    /* The actual upstream global retirement clears its owner generation.
+     * Per-device registry destruction does not affect the global owner. */
+    if (nvp == NULL)
+        nativeRegistryGeneration = 0;
+
+    return NV_OK;
+}
+
+static void regCountEntriesAndSize""",
+            "retire exact global generation after actual upstream list destruction")
+    return source, changes
+
+
 def generate(source, out, verify):
-    result = {"vendor_version": VERSION, "purpose": "native TLS/thread-state and NvLog/DBG failure ownership; immutable MCFG copy contract",
+    result = {"vendor_version": VERSION, "purpose": "native TLS/thread-state, NvLog/DBG, global registry failure ownership; immutable MCFG copy contract",
               "generator_sha256": digest(Path(__file__).read_bytes()), "units": []}
     generated = {}
     for name, (relative, expected) in UNITS.items():
@@ -551,7 +664,7 @@ def generate(source, out, verify):
             raise RuntimeError(f"pinned {VERSION} source checksum mismatch: {relative}")
         change = {"tls.c": tls_derivative, "thread_state.c": thread_derivative,
                   "nvlog.c": nvlog_derivative, "nvlog_printf.c": nvlog_printf_derivative,
-                  "os_stubs.c": os_stubs_derivative}[name]
+                  "os_stubs.c": os_stubs_derivative, "registry.c": registry_derivative}[name]
         actual_source, changes = change(original.decode("utf-8"))
         derivative = actual_source.encode("utf-8")
         if (out / name).resolve() == (source / relative).resolve():

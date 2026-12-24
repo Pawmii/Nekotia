@@ -238,6 +238,9 @@ COMPILED_REPLACEMENTS = {
                        ("threadStateGlobalAlloc", "threadStateGlobalFree", "neko_nv_thread_native_idle")),
     "os_stubs.o": ("os-stubs-native.o", "os_stubs.c",
                    ("osInitGetAcpiTable", "osGetAcpiTable")),
+    "registry.o": ("registry-native.o", "registry.c",
+                   ("RmInitRegistry", "RmDestroyRegistry", "neko_nv_registry_native_idle",
+                    "neko_nv_registry_native_generation")),
     "locks.o": ("gpu-lock-native.o", "locks.c",
                 ("rmGpuLockInfoInit", "rmGpuLockInfoDestroy", "neko_nv_gpu_lock_native_idle",
                  "neko_nv_gpu_lock_native_empty_ready")),
@@ -257,6 +260,8 @@ NATIVE_INIT_HASHES = {
         "9dc3b7e985b9979c00338c5f764fee6fccb688d97252d3ae18142b911b9f63b6"),
     "os-stubs-native.o": ("os_stubs.c", "src/kernel/os/os_stubs.c",
         "f2a170a49b0d78e2d5e7f2362a02067b83fadaf9887ee4b320f5bf947fb4e432"),
+    "registry-native.o": ("registry.c", "arch/nvalloc/unix/src/registry.c",
+        "aaf57cff951cf235a9a1a0a62592a00f1b8f08157a74b4f1b738d8180c908485"),
 }
 
 
@@ -465,6 +470,12 @@ def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=No
     raw_names = set(raw_by_name)
     provenance = native_init_provenance(native_init_manifest, source_dir, raw_by_name)
     provenance.update(gpu_lock_provenance(gpu_lock_manifest, source_dir, raw_by_name))
+    if "registry-native.o" in raw_names:
+        originals = [p for p in vendor_units if p.name == "registry.o"]
+        if (len(originals) != 1 or not source_identity(originals[0], "registry.c") or
+                not all(nm(originals[0]).get(n) == "T" for n in ("RmInitRegistry", "RmDestroyRegistry")) or
+                "neko_nv_registry_native_idle" in nm(originals[0])):
+            raise RuntimeError("expected exactly one actual original pinned registry.c native compilation unit")
     if "gpu-lock-native.o" in raw_names:
         originals = [p for p in vendor_units if p.name == "locks.o"]
         if (len(originals) != 1 or not source_identity(originals[0], "locks.c") or
@@ -720,6 +731,19 @@ def main():
              "_ZN4neko8user_pin7releaseEPKvRNS0_5LeaseEPNS0_11ReleaseInfoE")},
         "exact_vendor_cpu_pin_provider_raw_only": ("user_pages_os.o" in {p.name for p in raw_only}),
         "limitation": "actual native private realized user-page ownership and retained CPU-only backing lease; signed no-GPU integration diagnostic uses private aliases, exact vendor pin/unpin raw only, no NVIDIA RM registration/import authorization, DMA mapping, foreign process or arbitrary physical address"})
+    if any(p.name == "registry-native.o" for p in a.raw_provider):
+        registry_roots = {"RmInitRegistry", "RmDestroyRegistry", "neko_nv_registry_start",
+                          "neko_nv_registry_stop", "neko_nv_registry_boot_check",
+                          "neko_nv_registry_boot_clean", "neko_nv_registry_native_idle",
+                          "neko_nv_registry_native_generation"}
+        retained = sorted(registry_roots & set(prelink) & set(final))
+        if set(retained) != registry_roots:
+            raise RuntimeError("actual signed native registry lifecycle incomplete")
+        report["native_foundations"].append({
+            "facility": "pinned-global-RM-registry-lifetime",
+            "retained_private_lifecycle_symbols": retained,
+            "raw_replacement_source": "arch/nvalloc/unix/src/registry.c",
+            "limitation": "actual global list/defaults, generation ownership and private failure/restart; no user registry policy, no OBJSYS or full RM initialization"})
     if any(p.name == "gpu-lock-native.o" for p in a.raw_provider):
         lock_roots = {"rmGpuLockInfoInit", "rmGpuLockInfoDestroy", "neko_nv_gpu_lock_boot_check",
                       "neko_nv_gpu_lock_boot_clean", "neko_nv_gpu_lock_native_idle",
