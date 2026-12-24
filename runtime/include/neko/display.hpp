@@ -114,6 +114,17 @@ uint32_t count();
 bool info(uint32_t index, Info& out);
 bool owned(uint32_t index);       // someone draws on it (for the console: display 0)
 
+// Read-only evidence from the initial bootloader framebuffer, not a claim to
+// the scanout. Geometry/physical span are immutable; current state is reported
+// under the display registry lock. A replacement is never called bootfb-active.
+enum class BootFramebufferState : uint32_t { None, Invalid, Active, Replaced };
+struct BootFramebufferSnapshot {
+    BootFramebufferState state;
+    uint32_t width, height, pitch, bpp;
+    uint64_t physical, bytes; // exact pitch * height, not mmap padding
+};
+void boot_snapshot(BootFramebufferSnapshot& out);
+
 // Called at boot with the bootloader's framebuffer: registers the bootfb driver as display 0.
 void init(const Framebuffer& fb);
 

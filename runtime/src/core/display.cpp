@@ -214,6 +214,27 @@ const vfs::DeviceOps kFbOps = {fb_read, fb_write, fb_size, fb_close, nullptr, fb
 // ---------------------------------------------------------------- bootfb
 
 const Driver kBootFb = {"bootfb", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+BootFramebufferSnapshot g_boot_framebuffer{};
+const uint8_t* g_boot_virt; // immutable original kernel mapping, never exported
+
+// Only record a boot framebuffer whose entire CPU virtual span is actually
+// mapped to the expected contiguous physical bytes. Bound the evidence walk:
+// a >1 GiB boot display is outside this diagnostic's supported range.
+bool validate_boot_framebuffer(const Device& d, uint64_t bytes) {
+    uint64_t virt = reinterpret_cast<uint64_t>(d.virt);
+    constexpr uint64_t kPhysicalEnd = 1ull << 52;
+    if (!virt || !d.phys || !bytes || bytes > (1ull << 30) ||
+        (virt & (kPage - 1)) || (d.phys & (kPage - 1)) ||
+        d.phys >= kPhysicalEnd || bytes > kPhysicalEnd - d.phys ||
+        bytes - 1 > ~0ull - virt || !vmm::ready() ||
+        vmm::translate(virt) != d.phys ||
+        vmm::translate(virt + bytes - 1) != d.phys + bytes - 1)
+        return false;
+    uint64_t first_boundary = kPage - (virt & (kPage - 1));
+    for (uint64_t off = first_boundary; off < bytes; off += kPage)
+        if (vmm::translate(virt + off) != d.phys + off) return false;
+    return true;
+}
 
 // Displays that need PRESENT show the console only when somebody pushes it: while nobody owns display 0,
 // a thread does that whenever the console has drawn something (at most 30 times a second).
@@ -310,8 +331,38 @@ bool owned(uint32_t index) {
     return index < g_count && g_slots[index].owner != 0;
 }
 
+void boot_snapshot(BootFramebufferSnapshot& out) {
+    sync::ScopedLock guard(g_lock);
+    out = g_boot_framebuffer;
+    if (out.state != BootFramebufferState::Active) return;
+    if (!g_count || !g_slots[0].used) {
+        out.state = BootFramebufferState::Replaced;
+        return;
+    }
+    const Slot& s = g_slots[0];
+    const Device& d = s.dev;
+    if (d.driver != &kBootFb || !(d.flags & kPrimary) || d.width != out.width ||
+        d.height != out.height || d.pitch != out.pitch || d.bpp != out.bpp ||
+        d.phys != out.physical || d.virt != g_boot_virt || d.buffers != 1 || s.shown != 0)
+        out.state = BootFramebufferState::Replaced;
+}
+
 void init(const Framebuffer& fb) {
-    if (!fb.Address || fb.Bpp != 32) return;
+    if (!fb.Address) return;
+    {
+        sync::ScopedLock guard(g_lock);
+        g_boot_framebuffer = {};
+        g_boot_virt = nullptr;
+        g_boot_framebuffer.state = BootFramebufferState::Invalid;
+    }
+    // The registry's driver and userspace ABI support the original XRGB8888
+    // boot framebuffer only. Don't truncate bootloader geometry into it.
+    if (fb.Bpp != 32 || !fb.Width || !fb.Height || !fb.Pitch ||
+        fb.Width > ~0u || fb.Height > ~0u || fb.Pitch > ~0u ||
+        fb.Pitch < fb.Width * 4)
+        return;
+    uint64_t bytes = fb.Pitch * fb.Height;
+    if (bytes > ~0ull - (kPage - 1)) return;
     Device d{};
     d.driver = &kBootFb;
     d.width = uint32_t(fb.Width);
@@ -321,7 +372,15 @@ void init(const Framebuffer& fb) {
     d.format = kFormatXrgb8888;
     d.virt = reinterpret_cast<uint8_t*>(fb.Address);
     d.phys = pmm::virt_to_phys(fb.Address);
-    add(d);
+    const bool verified = validate_boot_framebuffer(d, bytes);
+    // Leave existing display behavior unchanged if provenance is unknown;
+    // that display is simply ineligible for firmware-console attribution.
+    if (add(d) == 0 && verified) {
+        sync::ScopedLock guard(g_lock);
+        g_boot_framebuffer = {BootFramebufferState::Active, d.width, d.height,
+                              d.pitch, d.bpp, d.phys, bytes};
+        g_boot_virt = d.virt;
+    }
 }
 
 }  // namespace neko::display
