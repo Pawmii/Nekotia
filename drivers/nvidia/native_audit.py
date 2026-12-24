@@ -184,6 +184,81 @@ def priority(name):
     return "other-native-abi"
 
 
+# Explicit call-site review of the remaining native imports. This is a
+# semantic planning inventory, not a decision to replace a missing function
+# by a success/false stub. Optional contracts only apply after the native OS
+# proves that the exact capability is absent; a real owner is still required
+# for any reachable allocation, authorization, or hardware operation.
+REVIEWED_BOUNDARIES = (
+    ("desktop-core-or-client", "early-static-config",
+     "system.c: sysConstruct -> _sysInitStaticConfig; os.c: osInitSystemStaticConfig; battery requires ACPI device walk and _BIX/_BIF, not SMBIOS absence",
+     "nv_acpi_is_battery_present nv_is_chassis_notebook"),
+    ("desktop-core-or-client", "system-platform-detection",
+     "system.c: _sysNvSwitchDetection; osinit.c: rm_check_s0ix_regkey_and_platform_support; require genuine platform facts, not guessed false",
+     "os_is_nvswitch_present nv_platform_supports_s0ix"),
+    ("desktop-core-or-client", "system-capability-registration",
+     "system.c: _sysCreateOs -> osRmCapRegisterSys and reverse unregister; actual owned metadata root and hierarchy",
+     "nvidia_caps_root os_nv_cap_create_dir_entry os_nv_cap_create_file_entry os_nv_cap_destroy_entry"),
+    ("desktop-core-or-client", "authenticated-entropy",
+     "os.c: random byte wrapper; libspdm crypt RNG and authenticated GPU/NVLink consumers; actual entropy or explicit failure, never a substitute",
+     "os_get_random_bytes libspdm_random_bytes"),
+    ("desktop-core-or-client", "deferred-rm-execution",
+     "osapi.c: rm_execute_work_item -> RmExecuteWorkItem; locks_common.c: workItemLocksAcquire/Release uses actual system/API/GPU lock state; no pre-OBJSYS callback",
+     "os_queue_work_item os_flush_work_queue os_is_queue_flush_ongoing"),
+    ("desktop-core-or-client", "typed-process-resource-lifetime",
+     "os.c and nv.c: real file-private references, current fd membership for GPU accessibility, VA association and per-open events; not PCI-presence proxies",
+     "nv_get_file_private nv_put_file_private nv_get_state_ptr_from_nvfp nv_match_gpu_os_info nv_is_gpu_accessible nv_acquire_file_va nv_release_file_va nv_post_event"),
+    ("desktop-core-or-client", "authorization",
+     "os.c: osRmCapAcquire/Release; nv-caps.c: validate actual descriptor, retain duplicated descriptor and close only that owned reference; metadata does not authorize",
+     "os_nv_cap_validate_and_dup_fd os_nv_cap_close_fd nv_acquire_fabric_mgmt_cap"),
+    ("desktop-core-or-client", "operational-event-delivery",
+     "nv-report-gpu-op-event.c: valid event level dispatches actual tracepoint; diagnostic sink is not evidence of core or hardware initialization",
+     "nv_emit_tracepoint_gpu_op_event"),
+    ("optional-feature-contract", "acpi-method-transport",
+     "nv-acpi.c: no-ACPI branch returns NV_ERR_NOT_SUPPORTED for these status APIs; real laptop/display/VBIOS paths may still require methods; battery Boolean is separately required",
+     "nv_acpi_ddc_method nv_acpi_dod_method nv_acpi_dsm_method nv_acpi_mux_method nv_acpi_rom_method"),
+    ("optional-feature-contract", "virtualization-build-capability",
+     "os-interface.c: independent non-VGPU_KVM, non-VGX, non-GRID and non-DEVICE_VM build branches explicitly report unsupported/absent; do not infer this from CPU vendor",
+     "os_call_vgpu_vfio os_inject_vgx_msi os_is_grid_supported os_get_grid_csp_support os_device_vm_present"),
+    ("optional-feature-contract", "architecture-and-power-feature",
+     "nv.c: device memory configuration AARCH64-only; idle/not-idle return NV_ERR_NOT_SUPPORTED when runtime PM absent; os-interface.c: Tegra boost needs devfreq service",
+     "nv_get_device_memory_config nv_indicate_idle nv_indicate_not_idle os_tegra_igpu_perf_boost"),
+    ("optional-feature-contract", "accounting-subsystem-gate",
+     "os-interface.c: OS_CGROUP_IMPL_NONE when no supported controller; memacct.c: memacctOneTimeSetup/InitGpuInfo gates absence; no fabricated cgroup, charge, or resource grant",
+     "os_cgroup_implementation os_cgroup_for_pid os_cgroup_get os_cgroup_get_from_fd os_cgroup_parent os_cgroup_put os_dmem_cgroup_state_evict_valuable os_dmem_cgroup_try_charge os_dmem_cgroup_uncharge"),
+    ("optional-feature-contract", "dma-buf-feature-gate",
+     "os-interface.c: os_dma_buf_enabled has an actual build-config absent state; never implies that any real DMA import or mapping succeeded",
+     "os_dma_buf_enabled"),
+    ("optional-feature-service", "imex-channel-namespace",
+     "os.c: osImexChannelIsSupported/Count/Get; nv-caps-imex.c: actual channel namespace and typed descriptor; absence requires native service evidence, never a fake channel",
+     "os_imex_channel_is_supported os_imex_channel_count os_imex_channel_get"),
+    ("device-ownership-and-runtime", "gpu-timer-and-interrupt",
+     "nv-nano-timer.c -> rm_run_nano_timer_callback requires a real GPU; UVM and SoC IRQ callbacks need owned routes, not no-op completions",
+     "nv_cancel_nano_timer nv_create_nano_timer nv_destroy_nano_timer nv_start_nano_timer nv_schedule_uvm_drain_p2p nv_schedule_uvm_isr nv_schedule_uvm_resume_p2p nv_control_soc_irqs"),
+    ("device-ownership-and-runtime", "dma-domain-and-peer-mappings",
+     "nv-dma.c/nv-dmabuf.c: actual domain, IOVA, scatter-gather, peer and import ownership with matched unmap/release; no addresses published before domain authorization",
+     "nv_dma_cache_invalidate nv_dma_import_dma_buf nv_dma_import_from_fd nv_dma_import_sgt nv_dma_is_map_resource_usable nv_dma_map_mmio nv_dma_map_peer nv_dma_release_dma_buf nv_dma_release_sgt nv_dma_unmap_mmio nv_dma_unmap_peer nv_register_peer_io_mem nv_unregister_peer_io_mem os_iommu_sva_bind os_iommu_sva_unbind"),
+    ("device-ownership-and-runtime", "host-frames-and-user-mappings",
+     "nv page registration, PMA/ATS NUMA and file VA mappings require real page pin/compound/range ownership, current process mapping and completed DMA release",
+     "nv_alias_pages nv_alloc_user_mapping nv_free_user_mapping nv_register_phys_pages nv_register_sgt nv_register_user_pages nv_unregister_phys_pages nv_unregister_sgt nv_unregister_user_pages os_alloc_pages_node os_count_tail_pages os_get_page os_get_page_refcount os_put_page os_unlock_user_pages os_numa_memblock_size os_offline_page_at_address"),
+    ("device-ownership-and-runtime", "cache-and-memory-accounting",
+     "os-interface.c: real cache and NUMA operations; kern_mem_sys_ctrl.c: reclaimable memory query; no guessed topology or whole-machine cache effects for unowned pages",
+     "os_flush_cpu_cache_all os_flush_user_cache os_get_numa_node_memory_usage os_get_reclaimable_memory_usage"),
+    ("device-ownership-and-runtime", "gpu-power-reset-and-soc-resource",
+     "nv.c/os-interface.c: real audio dynamic PM and BIF reset capability; os.c: syncpoint aperture query is a real platform resource, not an arbitrary physical range",
+     "nv_audio_dynamic_power os_is_bif_reset_supported nv_get_syncpoint_aperture"),
+)
+
+
+def startup_boundary(name):
+    for boundary, phase, source, names in REVIEWED_BOUNDARIES:
+        if name in names.split():
+            return {"startup_boundary": boundary, "startup_phase": phase,
+                    "source_boundary": source}
+    return {"startup_boundary": "needs-callsite-review", "startup_phase": "unclassified",
+            "source_boundary": "No reviewed call-site contract; not evidence that an import is optional"}
+
+
 def select_raw(vendor_units, raw, providers, source_dir):
     raw_by_name = {p.name: p for p in raw}
     raw_names = set(raw_by_name)
@@ -251,6 +326,13 @@ def test():
     assert classify("__nvoc_class_def_OBJSYS") == "vendor-internal"
     assert classify("nvlink_malloc") == "os-adapter-abi"
     assert classify("_ZN4neko4heap5allocEm") == "kernel-runtime"
+    reviewed = [name for _, _, _, names in REVIEWED_BOUNDARIES for name in names.split()]
+    assert len(reviewed) == len(set(reviewed))
+    assert startup_boundary("nv_acpi_is_battery_present")["startup_phase"] == "early-static-config"
+    assert startup_boundary("os_get_grid_csp_support")["startup_boundary"] == "optional-feature-contract"
+    assert startup_boundary("nv_match_gpu_os_info")["startup_phase"] == "typed-process-resource-lifetime"
+    assert startup_boundary("nv_dma_map_mmio")["startup_boundary"] == "device-ownership-and-runtime"
+    assert startup_boundary("unreviewed_new_import")["startup_boundary"] == "needs-callsite-review"
     print("native audit classification/provider tests passed")
 
 
@@ -313,9 +395,15 @@ def main():
             raw_link["resolved_by_kernel_exports"] = sorted(unresolved & kernel)
             missing = sorted(unresolved - kernel)
             raw_link["actual_missing_after_kernel_export_table"] = [
-                {"symbol": name, "class": classify(name), "milestone": priority(name)}
-                for name in missing]
+                {"symbol": name, "class": classify(name), "milestone": priority(name),
+                 **startup_boundary(name)} for name in missing]
             raw_link["actual_missing_by_milestone"] = dict(sorted(Counter(priority(name) for name in missing).items()))
+            raw_link["actual_missing_by_startup_boundary"] = dict(sorted(Counter(
+                startup_boundary(name)["startup_boundary"] for name in missing).items()))
+            raw_link["startup_boundary_limitations"] = [
+                "Reviewed semantic boundary is not dynamic reachability or evidence that the OS feature is absent.",
+                "Optional-feature-contract means the pinned source provides a conditional absent/unsupported contract, not that adding a callback stub is correct.",
+                "No symbol classification changes link inputs, code generation, signature verification or load authorization."]
             raw_link["actual_external_linux_thunks"] = sorted(
                 name for name in missing if name.startswith(("__x86_indirect_thunk_", "__x86_return_thunk")))
     (a.out / "native.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
