@@ -177,12 +177,22 @@ int neko_nv_dma_pending_request(const nv_state_t *nv, uint32_t *bits, uint64_t *
 }
 
 typedef struct {
+    NekoNvHostFrame descriptor;
+    NvU32 pins; // explicit os_get_page references on this exact owned frame
+} OwnedFrame;
+
+typedef struct Allocation {
     NvU8 *base;
-    NvU32 count;
+    NvU32 count, compoundPages;
     NvBool contiguous;
-    NvU64 refs; // RM owner, explicit references, CPU and device mappings
-    NekoNvHostFrame frames[]; // one per actual OS page, even for contiguous allocations
+    // Each reference protects the actual PMM block(s), not just descriptors.
+    // Keep categories distinct, especially the allocation owner vs raw-page pins.
+    NvU64 refs, ownerRefs, explicitRefs, kernelRefs, testRefs, pagePins;
+    struct Allocation *next;
+    OwnedFrame frames[];
 } Allocation;
+
+static Allocation *allocations;
 
 // Distinct temporary host-only domain for the signed self-test. It validates
 // actual CPU frames and exercises pins, but is not an nv_dma_device_t and
@@ -197,47 +207,221 @@ typedef struct {
     const HostRangeTest *test;
 } HostRangePin;
 
-// As in RM, a caller creating a mapping must already hold a reference.
-static void retain(Allocation *a)
+typedef enum { RefOwner, RefExplicit, RefKernel, RefTest } RefKind;
+
+static Allocation *find_handle_locked(const void *handle)
 {
-    __atomic_add_fetch(&a->refs, 1, __ATOMIC_RELAXED);
+    for (Allocation *a = allocations; a; a = a->next)
+        if (a == handle) return a;
+    return NULL;
 }
 
-static void release(Allocation *a)
+// Only descriptors published by nv_alloc_pages participate. No PFN lookup,
+// HHDM conversion or pointer dereference from an arbitrary physical address.
+static Allocation *find_frame_locked(NvU64 address, NvU32 *index)
 {
-    if (__atomic_sub_fetch(&a->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-        neko_nv_release_pages(a->base, a->count, a->contiguous);
-        portMemFree(a);
+    if (!address || (address & (NEKO_NV_PAGE_SIZE - 1))) return NULL;
+    for (Allocation *a = allocations; a; a = a->next) {
+        if (a->contiguous) {
+            NvU64 first = a->frames[0].descriptor.physical;
+            if (address >= first && (address - first) / NEKO_NV_PAGE_SIZE < a->count) {
+                *index = (NvU32)((address - first) / NEKO_NV_PAGE_SIZE);
+                return a;
+            }
+        } else {
+            for (NvU32 i = 0; i < a->count; ++i)
+                if (a->frames[i].descriptor.physical == address) {
+                    *index = i;
+                    return a;
+                }
+        }
     }
+    return NULL;
+}
+
+static NvU64 *ref_count(Allocation *a, RefKind kind)
+{
+    switch (kind) {
+        case RefOwner: return &a->ownerRefs;
+        case RefExplicit: return &a->explicitRefs;
+        case RefKernel: return &a->kernelRefs;
+        case RefTest: return &a->testRefs;
+    }
+    return NULL;
+}
+
+static int retain_locked(Allocation *a, RefKind kind)
+{
+    NvU64 *n = a ? ref_count(a, kind) : NULL;
+    if (!n || !a->refs || a->refs == ~(NvU64)0 || kind == RefOwner) return 0;
+    ++*n;
+    ++a->refs;
+    return 1;
+}
+
+static int retain(void *handle, RefKind kind)
+{
+    neko_nv_page_registry_lock();
+    int ok = retain_locked(find_handle_locked(handle), kind);
+    neko_nv_page_registry_unlock();
+    return ok;
+}
+
+// Caller holds registry lock; unpublish before unlocking, then release the
+// actual VMM/PMM backing outside this lock.
+static Allocation *retire_locked(Allocation *a)
+{
+    if (a->refs) return NULL;
+    Allocation **link = &allocations;
+    while (*link && *link != a) link = &(*link)->next;
+    if (*link != a) return NULL;
+    *link = a->next;
+    return a;
+}
+
+static void destroy_allocation(Allocation *a)
+{
+    if (!a) return;
+    neko_nv_release_pages(a->base, a->count, a->contiguous);
+    portMemFree(a);
+}
+
+static int release(void *handle, RefKind kind)
+{
+    int ok = 0;
+    Allocation *retired = NULL;
+    neko_nv_page_registry_lock();
+    Allocation *a = find_handle_locked(handle);
+    NvU64 *n = a ? ref_count(a, kind) : NULL;
+    if (n && *n) {
+        --*n;
+        --a->refs;
+        retired = retire_locked(a);
+        ok = 1;
+    }
+    neko_nv_page_registry_unlock();
+    destroy_allocation(retired);
+    return ok;
 }
 
 void NV_API_CALL nv_inc_alloc_refcount(void *handle)
 {
-    retain(handle);
+    if (!retain(handle, RefExplicit))
+        neko_nv_log("[nvidia] invalid explicit allocation retain\n");
 }
 
 void NV_API_CALL nv_dec_alloc_refcount(nv_state_t *nv, void *handle)
 {
-    release(handle);
+    if (!release(handle, RefExplicit))
+        neko_nv_log("[nvidia] invalid explicit allocation release\n");
 }
 
 NV_STATUS NV_API_CALL nv_get_num_phys_pages(void *handle, NvU32 *count)
 {
-    Allocation *a = handle;
-    if (!a || !count) return NV_ERR_INVALID_ARGUMENT;
-    *count = a->count;
-    return NV_OK;
+    if (!count) return NV_ERR_INVALID_ARGUMENT;
+    neko_nv_page_registry_lock();
+    Allocation *a = find_handle_locked(handle);
+    int found = a != NULL;
+    if (a) *count = a->count;
+    neko_nv_page_registry_unlock();
+    return found ? NV_OK : NV_ERR_INVALID_ARGUMENT;
 }
 
 NV_STATUS NV_API_CALL nv_get_phys_pages(void *handle, void *pages, NvU32 *count)
 {
-    Allocation *a = handle;
     const NekoNvHostFrame **out = pages;
-    if (!a || !out || !count) return NV_ERR_INVALID_ARGUMENT;
-    NvU32 n = *count < a->count ? *count : a->count;
-    for (NvU32 i = 0; i < n; ++i) out[i] = &a->frames[i];
-    *count = n;
-    return NV_OK;
+    if (!out || !count) return NV_ERR_INVALID_ARGUMENT;
+    neko_nv_page_registry_lock();
+    Allocation *a = find_handle_locked(handle);
+    int found = a != NULL;
+    if (a) {
+        NvU32 n = *count < a->count ? *count : a->count;
+        for (NvU32 i = 0; i < n; ++i) out[i] = &a->frames[i].descriptor;
+        *count = n;
+    }
+    neko_nv_page_registry_unlock();
+    return found ? NV_OK : NV_ERR_INVALID_ARGUMENT;
+}
+
+// Ownership-scoped analogues of the Linux compound-page reference ABI.
+// NUMA/PMA coherent FB is not supported: these calls can only pin existing
+// allocator-owned system frames. A put must match a previous get on that
+// descriptor, not consume an allocation reference or free some foreign PFN.
+NV_STATUS NV_API_CALL os_get_page(NvU64 address)
+{
+    NvU32 index = 0;
+    NV_STATUS status = NV_ERR_INVALID_ADDRESS;
+    neko_nv_page_registry_lock();
+    Allocation *a = find_frame_locked(address, &index);
+    if (a) {
+        if (a->refs == ~(NvU64)0 || a->frames[index].pins == ~(NvU32)0)
+            status = NV_ERR_INSUFFICIENT_RESOURCES;
+        else {
+            ++a->frames[index].pins;
+            ++a->pagePins;
+            ++a->refs;
+            status = NV_OK;
+        }
+    }
+    neko_nv_page_registry_unlock();
+    return status;
+}
+
+NV_STATUS NV_API_CALL os_put_page(NvU64 address)
+{
+    NvU32 index = 0;
+    NV_STATUS status = NV_ERR_INVALID_ADDRESS;
+    Allocation *retired = NULL;
+    neko_nv_page_registry_lock();
+    Allocation *a = find_frame_locked(address, &index);
+    if (a) {
+        if (!a->frames[index].pins)
+            status = NV_ERR_INVALID_STATE;
+        else {
+            --a->frames[index].pins;
+            --a->pagePins;
+            --a->refs;
+            retired = retire_locked(a);
+            status = NV_OK;
+        }
+    }
+    neko_nv_page_registry_unlock();
+    destroy_allocation(retired);
+    return status;
+}
+
+NvU32 NV_API_CALL os_get_page_refcount(NvU64 address)
+{
+    NvU32 index = 0;
+    // The upstream eviction caller compares refcount > compound page count.
+    // On an unknown/foreign address the ABI has no error result: fail closed,
+    // never imply an unowned frame is free or eligible for eviction/reuse.
+    NvU32 result = ~(NvU32)0;
+    neko_nv_page_registry_lock();
+    Allocation *a = find_frame_locked(address, &index);
+    if (a) {
+        // Compound heads share the whole block's native retention count.
+        // Scatter pages share allocation-wide refs plus their own page pins.
+        NvU64 n = a->contiguous ? a->refs : a->refs - a->pagePins + a->frames[index].pins;
+        // A sibling pin can retain the entire scatter backing even after all
+        // allocation-wide refs drop. The unpinned sibling is still owned RAM.
+        if (!n) n = 1;
+        if (n < ~(NvU32)0) result = (NvU32)n;
+    }
+    neko_nv_page_registry_unlock();
+    return result;
+}
+
+NvU32 NV_API_CALL os_count_tail_pages(NvU64 address)
+{
+    NvU32 index = 0, result = 0;
+    neko_nv_page_registry_lock();
+    Allocation *a = find_frame_locked(address, &index);
+    if (a) result = a->compoundPages;
+    neko_nv_page_registry_unlock();
+    // Zero is deliberately not a valid compound size: paired with the max
+    // refcount sentinel above, an unknown page cannot pass PMA's reuse check.
+    return result;
 }
 
 NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 count, NvU64 pageSize,
@@ -249,6 +433,8 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 count, NvU64 pageSize
     if (!count || !pte) return NV_ERR_INVALID_ARGUMENT;
     if (pageSize != os_page_size || cache != NV_MEMORY_CACHED || node != -1 || unencrypted)
         return NV_ERR_NOT_SUPPORTED;
+    NvU32 compoundPages = neko_nv_compound_pages(count, contiguous);
+    if (!compoundPages) return NV_ERR_NO_MEMORY;
     // Neither branch exposes previous frame contents, even when zeroed is false.
     NvU8 *base = neko_nv_pages(count, contiguous);
     if (!base) return NV_ERR_NO_MEMORY;
@@ -258,20 +444,31 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 count, NvU64 pageSize
         neko_nv_release_pages(base, count, contiguous);
         return NV_ERR_NO_MEMORY;
     }
+    portMemSet(a, 0, sizeof(*a));
     a->base = base;
     a->count = count;
     a->contiguous = contiguous;
-    a->refs = 1;
+    a->compoundPages = compoundPages;
+    a->ownerRefs = a->refs = 1;
     for (NvU32 i = 0; i < count; ++i) {
         NvU64 addr = neko_nv_physical(base, i, contiguous);
-        if ((addr & (NEKO_NV_PAGE_SIZE - 1)) != 0) {
-            release(a);
+        const NvU64 physicalEnd = (NvU64)1 << 52;
+        NvU64 compoundBytes = (NvU64)compoundPages * NEKO_NV_PAGE_SIZE;
+        if (!addr || addr >= physicalEnd || (addr & (NEKO_NV_PAGE_SIZE - 1)) != 0 ||
+            (contiguous && ((!i && ((addr & (compoundBytes - 1)) || compoundBytes > physicalEnd - addr)) ||
+               (i && addr != a->frames[0].descriptor.physical + (NvU64)i * NEKO_NV_PAGE_SIZE)))) {
+            destroy_allocation(a);
             return NV_ERR_INVALID_ADDRESS;
         }
-        a->frames[i].physical = addr;
+        a->frames[i].descriptor.physical = addr;
+        a->frames[i].pins = 0;
     }
+    neko_nv_page_registry_lock();
+    a->next = allocations;
+    allocations = a;
+    neko_nv_page_registry_unlock();
     for (NvU32 i = 0; i < (contiguous ? 1 : count); ++i)
-        pte[i] = a->frames[i].physical;
+        pte[i] = a->frames[i].descriptor.physical;
     *handle = a;
     return NV_OK;
 }
@@ -279,36 +476,56 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 count, NvU64 pageSize
 NV_STATUS NV_API_CALL nv_free_pages(nv_state_t *nv, NvU32 count, NvBool contiguous,
                                     NvU32 cache, void *handle)
 {
-    Allocation *a = handle;
-    if (!a || a->count != count || a->contiguous != contiguous || cache != NV_MEMORY_CACHED)
-        return NV_ERR_INVALID_ARGUMENT;
-    release(a);
-    return NV_OK;
+    Allocation *retired = NULL;
+    NV_STATUS status = NV_ERR_INVALID_ARGUMENT;
+    neko_nv_page_registry_lock();
+    Allocation *a = find_handle_locked(handle);
+    if (a && a->count == count && a->contiguous == contiguous && cache == NV_MEMORY_CACHED) {
+        if (!a->ownerRefs)
+            status = NV_ERR_INVALID_STATE;
+        else {
+            a->ownerRefs = 0;
+            --a->refs;
+            retired = retire_locked(a);
+            status = NV_OK;
+        }
+    }
+    neko_nv_page_registry_unlock();
+    destroy_allocation(retired);
+    return status;
 }
 
 void *NV_API_CALL nv_alloc_kernel_mapping(nv_state_t *nv, void *handle, NvU64 index,
                                          NvU32 offset, NvU64 size, void **mapping)
 {
-    Allocation *a = handle;
-    if (!a || !mapping || index >= a->count || offset >= os_page_size || !size ||
-        size > (a->count - index) * os_page_size - offset)
-        return NULL;
-    retain(a);
-    *mapping = a;
-    return a->base + index * os_page_size + offset;
+    if (!mapping) return NULL;
+    void *address = NULL;
+    neko_nv_page_registry_lock();
+    Allocation *a = find_handle_locked(handle);
+    if (a && index < a->count && offset < os_page_size && size &&
+        size <= (a->count - index) * os_page_size - offset && retain_locked(a, RefKernel)) {
+        *mapping = a;
+        address = a->base + index * os_page_size + offset;
+    }
+    neko_nv_page_registry_unlock();
+    return address;
 }
 
 void NV_API_CALL nv_free_kernel_mapping(nv_state_t *nv, void *handle, void *address, void *mapping)
 {
-    if (mapping && mapping == handle) release(mapping);
+    if (mapping && mapping == handle && !release(mapping, RefKernel))
+        neko_nv_log("[nvidia] invalid kernel mapping release\n");
 }
 
 NV_STATUS NV_API_CALL nv_dma_map_alloc(nv_dma_device_t *dev, NvU64 count, NvU64 *addresses,
                                         NvBool contiguous, NvBool readOnly, void **handle)
 {
-    Allocation *a = handle ? *handle : NULL;
-    if (!a || !addresses || count != a->count || contiguous != a->contiguous)
-        return NV_ERR_INVALID_ARGUMENT;
+    if (!handle || !addresses) return NV_ERR_INVALID_ARGUMENT;
+    neko_nv_page_registry_lock();
+    Allocation *a = find_handle_locked(*handle);
+    int valid = a && count == a->count && contiguous == a->contiguous;
+    neko_nv_page_registry_unlock();
+    if (!valid) return NV_ERR_INVALID_ARGUMENT;
     if (readOnly) return NV_ERR_NOT_SUPPORTED;
     // A valid requested width or a PCI probe is not a DMA grant. No DMAR/
     // IVRS/IOMMU domain service or device ownership exists yet, so no mapping
@@ -342,15 +559,18 @@ static NV_STATUS host_range_pin(const HostRangeTest *test, NvU64 count, NvU64 *a
     NvU64 bytes = contiguous ? count * os_page_size : os_page_size;
     // Validate the entire list before changing anything.
     for (NvU32 i = 0; i < entries; ++i)
-        if (!range_contains(range, a->frames[i].physical, bytes))
+        if (!range_contains(range, a->frames[i].descriptor.physical, bytes))
             return NV_ERR_INVALID_ADDRESS;
     HostRangePin *pin = portMemAllocNonPaged(sizeof(*pin));
     if (!pin) return NV_ERR_NO_MEMORY;
     pin->allocation = a;
     pin->test = test;
-    retain(a);
+    if (!retain(a, RefTest)) {
+        portMemFree(pin);
+        return NV_ERR_INVALID_STATE;
+    }
     for (NvU32 i = 0; i < entries; ++i)
-        addresses[i] = a->frames[i].physical;
+        addresses[i] = a->frames[i].descriptor.physical;
     *handle = pin;
     return NV_OK;
 }
@@ -361,7 +581,7 @@ static NV_STATUS host_range_unpin(const HostRangeTest *test, NvU64 count, void *
     if (!pin || test != pin->test || count != pin->allocation->count)
         return NV_ERR_INVALID_ARGUMENT;
     *handle = NULL;
-    release(pin->allocation);
+    release(pin->allocation, RefTest);
     portMemFree(pin);
     return NV_OK;
 }
@@ -507,8 +727,10 @@ static int check_pages(NvBool contiguous)
     cpu = NULL;
     // Only the explicit allocation reference remains. The borrowed descriptors
     // are still valid; enumeration itself must not leak any additional pins.
-    ok = __atomic_load_n(&held->refs, __ATOMIC_ACQUIRE) == 1 &&
-         check_frame_list(held, pte);
+    neko_nv_page_registry_lock();
+    ok = held->refs == 1 && held->explicitRefs == 1;
+    neko_nv_page_registry_unlock();
+    ok = ok && check_frame_list(held, pte);
 done:
     if (dma) host_range_unpin(&domain, 3, &dma);
     if (cpu) nv_free_kernel_mapping(NULL, held, p, cpu);
@@ -520,4 +742,95 @@ done:
 int neko_nv_pages_check(void)
 {
     return check_constraints() && check_pages(NV_TRUE) && check_pages(NV_FALSE);
+}
+
+// Separate signed diagnostic for physical page refs, using only native
+// allocations and descriptors. No NUMA node, PCI device or DMA mapping.
+static int check_phys_refs_case(NvBool contiguous)
+{
+    NvU64 pte[3] = {0}, phys[3] = {0};
+    const NekoNvHostFrame *frame[3] = {0};
+    NvU32 n = 3, compound = contiguous ? 4 : 1;
+    void *owner = NULL, *mapping = NULL;
+    NvU8 *cpu = NULL;
+    int pin0 = 0, pin1 = 0, ok = 0;
+    if (nv_alloc_pages(NULL, 3, os_page_size, contiguous, NV_MEMORY_CACHED,
+                       NV_TRUE, NV_FALSE, -1, pte, &owner) != NV_OK) return 0;
+    void *held = owner;
+    if (nv_get_phys_pages(held, frame, &n) != NV_OK || n != 3) goto done;
+    for (NvU32 i = 0; i < n; ++i) {
+        if (!frame[i]) goto done;
+        phys[i] = frame[i]->physical;
+        if (!phys[i] || os_get_page_refcount(phys[i]) != 1 ||
+            os_count_tail_pages(phys[i]) != compound)
+            goto done;
+    }
+    // Unaligned/foreign addresses cannot resolve to a registered physical
+    // frame, and a put on an unpinned owned frame cannot consume its owner.
+    if (os_get_page(0) != NV_ERR_INVALID_ADDRESS ||
+        os_put_page(0) != NV_ERR_INVALID_ADDRESS ||
+        os_get_page_refcount(0) != ~(NvU32)0 || os_count_tail_pages(0) != 0 ||
+        os_get_page(phys[0] + 1) != NV_ERR_INVALID_ADDRESS ||
+        os_get_page_refcount(phys[0] + 1) != ~(NvU32)0 ||
+        os_count_tail_pages(phys[0] + 1) != 0 ||
+        os_put_page(phys[2]) != NV_ERR_INVALID_STATE)
+        goto done;
+    // The rounded-up contiguous block owns a fourth buddy frame but that
+    // padding is not an exposed allocation descriptor and cannot be pinned.
+    if (contiguous &&
+        (os_get_page(phys[0] + 3 * os_page_size) != NV_ERR_INVALID_ADDRESS ||
+         os_count_tail_pages(phys[0] + 3 * os_page_size) != 0))
+        goto done;
+
+    if (os_get_page(phys[0]) != NV_OK) goto done;
+    pin0 = 1;
+    if (os_get_page(phys[1]) != NV_OK) goto done;
+    pin1 = 1;
+    if (os_get_page_refcount(phys[0]) != (contiguous ? 3 : 2) ||
+        os_get_page_refcount(phys[1]) != (contiguous ? 3 : 2) ||
+        os_get_page_refcount(phys[2]) != (contiguous ? 3 : 1) ||
+        os_count_tail_pages(phys[1]) != compound)
+        goto done;
+    if (os_put_page(phys[1]) != NV_OK) goto done;
+    pin1 = 0;
+    if (os_put_page(phys[1]) != NV_ERR_INVALID_STATE ||
+        os_get_page_refcount(phys[0]) != 2 ||
+        os_get_page_refcount(phys[1]) != (contiguous ? 2 : 1))
+        goto done;
+
+    cpu = nv_alloc_kernel_mapping(NULL, held, 0, 0, 1, &mapping);
+    if (!cpu || *cpu || os_get_page_refcount(phys[0]) != 3) goto done;
+    *cpu = 0xa5;
+    if (nv_free_pages(NULL, 3, contiguous, NV_MEMORY_CACHED, owner) != NV_OK) goto done;
+    owner = NULL;
+    // Already-dropped owner cannot remove the mapping or explicit physical pin.
+    if (nv_free_pages(NULL, 3, contiguous, NV_MEMORY_CACHED, held) != NV_ERR_INVALID_STATE)
+        goto done;
+    nv_free_kernel_mapping(NULL, held, cpu, mapping);
+    mapping = NULL;
+    // Only the explicit physical page reference remains. The actual backing
+    // still exists, and a fresh legitimate mapping sees our original byte.
+    if (os_get_page_refcount(phys[0]) != 1 ||
+        os_count_tail_pages(phys[0]) != compound)
+        goto done;
+    cpu = nv_alloc_kernel_mapping(NULL, held, 0, 0, 1, &mapping);
+    if (!cpu || *cpu != 0xa5 || os_get_page_refcount(phys[0]) != 2) goto done;
+    nv_free_kernel_mapping(NULL, held, cpu, mapping);
+    mapping = NULL;
+    if (os_get_page_refcount(phys[0]) != 1 || os_put_page(phys[0]) != NV_OK) goto done;
+    pin0 = 0; // last pin retired the allocation and released its backing
+    ok = 1;
+done:
+    if (mapping) nv_free_kernel_mapping(NULL, held, cpu, mapping);
+    if (pin1) os_put_page(phys[1]);
+    if (pin0) os_put_page(phys[0]);
+    if (owner) nv_free_pages(NULL, 3, contiguous, NV_MEMORY_CACHED, owner);
+    return ok;
+}
+
+int neko_nv_phys_refs_check(void)
+{
+    return !neko_nv_compound_pages(0, 0) &&
+           neko_nv_compound_pages(3, 0) == 1 && neko_nv_compound_pages(3, 1) == 4 &&
+           check_phys_refs_case(NV_TRUE) && check_phys_refs_case(NV_FALSE);
 }

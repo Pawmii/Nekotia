@@ -15,7 +15,15 @@ typedef struct {
 void *neko_nv_pages(uint32_t count, int contiguous);
 void neko_nv_release_pages(void *base, uint32_t count, int contiguous);
 uint64_t neko_nv_physical(void *base, uint32_t index, int contiguous);
+// Physical compound geometry of the native allocation (including buddy
+// padding, which is never handed out as an independently owned frame).
+uint32_t neko_nv_compound_pages(uint32_t count, int contiguous);
+// Serialize the private C allocation/frame reference registry. Do not
+// allocate/free PMM backing or call VMM while holding this lock.
+void neko_nv_page_registry_lock(void);
+void neko_nv_page_registry_unlock(void);
 int neko_nv_pages_check(void);
+int neko_nv_phys_refs_check(void);
 
 #ifdef __cplusplus
 }

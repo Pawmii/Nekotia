@@ -16,8 +16,21 @@ struct Range {
     Range* next;
 };
 sync::SpinLock lock{};
+sync::SpinLock registry_lock{};
 Range* ranges;
 }
+
+extern "C" uint32_t neko_nv_compound_pages(uint32_t count, int contiguous) {
+    if (!count) return 0;
+    if (!contiguous) return 1; // scatter path uses map_fresh's order-0 frames
+    if (count > (1u << pmm::kMaxOrder)) return 0;
+    // PMM alloc_contiguous rounds to a buddy block of exactly this order.
+    uint32_t frames = 1;
+    while (frames < count) frames <<= 1;
+    return frames;
+}
+extern "C" void neko_nv_page_registry_lock() { registry_lock.lock(); }
+extern "C" void neko_nv_page_registry_unlock() { registry_lock.unlock(); }
 
 extern "C" void* neko_nv_pages(uint32_t count, int contiguous) {
     if (!count || count > pmm::free_pages()) return nullptr;
