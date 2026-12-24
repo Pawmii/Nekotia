@@ -173,6 +173,17 @@ int64_t create_per_open_device(const char* path, const PerOpenDeviceOps* ops, vo
 int64_t mkdir_owned(const char* path, const void* owner, uint32_t& generation);
 int64_t create_owned_device(const char* path, const DeviceOps* ops, void* context,
                             const void* owner, uint32_t& generation);
+// Immutable, seekable read-only metadata device (<=64 KiB). Copies the
+// supplied kernel buffer into permanent native VFS storage. No callback,
+// path string pointer, or context supplied by a loadable module is kept.
+// The opaque cookie is only compared, not dereferenced.
+int64_t create_owned_metadata(const char* path, const void* bytes, uint64_t size,
+                              const void* owner, uint32_t& generation);
+// Observational check only: pin a readable fd from the current process,
+// verify exact permanent metadata type, owner, canonical path, generation
+// and live node identity. Detached old opens remain readable but fail this
+// check, even if that path is recreated. No fd grant, transfer, or close.
+int64_t check_owned_metadata_fd(uint64_t fd, const void* owner);
 int64_t check_owned(const char* path, const void* owner, uint32_t generation);
 int64_t remove_owned(const char* path, const void* owner, uint32_t generation);
 // Integration-boot regression only, before userspace publication: isolated

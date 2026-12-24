@@ -1269,10 +1269,43 @@ int64_t create_per_open_device(const char* path, const PerOpenDeviceOps* ops, vo
 
 namespace {
 
+// Permanent native metadata backend. A copied payload can outlive
+// unregistration or a failed load of the signed module that supplied it.
+// Neither its operations nor its data/path storage refer to module code.
+constexpr uint64_t kOwnedMetadataMax = 64 * 1024;
+struct OwnedMetadata {
+    uint64_t size;
+    uint32_t generation;
+    char path[kMaxPath];
+    // Immutable bytes are stored directly after this header.
+    const uint8_t* bytes() const { return reinterpret_cast<const uint8_t*>(this + 1); }
+};
+
+int64_t metadata_open(void*, uint32_t flags) {
+    return (flags & kRead) && !(flags & kWrite) ? 0 : kErrAccess;
+}
+int64_t metadata_read(void* context, uint64_t offset, void* buffer, uint64_t length) {
+    auto* m = static_cast<const OwnedMetadata*>(context);
+    if (offset >= m->size || !length) return 0;
+    uint64_t count = m->size - offset;
+    if (count > length) count = length;
+    mem::copy(buffer, m->bytes() + offset, count);
+    return int64_t(count);
+}
+uint64_t metadata_size(void* context) {
+    return static_cast<const OwnedMetadata*>(context)->size;
+}
+void metadata_release(void* context) { heap::free(context); }
+
+const DeviceOps kOwnedMetadataOps{
+    metadata_read, nullptr, metadata_size, nullptr, metadata_release,
+    metadata_open, nullptr, nullptr, nullptr
+};
+
 // Owned creation is distinct from ordinary make(). In particular, do not
 // adopt an existing unowned directory or file just because its path matches.
 int64_t create_owned(const char* path, Type type, const DeviceOps* ops, void* context,
-                     const void* owner, uint32_t& generation) {
+                     const void* owner, uint32_t& generation, OwnedMetadata* metadata = nullptr) {
     generation = 0;
     if (!owner || (type != Type::Directory && (type != Type::Device || !ops)))
         return kErrBadArgument;
@@ -1293,6 +1326,9 @@ int64_t create_owned(const char* path, Type type, const DeviceOps* ops, void* co
     n->owned_subtree = 1;
     n->ops = ops;
     n->context = context;
+    // Set the payload's generation before publication, under the same
+    // namespace lock. A racing open never observes an unbound identity.
+    if (metadata) metadata->generation = n->owner_generation;
     attach(dir, n);
     for (Node* a = dir; a; a = a->parent) ++a->owned_subtree;
     generation = n->owner_generation;
@@ -1311,6 +1347,23 @@ int64_t lookup_owned(const char* path, const void* owner, uint32_t generation, N
     return owned_ancestry(n, owner);
 }
 
+bool owned_metadata_matches(File* file, const void* owner) {
+    if (!file || !owner) return false;
+    Locked guard;
+    Node* n = file->node;
+    if (!(file->flags & kRead) || (file->flags & kWrite) ||
+        n->type != Type::Device || n->ops != &kOwnedMetadataOps ||
+        n->owner_cookie != owner || !n->linked || !n->parent)
+        return false;
+    auto* m = static_cast<const OwnedMetadata*>(n->context);
+    Node* live = nullptr;
+    // The open File pins n. Resolve the immutable canonical name and
+    // generation under g_lock, then require that precise live node, not
+    // just a path or cookie that happens to match a recreated file.
+    return m && m->generation == n->owner_generation &&
+        lookup_owned(m->path, owner, m->generation, live) == 0 && live == n;
+}
+
 } // namespace
 
 int64_t mkdir_owned(const char* path, const void* owner, uint32_t& generation) {
@@ -1320,6 +1373,42 @@ int64_t mkdir_owned(const char* path, const void* owner, uint32_t& generation) {
 int64_t create_owned_device(const char* path, const DeviceOps* ops, void* context,
                             const void* owner, uint32_t& generation) {
     return create_owned(path, Type::Device, ops, context, owner, generation);
+}
+
+int64_t create_owned_metadata(const char* path, const void* bytes, uint64_t size,
+                              const void* owner, uint32_t& generation) {
+    generation = 0;
+    if (!owner || (size && !bytes)) return kErrBadArgument;
+    if (int64_t e = canonical_owned_path(path)) return e;
+    if (size > kOwnedMetadataMax) return kErrLimit;
+    // Caller supplies valid kernel bytes, never a userspace pointer. Copy
+    // them before publishing the node; future reads use only kernel memory.
+    auto* m = static_cast<OwnedMetadata*>(heap::alloc(sizeof(OwnedMetadata) + size));
+    if (!m) return kErrNoMemory;
+    m->size = size;
+    m->generation = 0;
+    str::copy(m->path, path, sizeof(m->path));
+    if (size) mem::copy(m + 1, bytes, size);
+    int64_t e = create_owned(m->path, Type::Device, &kOwnedMetadataOps, m,
+                             owner, generation, m);
+    if (e < 0) heap::free(m);
+    return e;
+}
+
+int64_t check_owned_metadata_fd(uint64_t fd, const void* owner) {
+    auto* p = proc::current();
+    if (!p || !owner || fd >= proc::kMaxFiles) return kErrBadFd;
+    File* file;
+    {
+        // Acquire an actual open file reference while its current-process
+        // fd slot is locked. The slot may be closed/reused after this.
+        sync::ScopedLock guard(p->lock);
+        file = dup(p->files[fd]);
+    }
+    if (!file) return kErrBadFd;
+    bool valid = owned_metadata_matches(file, owner);
+    close(file); // release only our temporary ref; never the caller's fd
+    return valid ? 0 : kErrBadFd;
 }
 
 int64_t check_owned(const char* path, const void* owner, uint32_t generation) {
@@ -1390,6 +1479,69 @@ bool fixture_create(const char* path, const void* owner, uint8_t value,
 bool fixture_byte(File* f, uint8_t expected) {
     uint8_t byte = 0;
     return read(f, &byte, sizeof(byte)) == 1 && byte == expected;
+}
+
+bool metadata_bytes(File* file, const uint8_t* expected, uint64_t size) {
+    uint8_t bytes[16] = {};
+    uint8_t tail = 0;
+    return size <= sizeof(bytes) && seek(file, 0, kSeekSet) == 0 &&
+           read(file, bytes, size) == int64_t(size) &&
+           mem::compare(bytes, expected, size) == 0 &&
+           read(file, &tail, 1) == 0;
+}
+
+bool immutable_metadata_check(const char* path, const void* owner, const void* other_owner) {
+    constexpr uint8_t old_payload[] = {'o','l','d','\n'};
+    constexpr uint8_t new_payload[] = {'n','e','w','\n'};
+    uint8_t source[sizeof(old_payload)];
+    mem::copy(source, old_payload, sizeof(source));
+    uint32_t old_id = 0, new_id = 0;
+    File *old = nullptr, *fresh = nullptr, *bad = nullptr;
+    bool ok = [&]() {
+        uint32_t rejected = ~0u;
+        if (create_owned_metadata(path, source, kOwnedMetadataMax + 1, owner, rejected) != kErrLimit ||
+            rejected != 0 ||
+            create_owned_metadata(path, source, sizeof(source), owner, old_id) != 0)
+            return false;
+        // The caller's source buffer can go away/change immediately.
+        mem::set(source, 0xff, sizeof(source));
+        Stat st{};
+        if (stat(path, st) != 0 || st.type != Type::Device ||
+            st.size != sizeof(old_payload) ||
+            open(path, kWrite, bad) != kErrAccess ||
+            open(path, kRead | kWrite | kTruncate, bad) != kErrAccess ||
+            open(path, kRead, old) != 0 ||
+            !owned_metadata_matches(old, owner) || owned_metadata_matches(old, other_owner) ||
+            !metadata_bytes(old, old_payload, sizeof(old_payload)) ||
+            write(old, source, sizeof(source)) != kErrAccess ||
+            truncate(old, 0) != kErrAccess)
+            return false;
+
+        uint32_t stale = old_id;
+        if (remove_owned(path, owner, old_id) != 0) return false;
+        old_id = 0;
+        if (owned_metadata_matches(old, owner) ||
+            !metadata_bytes(old, old_payload, sizeof(old_payload)) ||
+            create_owned_metadata(path, new_payload, sizeof(new_payload), owner, new_id) != 0 ||
+            new_id == stale ||
+            remove_owned(path, owner, stale) != kErrNotFound ||
+            open(path, kRead, fresh) != 0)
+            return false;
+        // Both opens have native kernel storage but only the new linked
+        // generation qualifies for the exact typed identity check.
+        return !owned_metadata_matches(old, owner) &&
+               owned_metadata_matches(fresh, owner) &&
+               metadata_bytes(old, old_payload, sizeof(old_payload)) &&
+               metadata_bytes(fresh, new_payload, sizeof(new_payload)) &&
+               check_owned_metadata_fd(~0ull, owner) == kErrBadFd;
+    }();
+    close(bad);
+    close(old);
+    close(fresh);
+    bool clean = true;
+    if (old_id) clean &= remove_owned(path, owner, old_id) == 0;
+    if (new_id) clean &= remove_owned(path, owner, new_id) == 0;
+    return ok && clean;
 }
 
 } // namespace
@@ -1481,7 +1633,8 @@ bool owned_namespace_check() {
         alias = nullptr;
         return __atomic_load_n(&new_state->releases, __ATOMIC_ACQUIRE) == 1 &&
                __atomic_load_n(&old_state->closes, __ATOMIC_ACQUIRE) == 1 &&
-               __atomic_load_n(&old_state->releases, __ATOMIC_ACQUIRE) == 1;
+               __atomic_load_n(&old_state->releases, __ATOMIC_ACQUIRE) == 1 &&
+               immutable_metadata_check(probe, &cookie, &other_cookie);
     }();
 
     // Always release our actual references and only remove owned fixture
