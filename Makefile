@@ -763,6 +763,55 @@ $(BUILD)/nekotia-test.iso: $(BUILD)/nekotia.elf $(BUILD)/limine.conf $(BUILD)/in
 	sed 's/^\( *cmdline:\).*/\1 test$(if $(DEADLINE_PROFILE), $(DEADLINE_PROFILE))$(if $(filter 1,$(NV_MMIO_SMOKE)), owned-mmio-test)/' $(BUILD)/limine.conf > $(BUILD)/limine-test.conf
 	$(call make-iso,$(BUILD)/limine-test.conf,$@,$(BUILD)/iso_root_test)
 
+# Separate signed native fixture for the real non-returning single-CPU panic.
+# No ordinary test exit, scratch disks, NIC, passthrough or timeout-as-pass alone.
+.PHONY: test-panic-early
+test-panic-early:
+	$(MAKE) BUILD=build/panic-early-fixture NVIDIA=0 NVIDIA_FW_DIR= PANIC_EARLY_PROFILE=1 panic-early-run
+
+ifeq ($(BUILD),build/panic-early-fixture)
+ifneq ($(PANIC_EARLY_PROFILE),1)
+$(error isolated panic-early-fixture build requires PANIC_EARLY_PROFILE=1)
+endif
+endif
+ifneq ($(strip $(PANIC_EARLY_PROFILE)),)
+ifneq ($(PANIC_EARLY_PROFILE):$(NVIDIA):$(BUILD):$(MAKECMDGOALS),1:0:build/panic-early-fixture:panic-early-run)
+$(error panic fixture requires its isolated non-NVIDIA fatal-run target)
+endif
+ifeq ($(strip $(OVMF)),)
+$(error panic fixture requires both BIOS and UEFI)
+endif
+ifneq ($(words $(QEMU)),1)
+$(error panic fixture requires one QEMU executable, not additional flags)
+endif
+ifneq ($(filter 1,$(NV_PRIVATE_STACK) $(NV_PRIVATE_GL_STACK) $(NV_PRIVATE_COMPOSE_STACK) $(NV_DMAR_SMOKE) $(NV_HEADLESS_SMOKE) $(NV_LOADER_SMOKE) $(NV_COMPOSE_IPC_SMOKE) $(NV_EGL_LOADER_SMOKE) $(NV_MMIO_SMOKE) $(NV_DMA_PREFLIGHT) $(NV_MIXED_RAM_SMOKE) $(NV_PCI_ROUTE_SMOKE)),)
+$(error panic fixture cannot combine with other special/private stacks)
+endif
+ifneq ($(strip $(DEADLINE_PROFILE) $(EDU_IRQ_PROFILE) $(NV_FW_REJECTION) $(NVIDIA_FW_DIR)),)
+$(error panic fixture cannot include other diagnostic profiles or GPU firmware)
+endif
+KERNEL_FLAGS += -DNEKO_PANIC_EARLY_FIXTURE=1
+
+$(BUILD)/nekotia-panic-test.iso: $(BUILD)/nekotia.elf $(BUILD)/limine.conf $(BUILD)/initrd.tar
+	sed 's/^\( *cmdline:\).*/\1 test panic-early-test nosound/' $(BUILD)/limine.conf > $(BUILD)/limine-panic-test.conf
+	$(call make-iso,$(BUILD)/limine-panic-test.conf,$@,$(BUILD)/iso_root_panic_test)
+
+.PHONY: panic-early-run
+panic-early-run: $(BUILD)/nekotia-panic-test.iso
+	@test -r "$(OVMF)" || { echo "panic fixture: OVMF firmware unavailable" >&2; exit 1; }
+	@set -eu; result=0; for mode in bios uefi; do \
+	  log="$(BUILD)/panic-$$mode.log"; set --; \
+	  if [ "$$mode" = uefi ]; then set -- -bios "$(OVMF)"; fi; \
+	  echo "== intentional native fatal diagnostic ($$mode, one CPU)"; status=0; \
+	  timeout --kill-after=5s 25s $(QEMU) -M q35 -accel tcg -cpu qemu64,+smep,+smap -smp 1 -m 256M \
+	    -vga none -display none -monitor none -serial stdio -nic none -no-reboot -no-shutdown \
+	    -boot d -cdrom "$<" "$$@" > "$$log" 2>&1 || status=$$?; \
+	  printf '%s\n' "$$status" > "$(BUILD)/panic-$$mode.exit-status"; \
+	  if [ "$$status" = 124 ] && awk '{sub(/\r$$/, ""); if ($$0 == "[serial] native UART TX probe") {n[1]++; p[1]=NR} if ($$0 == "[serial] local TX drain verified (not receiver)") {n[2]++; p[2]=NR} if ($$0 == "[drivers] /lib/drivers/platform.drv verified and loaded") {n[3]++; p[3]=NR} else if ($$0 ~ /^\[drivers\]/) bad=1; if ($$0 == "[neko] SMP: 1 of 1 CPU(s) online") {n[4]++; p[4]=NR} if ($$0 == "[panic-fixture] invoking intentional kernel panic") {n[5]++; p[5]=NR} if ($$0 == "[panic-early] STOP 0x000000E2") {n[6]++; p[6]=NR} else if ($$0 ~ /^\[panic-early\]/) bad=1; if ($$0 ~ /^\[panic-fixture\] REFUSED:/ || $$0 ~ /^selftest:/) bad=1; gsub(/\033\[[0-9;]*[a-zA-Z]/, ""); if ($$0 ~ /^ +STOP 0x000000E2 +KERNEL_PANIC *$$/) {n[7]++; p[7]=NR} if ($$0 ~ /^ +message +intentional early serial diagnostic test *$$/) {n[8]++; p[8]=NR} if ($$0 ~ /^ +Hold R for 3 seconds to reboot\.  Report the STOP code and the call stack;/) {n[9]++; p[9]=NR}} END {for (i=1;i<=9;i++) if (n[i]!=1 || (i>1 && p[i]<=p[i-1])) bad=1; exit !!bad}' "$$log"; then \
+	    echo "panic fixture ($$mode): measured intentional fatal report and bounded non-return (timeout 124; not ordinary selftest success)"; \
+	  else result=1; echo "panic fixture ($$mode): FAILED (status $$status, log: $$log)" >&2; fi; done; exit "$$result"
+endif
+
 # Disks: `make run` attaches build/disk.img (created once, kept between runs) as /dev/vda;
 # `make test` a fresh scratch disk the self test writes to.
 DISK       ?= $(BUILD)/disk.img
