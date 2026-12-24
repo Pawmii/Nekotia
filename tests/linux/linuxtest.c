@@ -931,6 +931,254 @@ static void concurrent_shared_maps(void) {
     check(ok,"SMP shared maps: distinct worker backing, bounded map/unmap and real fork of stable inherited map");
 }
 
+// Ordinary, process-owned descriptor transactions only. Expected failures
+// never use numbers copied out by a failed syscall. We compare a fresh
+// duplicate of our own harmless File to a previously measured free slot.
+static int next_owned_slot(int source) {
+    int fd=dup(source);
+    if (fd>=0 && close(fd)<0) return -1;
+    return fd;
+}
+
+static int no_descriptor_leak(int source,int expected) {
+    return expected>=0 && next_owned_slot(source)==expected;
+}
+
+static int fill_owned_slots(int source,int slots[64],unsigned *count) {
+    *count=0;
+    while (*count<64) {
+        int fd=dup(source);
+        if (fd<0) return errno==EMFILE;
+        slots[(*count)++]=fd;
+    }
+    return 0; // bounded native table, never allocate more than our fixture
+}
+
+static void close_owned_slots(int slots[64],unsigned count) {
+    while (count) close(slots[--count]);
+}
+
+static int pair_flags(int fd) {
+    int flags=fcntl(fd,F_GETFL);
+    return flags>=0 && (flags&O_NONBLOCK) && fcntl(fd,F_GETFD)==FD_CLOEXEC;
+}
+
+static void pair_output_transactions(void) {
+    int own=open("/dev/null",O_RDONLY|O_CLOEXEC),ok=0;
+    uint8_t *pages=MAP_FAILED;
+    if (own<0) { check(0,"pair reservation fixture");return; }
+    int expected=next_owned_slot(own);
+    pages=mmap(NULL,SH_BYTES,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (pages!=MAP_FAILED && expected>=0) {
+        int *out=(int*)(pages+SH_PAGE);
+        int *cross=out-1;
+        cross[0]=-91;out[0]=-92;out[1]=-93;
+        if (mprotect(out,SH_PAGE,PROT_READ)==0) {
+            ok=pipe2(cross,O_CLOEXEC|O_NONBLOCK)==-1 && errno==EFAULT &&
+                cross[0]==-91 && cross[1]==-92 && no_descriptor_leak(own,expected);
+            check(ok,"pipe2 rejects protected pair output without publishing any FD");
+            // socketpair has actual output copy after reserving; a failed
+            // cross-page copy may have modified its writable prefix. Do not
+            // interpret that prefix as a descriptor, only check our next dup.
+            ok=socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0,cross)==-1 &&
+                errno==EFAULT && out[0]==-92 && no_descriptor_leak(own,expected);
+            check(ok,"socketpair protected partial copyout rolls back both ordinary FDs");
+            ok=socketpair(AF_UNIX,SOCK_STREAM,0,out)==-1 && errno==EFAULT &&
+                out[0]==-92 && out[1]==-93 && no_descriptor_leak(own,expected);
+            check(ok,"socketpair read-only output leaves no allocated descriptors");
+        } else check(0,"pair fixture page protection");
+        munmap(pages,SH_BYTES);
+    } else {
+        check(0,"pair protected-output fixture allocation");
+        if (pages!=MAP_FAILED) munmap(pages,SH_BYTES);
+    }
+
+    int owned[64];unsigned count=0;
+    ok=fill_owned_slots(own,owned,&count) && count>0;
+    if (ok) {
+        int hole=owned[--count];close(hole);
+        int out[2]={-91,-92};
+        ok=pipe2(out,O_CLOEXEC)==-1 && errno==EMFILE && out[0]==-91 && out[1]==-92 &&
+           no_descriptor_leak(own,hole);
+        check(ok,"one free slot: pipe pair reservation fails atomically");
+        ok=socketpair(AF_UNIX,SOCK_STREAM,0,out)==-1 && errno==EMFILE &&
+           out[0]==-91 && out[1]==-92 && no_descriptor_leak(own,hole);
+        check(ok,"one free slot: socketpair reservation fails atomically");
+    } else check(0,"bounded ordinary slot fixture reaches EMFILE");
+    close_owned_slots(owned,count);
+
+    int pair[2];
+    char got=0;
+    ok=pipe2(pair,O_CLOEXEC|O_NONBLOCK)==0;
+    if (ok) {
+        ok=pair_flags(pair[0]) && pair_flags(pair[1]) && write(pair[1],"p",1)==1 &&
+            read(pair[0],&got,1)==1 && got=='p';
+        close(pair[0]);close(pair[1]);
+    }
+    check(ok,"pipe2 commits both usable FDs and final CLOEXEC/nonblock flags");
+    ok=socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0,pair)==0;
+    if (ok) {
+        ok=pair_flags(pair[0]) && pair_flags(pair[1]) && write(pair[0],"s",1)==1 &&
+            read(pair[1],&got,1)==1 && got=='s';
+        close(pair[0]);close(pair[1]);
+    }
+    check(ok,"socketpair commits both usable FDs and final flags");
+    close(own);
+}
+
+union rights_buffer {
+    struct cmsghdr aligned;
+    unsigned char bytes[CMSG_SPACE(2*sizeof(int))];
+};
+
+static ssize_t send_owned_rights(int sock,const int *fds,unsigned n,char tag,int malformed) {
+    union rights_buffer c={0};
+    struct iovec io={&tag,1};
+    struct msghdr msg={.msg_iov=&io,.msg_iovlen=1,.msg_control=c.bytes,
+                       .msg_controllen=CMSG_LEN(n*sizeof(int))};
+    struct cmsghdr *h=CMSG_FIRSTHDR(&msg);
+    h->cmsg_level=SOL_SOCKET;h->cmsg_type=SCM_RIGHTS;
+    h->cmsg_len=CMSG_LEN(n*sizeof(int))-(malformed?1u:0u);
+    memcpy(CMSG_DATA(h),fds,n*sizeof(int));
+    return sendmsg(sock,&msg,0);
+}
+
+static int checked_one_right(struct msghdr *m,size_t capacity,int wanted_flags,char expected) {
+    if (m->msg_controllen<CMSG_LEN(sizeof(int)) || m->msg_controllen>capacity ||
+        m->msg_flags!=wanted_flags) return 0;
+    struct cmsghdr *h=CMSG_FIRSTHDR(m);
+    if (!h || h->cmsg_level!=SOL_SOCKET || h->cmsg_type!=SCM_RIGHTS ||
+        h->cmsg_len!=CMSG_LEN(sizeof(int))) return 0;
+    int fd;memcpy(&fd,CMSG_DATA(h),sizeof(fd));
+    char got=0;
+    // The descriptor was returned by a successful receive from our own
+    // paired endpoints. It must name our harmless memfd.
+    int ok=fd>=0 && fcntl(fd,F_GETFD)==FD_CLOEXEC && pread(fd,&got,1,0)==1 && got==expected;
+    if (fd>=0) close(fd);
+    return ok;
+}
+
+static struct msghdr receive_header(struct iovec *io,void *control,size_t capacity) {
+    struct msghdr m={.msg_iov=io,.msg_iovlen=1,.msg_control=control,.msg_controllen=capacity};
+    return m;
+}
+
+static void owned_scm_transactions(void) {
+    int fds[2]={shared_file("scm-fixture-a",1),shared_file("scm-fixture-b",1)},sv[2]={-1,-1};
+    if (fds[0]<0 || fds[1]<0 || pwrite(fds[0],"A",1,0)!=1 || pwrite(fds[1],"B",1,0)!=1 ||
+        socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK,0,sv)<0) {
+        check(0,"owned SCM fixture");goto done;
+    }
+    union rights_buffer c={0};
+    char byte=0;
+    struct iovec io={&byte,1};
+    int slot=next_owned_slot(fds[0]);
+    struct msghdr m=receive_header(&io,c.bytes,sizeof(c.bytes));
+    int ok=slot>=0 && send_owned_rights(sv[0],fds,1,'P',0)==1 &&
+        recvmsg(sv[1],&m,MSG_PEEK|MSG_CMSG_CLOEXEC)==1 && byte=='P' &&
+        m.msg_controllen==0 && m.msg_flags==MSG_CTRUNC && no_descriptor_leak(fds[0],slot);
+    check(ok,"SCM MSG_PEEK reports omitted own descriptor and keeps queued message");
+    m=receive_header(&io,c.bytes,sizeof(c.bytes));byte=0;
+    ok=recvmsg(sv[1],&m,MSG_CMSG_CLOEXEC)==1 && byte=='P' &&
+        checked_one_right(&m,sizeof(c.bytes),0,'A') && no_descriptor_leak(fds[0],slot);
+    check(ok,"actual SCM receive after peek commits own File and CLOEXEC");
+
+    size_t short_capacity=CMSG_LEN(sizeof(int));
+    m=receive_header(&io,c.bytes,short_capacity);byte=0;
+    ok=send_owned_rights(sv[0],fds,2,'T',0)==1 &&
+        recvmsg(sv[1],&m,MSG_CMSG_CLOEXEC)==1 && byte=='T' &&
+        m.msg_controllen==short_capacity && checked_one_right(&m,short_capacity,MSG_CTRUNC,'A') &&
+        no_descriptor_leak(fds[0],slot);
+    check(ok,"SCM short CMSG_LEN returns only fitting prefix with CTRUNC");
+
+    m=receive_header(&io,NULL,0);byte=0;
+    ok=send_owned_rights(sv[0],fds,1,'N',0)==1 &&
+        recvmsg(sv[1],&m,0)==1 && byte=='N' && m.msg_controllen==0 &&
+        m.msg_flags==MSG_CTRUNC && no_descriptor_leak(fds[0],slot);
+    check(ok,"SCM no control buffer drops own attachment with explicit CTRUNC");
+
+    m=receive_header(&io,NULL,0);
+    ok=send_owned_rights(sv[0],fds,1,'M',1)==-1 && errno==EINVAL &&
+        recvmsg(sv[1],&m,MSG_DONTWAIT)==-1 && errno==EAGAIN;
+    check(ok,"SCM malformed standard control length rejected without queuing a message");
+
+    int owned[64];unsigned count=0;
+    ok=fill_owned_slots(fds[0],owned,&count) && count>0;
+    if (ok) {
+        int hole=owned[--count];close(hole);
+        m=receive_header(&io,c.bytes,sizeof(c.bytes));byte=0;
+        ok=send_owned_rights(sv[0],fds,2,'F',0)==1 &&
+            recvmsg(sv[1],&m,MSG_CMSG_CLOEXEC)==1 && byte=='F' &&
+            checked_one_right(&m,sizeof(c.bytes),MSG_CTRUNC,'A') && no_descriptor_leak(fds[0],hole);
+        check(ok,"SCM one available slot commits only own fitting FD prefix");
+    } else check(0,"SCM bounded ordinary descriptor table fixture");
+    close_owned_slots(owned,count);
+
+    // Three deterministic user-output failures on our own pages. These
+    // consume the ordinary message; no byte replay or authority is claimed.
+    uint8_t *page=mmap(NULL,SH_PAGE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (page==MAP_FAILED) check(0,"SCM read-only buffers");
+    else {
+        for (unsigned phase=0;phase<3;++phase) {
+            if (mprotect(page,SH_PAGE,PROT_READ|PROT_WRITE)<0) { check(0,"SCM restore fixture page");break; }
+            memset(page,0x5a,SH_PAGE);
+            io.iov_base=phase==1?(void*)(page+128):&byte;
+            m=receive_header(&io,phase==0?page+128:c.bytes,sizeof(c.bytes));
+            struct msghdr *out=&m;
+            if (phase==2) { memcpy(page,&m,sizeof(m));out=(struct msghdr*)page; }
+            if (mprotect(page,SH_PAGE,PROT_READ)<0) { check(0,"SCM protect fixture page");break; }
+            slot=next_owned_slot(fds[0]);
+            ok=slot>=0 && send_owned_rights(sv[0],fds,1,'X',0)==1 &&
+                recvmsg(sv[1],out,MSG_CMSG_CLOEXEC)==-1 && errno==EFAULT &&
+                page[128]==0x5a && no_descriptor_leak(fds[0],slot);
+            io.iov_base=&byte;
+            m=receive_header(&io,NULL,0);
+            ok=recvmsg(sv[1],&m,MSG_DONTWAIT)==-1 && errno==EAGAIN && ok;
+            check(ok,phase==0?"SCM protected control output rolls back unpublished own File":
+                     phase==1?"SCM protected data output rolls back unpublished own File":
+                              "SCM protected header output rolls back unpublished own File");
+        }
+        munmap(page,SH_PAGE);
+    }
+done:
+    for (unsigned i=0;i<2;++i) { if (fds[i]>=0) close(fds[i]);if (sv[i]>=0) close(sv[i]); }
+}
+
+static void owned_accept_transaction(void) {
+    int listener=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0),client=-1,accepted=-1;
+    uint8_t *page=MAP_FAILED;
+    struct sockaddr_un addr={.sun_family=AF_UNIX};
+    static const char label[]="neko-owned-accept";
+    memcpy(addr.sun_path+1,label,sizeof(label)-1);
+    socklen_t length=(socklen_t)(offsetof(struct sockaddr_un,sun_path)+sizeof(label));
+    int ok=listener>=0 && bind(listener,(struct sockaddr*)&addr,length)==0 && listen(listener,2)==0;
+    if (!ok) goto done;
+    client=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
+    ok=client>=0 && connect(client,(struct sockaddr*)&addr,length)==0;
+    if (!ok) goto done;
+    page=mmap(NULL,SH_PAGE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (page==MAP_FAILED) { ok=0;goto done; }
+    page[0]=0x5a;int slot=next_owned_slot(listener);socklen_t cap=sizeof(addr);
+    ok=slot>=0 && mprotect(page,SH_PAGE,PROT_READ)==0 &&
+        accept4(listener,(struct sockaddr*)page,&cap,SOCK_CLOEXEC|SOCK_NONBLOCK)==-1 &&
+        errno==EFAULT && page[0]==0x5a && no_descriptor_leak(listener,slot);
+    close(client);client=-1;
+    if (!ok) goto done;
+    client=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
+    ok=client>=0 && connect(client,(struct sockaddr*)&addr,length)==0;
+    if (!ok) goto done;
+    accepted=accept4(listener,NULL,NULL,SOCK_CLOEXEC|SOCK_NONBLOCK);
+    char byte=0;
+    ok=accepted>=0 && pair_flags(accepted) && write(client,"a",1)==1 &&
+        read(accepted,&byte,1)==1 && byte=='a';
+done:
+    if (page!=MAP_FAILED) munmap(page,SH_PAGE);
+    if (accepted>=0) close(accepted);
+    if (client>=0) close(client);
+    if (listener>=0) close(listener);
+    check(ok,"AF_UNIX accept protected output rolls back and later ordinary accept succeeds");
+}
+
 static void processes(void) {
     int global = 5;
     pid_t pid = fork();
@@ -1018,6 +1266,11 @@ int main(int argc, char** argv) {
     processes();
     signals();
     unix_sockets();
+    int ordinary_before=failed;
+    pair_output_transactions();
+    owned_scm_transactions();
+    owned_accept_transaction();
+    if (failed==ordinary_before) puts("linuxtest: ordinary pair/SCM/accept output rollback and actual successful transfer verified");
     event_objects();
     shared_map_rejections();
     shared_map_inheritance();

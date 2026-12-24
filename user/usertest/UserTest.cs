@@ -691,9 +691,30 @@ public static unsafe class Program
         if (fd < 0)
             return 1;
         byte* buf = stackalloc byte[64];
+        // Only our own private page and the genuine queued test shm.
+        // A read-only output must be refused before the message is consumed.
+        PollFd ready = default;
+        ready.Fd = fd;
+        ready.Events = Poll.In;
+        if (Poll.Wait(&ready, 1, 3000) != 1 || (ready.Ready & Poll.In) == 0)
+            return 4;
+        int* protectedFd = (int*)Memory.MapPages(4096);
+        if (protectedFd == null)
+            return 5;
+        *protectedFd = -123;
+        if (Memory.ProtectPages(protectedFd, 4096, Memory.ReadOnly) != 0)
+        {
+            Memory.UnmapPages(protectedFd, 4096);
+            return 6;
+        }
+        bool refused = Channel.Receive(fd, buf, 64, protectedFd) == Process.ErrBadAddress && *protectedFd == -123;
+        if (Memory.UnmapPages(protectedFd, 4096) != 0 || !refused)
+            return 7;
+
         int shm = -1;
         if (Channel.Receive(fd, buf, 64, &shm) != 8 || shm < 0)
             return 2;
+        Console.WriteLine("usertest: native Channel refused protected FD output then received the same queued attachment");
         long at = Device.Map(shm, 4096, Device.MapWrite);
         if (at < 0)
             return 3;
