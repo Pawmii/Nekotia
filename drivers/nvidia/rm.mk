@@ -165,6 +165,19 @@ $(OUTPUTDIR)/system-export-native.o: $(NEKO_SYSTEM_EXPORT_SRC)/manifest.json $(N
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/sys_export_cache_boot.c))
 $(OUTPUTDIR)/sys_export_cache_boot.o: $(NEKO_NV)/sys_export_cache_boot.h $(NEKO_NV)/registry_boot.h $(NEKO_NV)/native_init_patch.h $(NEKO_NV)/rm_start.h $(NEKO_NV)/port.h $(NEKO_NV)/log.h $(NEKO_NV)/bridge.h
 $(OUTPUTDIR)/port.o: $(NEKO_NV)/sys_export_cache_boot.h
+# Exact actual generated NVOC child constructors/classes and original
+# CarveoutMgr lifecycle. Private real Object parent only, no OBJSYS.
+NEKO_SYS_CHILD_SRC := $(OUTPUTDIR)/sys-child-src
+$(NEKO_SYS_CHILD_SRC)/g_platform_nvoc.c $(NEKO_SYS_CHILD_SRC)/g_carveout_mgr_nvoc.c $(NEKO_SYS_CHILD_SRC)/carveout_mgr.c $(NEKO_SYS_CHILD_SRC)/manifest.json &: $(NEKO_NV)/sys_child_boot_patch.py $(NEKO_NV)/sys_child_boot.h generated/g_platform_nvoc.c generated/g_carveout_mgr_nvoc.c src/kernel/gpu/mem_mgr/carveout_mgr.c src/kernel/core/system.c generated/g_platform_nvoc.h generated/g_carveout_mgr_nvoc.h generated/g_object_nvoc.c generated/g_object_nvoc.h inc/kernel/platform/nbsi/nbsi_table.h inc/kernel/platform/nbsi/nbsi_read.h src/kernel/platform/platform.c src/kernel/platform/nbsi/nbsi_init.c src/libraries/nvoc/src/runtime.c
+	python3 -I $(NEKO_NV)/sys_child_boot_patch.py --source $(CURDIR) --out $(NEKO_SYS_CHILD_SRC)
+$(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_SYS_CHILD_SRC)/g_platform_nvoc.c,$(OUTPUTDIR)/g-platform-native.o))
+$(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_SYS_CHILD_SRC)/g_carveout_mgr_nvoc.c,$(OUTPUTDIR)/g-carveout-native.o))
+$(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_SYS_CHILD_SRC)/carveout_mgr.c,$(OUTPUTDIR)/carveout-native.o))
+$(OUTPUTDIR)/g-platform-native.o $(OUTPUTDIR)/g-carveout-native.o $(OUTPUTDIR)/carveout-native.o: CFLAGS += -I$(NEKO_NV) -I$(CURDIR)/generated -I$(CURDIR)/src/kernel/gpu/mem_mgr
+$(OUTPUTDIR)/g-platform-native.o $(OUTPUTDIR)/g-carveout-native.o $(OUTPUTDIR)/carveout-native.o: $(NEKO_SYS_CHILD_SRC)/manifest.json $(NEKO_NV)/sys_child_boot.h
+$(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/sys_child_boot.c))
+$(OUTPUTDIR)/sys_child_boot.o: $(NEKO_NV)/sys_child_boot.h $(NEKO_NV)/registry_boot.h $(NEKO_NV)/native_init_patch.h $(NEKO_NV)/rm_start.h $(NEKO_NV)/port.h $(NEKO_NV)/log.h $(NEKO_NV)/bridge.h
+$(OUTPUTDIR)/port.o: $(NEKO_NV)/sys_child_boot.h
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/pci.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/mmio.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/adapter_state.c))
@@ -202,7 +215,7 @@ $(OUTPUTDIR)/tdisp-platform-diag.o: $(NEKO_NV)/tdisp_platform.h $(NEKO_NV)/cc_pl
 include $(NEKO_NV)/mbedtls.mk
 # coreInitializeRm -> sysConstruct -> threadStateGlobalAlloc. Retain only this
 # real prerequisite, not unresolved GPU/OBJSYS or full RM startup entry points.
-RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o gpu-lock-native.o rm-locks-native.o gpu_lock_boot.o thread-state-native.o tls-native.o map.o os_init.o system-export-native.o sys_export_cache_boot.o log_boot.o nvlog-printf-native.o nvlog-native.o os-stubs-native.o mcfg_os.o registry_boot.o registry-native.o rmapi-lock-native.o rmapi_lock_boot.o rmapi-cache-native.o rmapi_cache_os.o rs-server-native.o sharing-native.o server_boot.o oplog-native.o oplog_boot.o list.o multimap.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o process_os.o rm_start_hal.o runtime.o g_object_nvoc.o g_hal_mgr_nvoc.o g_hal_nvoc.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o desktop_services_os.o optional_platform_os.o trace_os.o cache_os.o device_facts_os.o temp_file_os.o rm_file_private.o user-pages-diag.o tdisp-platform-diag.o)
+RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o gpu-lock-native.o rm-locks-native.o gpu_lock_boot.o thread-state-native.o tls-native.o map.o os_init.o system-export-native.o sys_export_cache_boot.o g-platform-native.o g-carveout-native.o carveout-native.o sys_child_boot.o platform.o nbsi_init.o log_boot.o nvlog-printf-native.o nvlog-native.o os-stubs-native.o mcfg_os.o registry_boot.o registry-native.o rmapi-lock-native.o rmapi_lock_boot.o rmapi-cache-native.o rmapi_cache_os.o rs-server-native.o sharing-native.o server_boot.o oplog-native.o oplog_boot.o list.o multimap.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o process_os.o rm_start_hal.o runtime.o g_object_nvoc.o g_hal_mgr_nvoc.o g_hal_nvoc.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o desktop_services_os.o optional_platform_os.o trace_os.o cache_os.o device_facts_os.o temp_file_os.o rm_file_private.o user-pages-diag.o tdisp-platform-diag.o)
 # Exact original NVPort core unit with read-only private-ref observer only.
 PORT_OBJS := $(filter-out $(OUTPUTDIR)/core.o,$(call BUILD_OBJECT_LIST,$(filter src/libraries/nvport/%.c,$(SRCS)))) $(OUTPUTDIR)/port-core-native.o
 $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/gsp.o $(OUTPUTDIR)/kernel-gsp-native.o $(OUTPUTDIR)/nvassert-early.o $(OUTPUTDIR)/nvstatus.o $(OUTPUTDIR)/osapi-native.o $(OUTPUTDIR)/pci.o $(OUTPUTDIR)/mmio.o $(RM_THREAD_OBJS) $(PORT_OBJS) $(NEKO_SPDM_OBJS) $(NEKO_NV)/rm.mk
@@ -230,6 +243,7 @@ $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)
 		-u neko_nv_server_boot_check -u neko_nv_server_boot_clean \
 		-u neko_nv_oplog_boot_check -u neko_nv_oplog_boot_clean \
 		-u neko_nv_sys_export_cache_boot_check -u neko_nv_sys_export_cache_boot_clean \
+		-u neko_nv_sys_child_boot_check -u neko_nv_sys_child_boot_clean \
 		-u neko_nv_pci_check_abi -u os_pci_remove_supported -u os_pci_remove -u os_pci_trigger_flr -u os_enable_pci_req_atomics \
 		-u os_delay -u os_delay_us -u os_schedule -u os_get_system_time \
 		-u os_alloc_wait_queue -u os_free_wait_queue -u os_wait_interruptible -u os_wait_uninterruptible -u os_wake_up \

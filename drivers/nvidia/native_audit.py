@@ -240,6 +240,15 @@ COMPILED_REPLACEMENTS = {
                        ("threadStateGlobalAlloc", "threadStateGlobalFree", "neko_nv_thread_native_idle")),
     "os_stubs.o": ("os-stubs-native.o", "os_stubs.c",
                    ("osInitGetAcpiTable", "osGetAcpiTable")),
+    "g_platform_nvoc.o": ("g-platform-native.o", "g_platform_nvoc.c",
+                          ("__nvoc_objCreate_OBJPFM", "__nvoc_objCreateDynamic_OBJPFM",
+                           "__nvoc_ctor_OBJPFM", "__nvoc_dtor_OBJPFM")),
+    "g_carveout_mgr_nvoc.o": ("g-carveout-native.o", "g_carveout_mgr_nvoc.c",
+                             ("__nvoc_objCreate_CarveoutMgr", "__nvoc_objCreateDynamic_CarveoutMgr",
+                              "__nvoc_ctor_CarveoutMgr", "__nvoc_dtor_CarveoutMgr")),
+    "carveout_mgr.o": ("carveout-native.o", "carveout_mgr.c",
+                       ("carveoutmgrConstruct_IMPL", "carveoutmgrDestruct_IMPL", "carveoutmgrAcquireHeap_IMPL",
+                        "carveoutmgrReleaseHeap_IMPL", "carveoutmgrAllocHeapBlock_IMPL")),
     "system.o": ("system-export-native.o", "system.c",
                  ("coreInitializeRm", "coreShutdownRm", "RmInitRm", "RmDestroyRm",
                   "sysConstruct_IMPL", "sysDestruct_IMPL", "neko_nv_sys_export_cache_fixture_init",
@@ -428,6 +437,73 @@ def oplog_boot_provenance(manifest, source_dir, raw_by_name):
                 "neko_nv_oplog_boot_clean", "neko_nv_oplog_alloc_fault"))):
         raise RuntimeError("unverified exact native operational-event-log fixture/derivative")
     return {obj.name: row}
+
+
+# Three exact original native child units. The actual class metadata and
+# original independent platform/NBSI/default-data implementations remain.
+SYS_CHILD_UNITS = {
+    "g_platform_nvoc.o": ("g-platform-native.o", "generated/g_platform_nvoc.c",
+        "46d09f428e0925b1c5eccba95963f4d8bccea7da4fc1bb10d9b0c74f885d7cd6", "OBJPFM"),
+    "g_carveout_mgr_nvoc.o": ("g-carveout-native.o", "generated/g_carveout_mgr_nvoc.c",
+        "9368eb839ab1717979d7eed5b2700de980485cf23d4882f985c3394de1de3b55", "CarveoutMgr"),
+    "carveout_mgr.o": ("carveout-native.o", "src/kernel/gpu/mem_mgr/carveout_mgr.c",
+        "ffd6f15daa0689bff3f4fe3d9c67cea2db323254adc39c151dfbfd587462867e", None),
+}
+SYS_CHILD_EVIDENCE = {
+    "src/kernel/core/system.c": "418f7bef6ca255f5a9e6a9e3cff2f011adfe6968b7f07d5ff5772c8ff5f41b29",
+    "generated/g_platform_nvoc.h": "e84feb4ef4bf05ba454db2205259a6df819ad6da4704cc65f29d1fb7179de57b",
+    "generated/g_carveout_mgr_nvoc.h": "694cadeb26d3b8b92c9d9b1120f4029c71673eac1bf69edc4ddd1a2592591ac3",
+    "generated/g_object_nvoc.c": "a2fda394bc0ca25a93c041b57492521c1d07dfb0adfd4a0198662866ce07ad9a",
+    "generated/g_object_nvoc.h": "8d962b70f3c988a27a0d5bf5ed7e0e38124f5ef87775602da063e8fecd749c8b",
+    "inc/kernel/platform/nbsi/nbsi_table.h": "3f10c8630fc5e374a8d8675e4eca2768f4628e43bd905fdee3c66d815cfb2db1",
+    "inc/kernel/platform/nbsi/nbsi_read.h": "5cbd32699eb318012acc4eeaf2b6004679cc167019a4641206781e695f1acbb6",
+    "src/kernel/platform/platform.c": "7c2dcf0b213a1db1d6118cba63b489a474a2263ff5c73c38bde8aeaf44694c25",
+    "src/kernel/platform/nbsi/nbsi_init.c": "53b83770dd0a1c655d529ce508d860666be0805e23b7e15b6d473bbff84efbe1",
+    "src/libraries/nvoc/src/runtime.c": "2ec8b55992388d74a8e11058f6d4aea8011f9905e21b9add850f3aa52c6109a1",
+}
+
+
+def sys_child_class_metadata(cls):
+    return {f"__nvoc_class_def_{cls}", f"__nvoc_castinfo__{cls}", f"__nvoc_export_info__{cls}"}
+
+
+def sys_child_provenance(manifest, source_dir, raw_by_name):
+    names = {v[0] for v in SYS_CHILD_UNITS.values()}
+    present = names & set(raw_by_name)
+    helper = raw_by_name.get("sys_child_boot.o")
+    if not present and not helper:
+        if manifest:
+            raise RuntimeError("private NVOC child manifest without actual providers")
+        return {}
+    if names != present or not helper or not manifest:
+        raise RuntimeError("all three actual NVOC child derivative units, fixture and provenance required")
+    data = json.loads(manifest.read_text())
+    rows = data.get("units", [])
+    if (data.get("vendor_version") != "620.73.04" or len(rows) != 3 or
+            data.get("generator_sha256") != hashlib.sha256(
+                (source_dir / "sys_child_boot_patch.py").read_bytes()).hexdigest() or
+            data.get("evidence_inputs") != SYS_CHILD_EVIDENCE or
+            not source_identity(helper, "sys_child_boot.c") or
+            not all(nm(helper).get(n) == "T" for n in ("neko_nv_sys_child_boot_check", "neko_nv_sys_child_boot_clean",
+                                                     "neko_nv_sys_child_alloc_fault", "neko_nv_sys_child_mutex_fault"))):
+        raise RuntimeError("unverified actual private NVOC child generator/fixture/evidence")
+    by_original = {r.get("original"): r for r in rows}
+    result = {}
+    for original_name, (name, original, pinned, cls) in SYS_CHILD_UNITS.items():
+        obj = raw_by_name[name]
+        row = by_original.get(original, {})
+        generated = Path(original).name
+        fault_hook = "neko_nv_sys_child_alloc_fault" if cls else "neko_nv_sys_child_mutex_fault"
+        if (manifest.resolve().parent.parent != obj.resolve().parent or
+                helper.resolve().parent != obj.resolve().parent or
+                row.get("generated") != generated or row.get("original_sha256") != pinned or
+                row.get("generated_sha256") != hashlib.sha256(
+                    (manifest.parent / generated).read_bytes()).hexdigest() or not row.get("changes") or
+                fault_hook not in nm(obj, undefined=True) or
+                (cls and not all(nm(obj).get(n) == "R" for n in sys_child_class_metadata(cls)))):
+            raise RuntimeError(f"unverified actual NVOC child source derivative: {name}")
+        result[name] = {**row, "pinned_evidence_inputs": data["evidence_inputs"]}
+    return result
 
 
 # One exact system source lineage: the existing genuine g_pSys and original
@@ -780,7 +856,7 @@ def annotate_raw_link(raw_link, kernel):
 def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=None,
                gpu_lock_manifest=None, rmapi_cache_manifest=None, rmapi_lock_manifest=None,
                osinit_registry_manifest=None, server_boot_manifest=None, oplog_boot_manifest=None,
-               system_export_manifest=None, rm_locks_manifest=None):
+               system_export_manifest=None, rm_locks_manifest=None, sys_child_manifest=None):
     raw_by_name = {p.name: p for p in raw}
     raw_names = set(raw_by_name)
     provenance = native_init_provenance(native_init_manifest, source_dir, raw_by_name)
@@ -800,6 +876,15 @@ def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=No
     provenance.update(server_boot_provenance(server_boot_manifest, source_dir, raw_by_name))
     provenance.update(oplog_boot_provenance(oplog_boot_manifest, source_dir, raw_by_name))
     provenance.update(system_export_provenance(system_export_manifest, source_dir, raw_by_name))
+    provenance.update(sys_child_provenance(sys_child_manifest, source_dir, raw_by_name))
+    if "g-platform-native.o" in raw_names:
+        for name, (_, original, _, cls) in SYS_CHILD_UNITS.items():
+            originals = [p for p in vendor_units if p.name == name]
+            if (len(originals) != 1 or not source_identity(originals[0], Path(original).name) or
+                    not all(nm(originals[0]).get(n) == "T" for n in COMPILED_REPLACEMENTS[name][2]) or
+                    (cls and not all(nm(originals[0]).get(n) == "R" for n in sys_child_class_metadata(cls))) or
+                    {"neko_nv_sys_child_alloc_fault", "neko_nv_sys_child_mutex_fault"} & set(nm(originals[0], undefined=True))):
+                raise RuntimeError(f"expected exactly one actual original pinned NVOC child source: {name}")
     if "system-export-native.o" in raw_names:
         originals = [p for p in vendor_units if p.name == "system.o"]
         if (len(originals) != 1 or not source_identity(originals[0], "system.c") or
@@ -1019,6 +1104,7 @@ def main():
     ap.add_argument("--server-boot-manifest", type=Path)
     ap.add_argument("--oplog-boot-manifest", type=Path)
     ap.add_argument("--system-export-manifest", type=Path)
+    ap.add_argument("--sys-child-manifest", type=Path)
     ap.add_argument("providers", type=Path, nargs="*")
     a = ap.parse_args()
     if a.self_test:
@@ -1151,6 +1237,29 @@ def main():
             "retained_private_lifecycle_symbols": retained,
             "raw_replacement_source": RM_LOCKS_SOURCE,
             "limitation": "actual mandatory outer wrapper receipt and inner empty GPU-lock registry lifecycle, duplicate and independent owner refusal; legacy macros do not evaluate SYS in pinned basic model, no actual GPU lock acquisition or OBJSYS"})
+    if any(p.name == "g-platform-native.o" for p in a.raw_provider):
+        child_metadata = set().union(*(sys_child_class_metadata(cls) for cls in ("Object", "OBJPFM", "CarveoutMgr")))
+        child_roots = {"neko_nv_sys_child_boot_check", "neko_nv_sys_child_boot_clean",
+                       "neko_nv_sys_child_alloc_fault", "neko_nv_sys_child_mutex_fault",
+                       "__nvoc_objCreateDynamic_OBJPFM", "__nvoc_objCreateDynamic_CarveoutMgr",
+                       "__nvoc_objCreate_Object", "__nvoc_dtor_OBJPFM", "__nvoc_dtor_CarveoutMgr",
+                       "pfmConstruct_IMPL", "initNbsiObject", "carveoutmgrConstruct_IMPL", "carveoutmgrDestruct_IMPL"} | child_metadata
+        retained = sorted(child_roots & set(prelink) & set(final))
+        if (set(retained) != child_roots or not all(prelink.get(n) == "R" and final.get(n) == "R" for n in child_metadata)):
+            raise RuntimeError("actual signed private NVOC child classes/typed ownership incomplete")
+        full_child_ops = {"coreInitializeRm", "RmInitRm", "sysConstruct_IMPL", "pfmFindAcpiId_IMPL",
+                          "pfmFindDevMaskFromAcpiId_IMPL", "pfmFindDevMaskFromDodIndex_IMPL", "pfmFindDodIndex_IMPL",
+                          "pfmUpdateAcpiIdMapping_IMPL", "pfmUpdateDeviceAcpiId_IMPL", "initNbsiTable", "freeNbsiTable",
+                          "carveoutmgrAcquireHeap_IMPL", "carveoutmgrReleaseHeap_IMPL", "carveoutmgrAllocHeapBlock_IMPL",
+                          "carveoutmgrDuplicateHeapBlock_IMPL", "carveoutmgrFreeHeapBlock_IMPL", "carveoutmgrGetHeapInfo_IMPL",
+                          "carveoutmgrIsGpuAttached_IMPL", "carveoutmgrReleaseMemDesc_IMPL"}
+        if full_child_ops & (set(prelink) | set(final)):
+            raise RuntimeError("actual system/discovery/carveout heap operations retained in signed private child fixture")
+        report["native_foundations"].append({
+            "facility": "pinned-private-NVOC-platform-empty-carveout-children",
+            "retained_private_lifecycle_symbols": retained,
+            "raw_replacement_sources": [v[1] for v in SYS_CHILD_UNITS.values()],
+            "limitation": "genuine private Object parent and original generated OBJPFM and empty CarveoutMgr classes, actual defaults/identity/unwind; no OBJSYS, device discovery, attachment or resource heap"})
     if any(p.name == "system-export-native.o" for p in a.raw_provider):
         system_cache_roots = {"g_pSys", "neko_nv_sys_export_cache_boot_check",
             "neko_nv_sys_export_cache_boot_clean", "neko_nv_sys_export_cache_fixture_allowed",
@@ -1297,7 +1406,7 @@ def main():
             vendor_units, a.raw_provider + raw_only, providers, a.source_dir, a.native_init_manifest,
             a.gpu_lock_manifest, a.rmapi_cache_manifest, a.rmapi_lock_manifest,
             a.osinit_registry_manifest, a.server_boot_manifest, a.oplog_boot_manifest,
-            a.system_export_manifest, a.rm_locks_manifest)
+            a.system_export_manifest, a.rm_locks_manifest, a.sys_child_manifest)
         report["raw_combined_link"] = link_attempt(a.ld, a.out, raw_inputs, "raw-combined")
         report["raw_combined_link"]["vendor_unit_count"] = len(vendor_units)
         report["raw_combined_link"]["input_object_count"] = len(raw_inputs)
