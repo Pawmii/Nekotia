@@ -125,6 +125,7 @@ void end_release(void* context) {
     {
         sync::ScopedLock guard(g_lock);
         e->closed = true;
+        wake(e); // retained peer/name waiters must observe this endpoint's close
         if (e->bound)
             for (End*& slot : g_names)
                 if (slot == e) slot = nullptr;
