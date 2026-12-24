@@ -25,8 +25,28 @@ const char *neko_nv_version(void);
 int neko_nv_version_check(struct NvVersion *version);
 
 uint32_t neko_nv_verify_ga10x(void);
-const void *neko_nv_read_firmware(const char *path, uint32_t *size);
-void neko_nv_free_firmware(const void *data);
+// Kernel-private snapshot backend. The opaque nonrecycled handle, not its
+// data pointer, owns the verified bytes. Both owner/pci identities are NULL
+// only for the internal preflight; actual RM acquisition validates a real
+// adapter before this boundary. Failure leaves output fields untouched.
+const void *neko_nv_firmware_snapshot_acquire(const void *owner, const void *pci,
+    const char *path, const void **data, uint32_t *size);
+int neko_nv_firmware_snapshot_matches(const void *handle, const void *owner,
+    const void *pci, const char *path, const void *data, uint32_t size);
+// The pinned release ABI has no caller-owner parameter: possession of the
+// exact handle is authority. Keep preflight and actual RM handle roles
+// distinct; reject wrong role, arbitrary data pointers and retired tokens.
+int neko_nv_firmware_snapshot_release(const void *handle, int preflight);
+// Private serialized loader fixture checks no published/loading/retiring
+// snapshot owner remains (not a general live-device readiness claim).
+int neko_nv_firmware_snapshot_idle(void);
+// Existing trusted NULL-device probes/stages use these PRIVATE helpers,
+// never nv_get_firmware(NULL,...). No device/client or DMA grant.
+const void *neko_nv_firmware_preflight_get(uint32_t type, uint32_t family,
+    const void **data, uint32_t *size);
+int neko_nv_firmware_preflight_matches(const void *handle, uint32_t type,
+    uint32_t family, const void *data, uint32_t size);
+int neko_nv_firmware_preflight_put(const void *handle);
 uint32_t neko_nv_pid(void);
 void neko_nv_process_name(char *dest, uint32_t size);
 void neko_nv_log(const char *message);

@@ -1,6 +1,7 @@
 // GA10x firmware from the local NVIDIA 620.73.04 distribution. The signed module
 // pins exact byte counts and SHA-512 digests, independently of the boot volume.
 #include "../module.hpp"
+#include <neko/sched.hpp>
 #include "bridge.h"
 #include "port.h"
 #include <optional/monocypher-ed25519.h>
@@ -60,22 +61,125 @@ void* read_image(const Image& image) {
     heap::free(data);
     return nullptr;
 }
-} // namespace
+// Bounded real snapshot owners. No pointer-derived handles, no cache that
+// bypasses per-request validation, no firmware/device bus address creation.
+constexpr uint64_t kTag = 0xb000000000000000ull;
+constexpr uint64_t kIdMask = (1ull << 48) - 1;
+static_assert(sizeof(void*) == sizeof(uint64_t));
+enum class State : uint8_t { Empty, Loading, Live, Retiring };
+struct Snapshot {
+    State state;
+    uint64_t token;
+    const void* owner;
+    const void* pci;
+    const Image* image;
+    const void* data;
+};
+constexpr unsigned kMaxSnapshots = 8; // bounded simultaneous private/real RM requests
+Snapshot snapshots[kMaxSnapshots]{};
+sync::SpinLock snapshot_lock{};
+uint64_t next_id = 1;
 
-extern "C" const void* neko_nv_read_firmware(const char* path, uint32_t* size) {
-    *size = 0;
-    for (const auto& image : images) {
-        if (!str::equals(image.path, path)) continue;
-        void* data = read_image(image);
-        if (data) *size = image.size;
-        term::write("[nvidia] ");
-        term::write(path);
-        term::write(data ? " verified\n" : " unavailable or invalid\n");
-        return data;
-    }
+const Image* find_image(const char* path) {
+    if (!path) return nullptr;
+    for (const auto& image : images)
+        if (str::equals(image.path, path)) return &image;
     return nullptr;
 }
+bool valid_token(uint64_t t) {
+    return (t & ~kIdMask) == kTag && (t & kIdMask);
+}
+Snapshot* find_live_locked(const void* handle) {
+    const uint64_t token = reinterpret_cast<uint64_t>(handle);
+    if (!valid_token(token)) return nullptr;
+    for (auto& s : snapshots)
+        if (s.state == State::Live && s.token == token) return &s;
+    return nullptr;
+}
+} // namespace
 
-extern "C" void neko_nv_free_firmware(const void* data) {
-    heap::free(const_cast<void*>(data));
+extern "C" const void* neko_nv_firmware_snapshot_acquire(const void* owner, const void* pci,
+                                                         const char* path, const void** out, uint32_t* size) {
+    if (!out || !size || !!owner != !!pci || !neko_nv_can_sleep()) return nullptr;
+    const auto* image = find_image(path);
+    if (!image) return nullptr;
+    Snapshot* slot = nullptr;
+    uint64_t token = 0;
+    {
+        sync::ScopedLock guard(snapshot_lock);
+        if (!next_id || next_id > kIdMask) return nullptr;
+        for (auto& s : snapshots) if (s.state == State::Empty) { slot = &s; break; }
+        if (!slot) return nullptr;
+        token = kTag | next_id++;
+        *slot = {State::Loading, token, owner, pci, image, nullptr};
+    }
+    // The original exact VFS size, signed digest and GSP-version check run
+    // for EVERY newly opened snapshot. No registry lock held across I/O,
+    // heap allocation, hashing or upstream parser. No input bytes changed.
+    const void* data = read_image(*image);
+    term::write("[nvidia] ");
+    term::write(image->path);
+    term::write(data ? " verified\n" : " unavailable or invalid\n");
+    {
+        sync::ScopedLock guard(snapshot_lock);
+        if (slot->state != State::Loading || slot->token != token)
+            panic("NVIDIA firmware snapshot load owner changed");
+        if (!data) {
+            *slot = {};
+            return nullptr;
+        }
+        slot->data = data;
+        slot->state = State::Live;
+    }
+    // Only the exact newly issued opaque handle can retire this data. The
+    // returned const bytes are valid until that held handle is released.
+    *out = data;
+    *size = image->size;
+    return reinterpret_cast<const void*>(token);
+}
+
+extern "C" int neko_nv_firmware_snapshot_matches(const void* handle, const void* owner,
+                                                   const void* pci, const char* path,
+                                                   const void* data, uint32_t size) {
+    if (!path || !data || !size || !!owner != !!pci) return 0;
+    const auto* image = find_image(path);
+    if (!image) return 0;
+    sync::ScopedLock guard(snapshot_lock);
+    const auto* slot = find_live_locked(handle);
+    return slot && slot->owner == owner && slot->pci == pci && slot->image == image &&
+           slot->data == data && image->size == size;
+}
+
+extern "C" int neko_nv_firmware_snapshot_release(const void* handle, int preflight) {
+    if ((preflight != 0 && preflight != 1) || !neko_nv_can_sleep()) return 0;
+    Snapshot* slot = nullptr;
+    const void* data = nullptr;
+    {
+        sync::ScopedLock guard(snapshot_lock);
+        slot = find_live_locked(handle);
+        if (!slot || (slot->owner == nullptr) != bool(preflight) ||
+            !!slot->owner != !!slot->pci || !slot->data)
+            return 0;
+        data = slot->data;
+        // Close admission before free. A replay, different role, or copy
+        // of the const data pointer cannot free this or another snapshot.
+        slot->state = State::Retiring;
+    }
+    heap::free(const_cast<void*>(data)); // exact stored owner; never caller-supplied address
+    {
+        sync::ScopedLock guard(snapshot_lock);
+        if (slot->state != State::Retiring ||
+            slot->token != reinterpret_cast<uint64_t>(handle))
+            panic("NVIDIA firmware snapshot retirement owner changed");
+        *slot = {};
+    }
+    return 1;
+}
+
+extern "C" int neko_nv_firmware_snapshot_idle() {
+    sync::ScopedLock guard(snapshot_lock);
+    for (const auto& s : snapshots)
+        if (s.state != State::Empty || s.token || s.owner || s.pci || s.image || s.data)
+            return 0;
+    return 1;
 }

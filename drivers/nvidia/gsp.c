@@ -236,12 +236,17 @@ int neko_nv_gsp_stage(NekoNvGspHostStage **out)
     *out = NULL;
     NvU32 size = 0;
     const void *data = NULL;
-    const void *fw = nv_get_firmware(NULL, NV_FIRMWARE_TYPE_GSP,
+    const void *fw = neko_nv_firmware_preflight_get(NV_FIRMWARE_TYPE_GSP,
                                     NV_FIRMWARE_CHIP_FAMILY_GA10X, &data, &size);
     if (!fw) return 0;
+    if (!neko_nv_firmware_preflight_matches(fw, NV_FIRMWARE_TYPE_GSP,
+                                           NV_FIRMWARE_CHIP_FAMILY_GA10X, data, size)) {
+        (void)neko_nv_firmware_preflight_put(fw);
+        return -1;
+    }
     NekoNvGspHostStage *s = portMemAllocNonPaged(sizeof(*s));
     if (!s) {
-        nv_put_firmware(fw);
+        (void)neko_nv_firmware_preflight_put(fw);
         return -1;
     }
     portMemSet(s, 0, sizeof(*s));
@@ -273,7 +278,7 @@ int neko_nv_gsp_stage(NekoNvGspHostStage **out)
     ok = !portMemCmp(s->signature.cpu, signature, s->signatureSize) &&
          zero_bytes(s->signature.cpu + s->signatureSize, signatureCapacity - s->signatureSize);
 done:
-    nv_put_firmware(fw);
+    ok &= neko_nv_firmware_preflight_put(fw);
     if (!ok) {
         neko_nv_gsp_stage_release(s);
         return -1;
@@ -345,12 +350,17 @@ int neko_nv_bindata_stage(NekoNvBindataHostStage **out)
     *out = NULL;
     const void *data = NULL;
     NvU32 size = 0;
-    const void *fw = nv_get_firmware(NULL, NV_FIRMWARE_TYPE_UCODES,
+    const void *fw = neko_nv_firmware_preflight_get(NV_FIRMWARE_TYPE_UCODES,
                                     NV_FIRMWARE_CHIP_FAMILY_GA10X, &data, &size);
     if (!fw) return 0;
+    if (!neko_nv_firmware_preflight_matches(fw, NV_FIRMWARE_TYPE_UCODES,
+                                           NV_FIRMWARE_CHIP_FAMILY_GA10X, data, size)) {
+        (void)neko_nv_firmware_preflight_put(fw);
+        return -1;
+    }
     NekoNvBindataHostStage *s = portMemAllocNonPaged(sizeof(*s));
     if (!s) {
-        nv_put_firmware(fw);
+        (void)neko_nv_firmware_preflight_put(fw);
         return -1;
     }
     portMemSet(s, 0, sizeof(*s));
@@ -367,7 +377,7 @@ int neko_nv_bindata_stage(NekoNvBindataHostStage **out)
         first = ((const NvU8 *)data)[0];
         last = ((const NvU8 *)data)[size - 1];
     }
-    nv_put_firmware(fw);
+    ok &= neko_nv_firmware_preflight_put(fw);
     if (ok) {
         const NvU8 *payload = neko_nv_bindata_stage_data(s);
         ok = payload && payload[0] == first && payload[size - 1] == last;
