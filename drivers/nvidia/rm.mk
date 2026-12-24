@@ -85,7 +85,7 @@ $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)
 		-u os_get_euid -u os_get_current_process_flags -u os_get_pid_info -u os_put_pid_info -u os_find_ns_pid -u os_is_init_ns \
 		-u os_is_administrator -u os_check_access \
 		-u nv_get_screen_info -u neko_nv_screen_check -u neko_nv_screen_check_adapter \
-		-u neko_nv_platform_check -u os_flush_cpu_write_combine_buffer -u nv_log_error -u os_dump_stack -u os_bug_check -u os_get_version_info \
+		-u neko_nv_platform_check -u neko_nv_platform_uptime -u os_flush_cpu_write_combine_buffer -u nv_log_error -u os_dump_stack -u os_bug_check -u os_get_version_info \
 		-u os_get_monotonic_time_ns -u os_get_monotonic_time_ns_hr -u os_page_shift -u os_page_size -u os_dbg_init \
 		-u neko_nv_mmio_check_abi -u os_map_kernel_space -u os_unmap_kernel_space \
 		-u neko_nv_adapter_create -u neko_nv_adapter_destroy -u neko_nv_adapter_state_check -u neko_nv_adapter_conversion_check \
