@@ -38,6 +38,12 @@ struct __attribute__((packed)) EpollEvent {
     uint64_t data;
 };
 int64_t eventfd(uint64_t initial, uint32_t flags);
+// Typed operations on the calling layer's already-retained actual File.
+// Return false for non-counter objects; otherwise native result, requiring
+// the exact observed nonblocking flag and atomic counter admission. No fd
+// number lookup, synthesized readiness, or device event grant.
+bool counter_read(vfs::File* held, bool nonblock, uint64_t user, uint64_t length, int64_t& result);
+bool counter_write(vfs::File* held, bool nonblock, uint64_t user, uint64_t length, int64_t& result);
 int64_t timerfd_create(int clock, uint32_t flags);
 int64_t timerfd_settime(uint64_t fd, bool absolute, uint64_t value_ms, uint64_t interval_ms, uint64_t& old_value_ms,
                         uint64_t& old_interval_ms);

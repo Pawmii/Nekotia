@@ -409,16 +409,37 @@ int64_t do_getdents64(uint64_t fd, uint64_t buffer, uint64_t length) {
 int64_t unix_simple(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t flags, bool sending);
 
 int64_t do_read(uint64_t fd, uint64_t buffer, uint64_t length) {
-    if (nonblocking(fd) && unix::is_unix(fd)) return unix_simple(fd, buffer, length, 0, false);
-    if (would_block(fd, vfs::kPollIn)) return -EAGAIN;
-    int64_t r = sys::sys_read(fd, buffer, length);
-    return r == kErrBusy ? -EAGAIN : ret(r);  // eventfd/timerfd that cannot block
+    FdRef ref;
+    uint8_t flags;
+    if (!fd_acquire(fd, ref) || !sys::fd_snapshot(ref, &flags, nullptr, nullptr)) return -EBADF;
+    const bool nonblock = flags & kNonBlock;
+    int64_t r;
+    // Check/read the exact counter under its own native lock, with the
+    // flags observed for this actual slot. Poll-before-relookup could lose
+    // a readiness race or block on a different open File.
+    if (events::counter_read(ref.file, nonblock, buffer, length, r)) return r == kErrBusy ? -EAGAIN : ret(r);
+    if (nonblock && unix::is_unix(fd)) {
+        if (!fd_matches_current(ref)) return -EBADF;
+        return unix_simple(fd, buffer, length, 0, false); // existing Unix message path
+    }
+    if (nonblock && !(vfs::poll(ref.file, vfs::kPollIn) & (vfs::kPollIn | vfs::kPollHup))) return -EAGAIN;
+    r = sys::read_held_file(ref.file, buffer, length);
+    return r == kErrBusy ? -EAGAIN : ret(r);
 }
 
 int64_t do_write(uint64_t fd, uint64_t buffer, uint64_t length) {
-    if (nonblocking(fd) && unix::is_unix(fd)) return unix_simple(fd, buffer, length, 0, true);
-    if (would_block(fd, vfs::kPollOut)) return -EAGAIN;
-    int64_t r = sys::sys_write(fd, buffer, length);
+    FdRef ref;
+    uint8_t flags;
+    if (!fd_acquire(fd, ref) || !sys::fd_snapshot(ref, &flags, nullptr, nullptr)) return -EBADF;
+    const bool nonblock = flags & kNonBlock;
+    int64_t r;
+    if (events::counter_write(ref.file, nonblock, buffer, length, r)) return r == kErrBusy ? -EAGAIN : ret(r);
+    if (nonblock && unix::is_unix(fd)) {
+        if (!fd_matches_current(ref)) return -EBADF;
+        return unix_simple(fd, buffer, length, 0, true); // existing Unix message path
+    }
+    if (nonblock && !(vfs::poll(ref.file, vfs::kPollOut) & (vfs::kPollOut | vfs::kPollHup))) return -EAGAIN;
+    r = sys::write_held_file(ref.file, buffer, length);
     if (r == kErrBrokenPipe) signal(self()->pid, kSigPipe);  // ignored when the program said SIG_IGN
     return ret(r);
 }
@@ -2015,8 +2036,17 @@ uint64_t dispatch(SyscallFrame* f) {
                 r = -EFAULT;
                 break;
             }
-            uint64_t interval = ms_of(v[0]), value = ms_of(v[1]);
-            if ((b & 1) && value) value = uint64_t(v[1].sec) * 1000 + uint64_t(v[1].nsec) / 1000000;  // absolute
+            auto timer_ms = [](const Timespec& t, uint64_t& out) {
+                if (t.sec < 0 || t.nsec < 0 || t.nsec >= 1000000000) return false;
+                // Native millisecond clock: round up rather than reporting
+                // an early expiration or turning a nonzero time into disarm.
+                uint64_t part = (uint64_t(t.nsec) + 999999) / 1000000;
+                if (uint64_t(t.sec) > (~uint64_t(0) - part) / 1000) return false;
+                out = uint64_t(t.sec) * 1000 + part;
+                return true;
+            };
+            uint64_t interval, value;
+            if (!timer_ms(v[0], interval) || !timer_ms(v[1], value)) { r = -EINVAL; break; }
             uint64_t ov = 0, oi = 0;
             r = ret(events::timerfd_settime(a, b & 1, value, interval, ov, oi));
             if (r == 0 && d) {

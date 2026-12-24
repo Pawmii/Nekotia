@@ -26,53 +26,85 @@ struct EventFd {
     uint64_t count;
     bool semaphore;
     sync::SpinLock lock;
-    sync::Semaphore changed;
-    uint32_t waiting;
 };
 
-void wake(EventFd* e) {
-    while (e->waiting) {
-        --e->waiting;
-        e->changed.signal();
+constexpr uint64_t kEventMax = ~uint64_t(0) - 1;
+
+// Revision observation happens outside the object lock. Waiters register
+// against the same native VFS notification sequence, never stale per-object
+// waiting counts or semaphore credits. An actual File ref pins the object
+// throughout either operation; no context can be freed while it is running.
+int64_t counter_wait(uint64_t observed, uint64_t timeout_ms) {
+    if (!sched::running() || exc::state()->irq_depth) return kErrNotSupported;
+    {
+        cpu::InterruptGuard irq;
+        if (!(irq.flags & (1u << 9))) return kErrNotSupported;
     }
-    vfs::notify();
+    if (sched::interrupt_pending(sched::current())) return kErrInterrupted;
+    return vfs::wait_poll_change(observed, timeout_ms);
+}
+
+int64_t eventfd_take(EventFd* e, bool nonblock, uint64_t& value) {
+    for (;;) {
+        const uint64_t observed = vfs::poll_revision();
+        bool taken = false;
+        {
+            sync::ScopedLock guard(e->lock);
+            if (e->count) {
+                value = e->semaphore ? 1 : e->count;
+                e->count -= value;
+                taken = true;
+            } else if (nonblock) return kErrBusy;
+        }
+        if (taken) {
+            vfs::notify(); // capacity really became available to writers
+            return 8;
+        }
+        int64_t wait = counter_wait(observed, ~0ull);
+        if (wait < 0) return wait;
+    }
+}
+
+int64_t eventfd_add(EventFd* e, bool nonblock, uint64_t value) {
+    if (value == ~0ull) return kErrBadArgument;
+    for (;;) {
+        const uint64_t observed = vfs::poll_revision();
+        bool added = false;
+        {
+            sync::ScopedLock guard(e->lock);
+            if (value <= kEventMax - e->count) {
+                e->count += value;
+                added = true;
+            } else if (nonblock) return kErrBusy;
+        }
+        if (added) {
+            if (value) vfs::notify();
+            return 8;
+        }
+        int64_t wait = counter_wait(observed, ~0ull);
+        if (wait < 0) return wait;
+    }
 }
 
 int64_t eventfd_read(void* context, uint64_t, void* buffer, uint64_t length) {
-    auto* e = static_cast<EventFd*>(context);
     if (length < 8) return kErrBadArgument;
-    e->lock.lock();
-    while (e->count == 0) {
-        ++e->waiting;
-        e->lock.unlock();
-        if (!e->changed.wait_interruptible()) return kErrInterrupted;
-        e->lock.lock();
-    }
-    uint64_t v = e->semaphore ? 1 : e->count;
-    e->count -= v;
-    wake(e);
-    e->lock.unlock();
-    mem::copy(buffer, &v, 8);
-    return 8;
+    uint64_t value = 0;
+    int64_t r = eventfd_take(static_cast<EventFd*>(context), false, value);
+    if (r == 8) mem::copy(buffer, &value, 8);
+    return r;
 }
 
 int64_t eventfd_write(void* context, uint64_t, const void* buffer, uint64_t length) {
-    auto* e = static_cast<EventFd*>(context);
     if (length < 8) return kErrBadArgument;
-    uint64_t v;
-    mem::copy(&v, buffer, 8);
-    if (v == ~0ull) return kErrBadArgument;
-    sync::ScopedLock guard(e->lock);
-    if (e->count + v < e->count || e->count + v == ~0ull) return kErrBusy;  // would overflow: EAGAIN
-    e->count += v;
-    wake(e);
-    return 8;
+    uint64_t value;
+    mem::copy(&value, buffer, 8);
+    return eventfd_add(static_cast<EventFd*>(context), false, value);
 }
 
 uint32_t eventfd_poll(void* context, uint32_t) {
     auto* e = static_cast<EventFd*>(context);
     sync::ScopedLock guard(e->lock);
-    return (e->count ? vfs::kPollIn : 0) | (e->count < ~0ull - 1 ? vfs::kPollOut : 0);
+    return (e->count ? vfs::kPollIn : 0) | (e->count < kEventMax ? vfs::kPollOut : 0);
 }
 
 void eventfd_release(void* context) { heap::free(context); }
@@ -101,28 +133,48 @@ uint64_t expirations(TimerFd* t) {
         return 1;
     }
     uint64_t n = (now - t->next_ms) / t->interval_ms + 1;
-    t->next_ms += n * t->interval_ms;
+    // Do not wrap an unrepresentable future periodic deadline back into
+    // the past. The actual elapsed count is still returned to its reader.
+    if (n > (~uint64_t(0) - t->next_ms) / t->interval_ms) t->next_ms = 0;
+    else t->next_ms += n * t->interval_ms;
     return n;
 }
 
-int64_t timerfd_read(void* context, uint64_t, void* buffer, uint64_t length) {
-    auto* t = static_cast<TimerFd*>(context);
-    if (length < 8) return kErrBadArgument;
+int64_t timerfd_take(TimerFd* t, bool nonblock, uint64_t& value) {
     for (;;) {
-        uint64_t wait_ms;
+        const uint64_t observed = vfs::poll_revision();
+        uint64_t wait_ms = ~0ull;
+        bool taken = false;
         {
             sync::ScopedLock guard(t->lock);
-            uint64_t n = expirations(t);
-            if (n) {
-                mem::copy(buffer, &n, 8);
-                return 8;
+            if (uint64_t n = expirations(t)) {
+                value = n;
+                taken = true;
+            } else if (nonblock) return kErrBusy;
+            else if (t->next_ms) {
+                const uint64_t now = now_of(t);
+                wait_ms = t->next_ms > now ? t->next_ms - now : 0;
             }
-            if (!t->next_ms) return kErrBusy;  // disarmed: would block for ever (callers poll first)
-            wait_ms = t->next_ms - now_of(t);
         }
-        sched::sleep_ms(wait_ms ? wait_ms : 1);
-        if (sched::killed()) return kErrInterrupted;
+        if (taken) {
+            vfs::notify(); // consumption may have changed the next real deadline
+            return 8;
+        }
+        if (!wait_ms) continue; // the actual clock reached its deadline during the scan
+        // A disarmed timer has no deadline, but is a real interruptible
+        // read wait. Re-arm/disarm notifies and causes a fresh deadline
+        // computation; never sleep the previously captured stale interval.
+        int64_t wait = counter_wait(observed, wait_ms);
+        if (wait < 0) return wait;
     }
+}
+
+int64_t timerfd_read(void* context, uint64_t, void* buffer, uint64_t length) {
+    if (length < 8) return kErrBadArgument;
+    uint64_t value = 0;
+    int64_t r = timerfd_take(static_cast<TimerFd*>(context), false, value);
+    if (r == 8) mem::copy(buffer, &value, 8);
+    return r;
 }
 
 uint32_t timerfd_poll(void* context, uint32_t) {
@@ -357,9 +409,40 @@ int64_t install(const char* name, const vfs::DeviceOps* ops, void* context, uint
 int64_t eventfd(uint64_t initial, uint32_t flags) {
     auto* e = static_cast<EventFd*>(heap::alloc_zeroed(sizeof(EventFd)));
     if (!e) return kErrNoMemory;
-    e->count = initial;
+    e->count = uint32_t(initial); // Linux eventfd(2) initial argument is unsigned int
     e->semaphore = flags & 1;
     return install("eventfd", &kEventFdOps, e, vfs::kRead | vfs::kWrite, flags);
+}
+
+bool counter_read(vfs::File* held, bool nonblock, uint64_t user, uint64_t length, int64_t& result) {
+    auto* event = static_cast<EventFd*>(vfs::object_context(held, &kEventFdOps));
+    auto* timer = static_cast<TimerFd*>(vfs::object_context(held, &kTimerFdOps));
+    if (!event && !timer) return false;
+    if (!(vfs::flags(held) & vfs::kRead)) { result = kErrAccess; return true; }
+    if (length < sizeof(uint64_t)) { result = kErrBadArgument; return true; }
+    void* output = reinterpret_cast<void*>(user);
+    if (!check_write(output, sizeof(uint64_t))) { result = kErrBadAddress; return true; }
+    uint64_t value = 0;
+    result = event ? eventfd_take(event, nonblock, value) : timerfd_take(timer, nonblock, value);
+    // A real copy failure after consumption is an ordinary read error, not
+    // a fabricated duplicate expiration/token or a transferable authority.
+    if (result == 8 && !copy_to_user(output, &value, sizeof(value))) result = kErrBadAddress;
+    return true;
+}
+
+bool counter_write(vfs::File* held, bool nonblock, uint64_t user, uint64_t length, int64_t& result) {
+    auto* event = static_cast<EventFd*>(vfs::object_context(held, &kEventFdOps));
+    auto* timer = static_cast<TimerFd*>(vfs::object_context(held, &kTimerFdOps));
+    if (!event && !timer) return false;
+    if (!event || !(vfs::flags(held) & vfs::kWrite)) { result = kErrAccess; return true; }
+    if (length < sizeof(uint64_t)) { result = kErrBadArgument; return true; }
+    uint64_t value;
+    if (!copy_from_user(&value, reinterpret_cast<const void*>(user), sizeof(value))) {
+        result = kErrBadAddress;
+        return true;
+    }
+    result = eventfd_add(event, nonblock, value);
+    return true;
 }
 
 int64_t timerfd_create(int clock, uint32_t flags) {
@@ -374,15 +457,16 @@ int64_t timerfd_settime(uint64_t fd, bool absolute, uint64_t value_ms, uint64_t 
     FdRef held;
     auto* t = object<TimerFd>(fd, &kTimerFdOps, held);
     if (!t) return kErrBadFd;
-    sync::ScopedLock guard(t->lock);
-    uint64_t now = now_of(t);
-    old_value_ms = t->next_ms > now ? t->next_ms - now : 0;
-    old_interval_ms = t->interval_ms;
-    t->interval_ms = interval_ms;
-    if (value_ms == 0) t->next_ms = 0;
-    else t->next_ms = absolute ? value_ms : now + value_ms;
-    if (absolute && t->next_ms == 0) t->next_ms = 1;
-    vfs::notify();
+    {
+        sync::ScopedLock guard(t->lock);
+        uint64_t now = now_of(t);
+        if (!absolute && value_ms > ~uint64_t(0) - now) return kErrBadArgument;
+        old_value_ms = t->next_ms > now ? t->next_ms - now : 0;
+        old_interval_ms = t->interval_ms;
+        t->interval_ms = interval_ms;
+        t->next_ms = !value_ms ? 0 : absolute ? value_ms : now + value_ms;
+    }
+    vfs::notify(); // rearm/disarm wakes actual blocked readers and pollers
     return 0;
 }
 
