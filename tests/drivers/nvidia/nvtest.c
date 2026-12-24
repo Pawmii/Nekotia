@@ -325,6 +325,49 @@ cleanup:
 }
 #undef PIN_CHECK
 
+// The signed synchronous OS user-page ABI diagnostic owns no GPU and
+// returns only status. Exercise only our own private/shared mapping and
+// its exact just-unmapped range, never a foreign VA or a raw token/PFN.
+static int vendor_pin_abi_checks(int control) {
+    volatile uint8_t *p=mmap(NULL,PIN_PAGE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    volatile uint8_t *shared=MAP_FAILED;
+    int fd=-1,ok=0;
+    const char *step="own private page";
+#define ABI_PIN_CHECK(expr,stage) do { step=(stage); if (!(expr)) goto done; } while(0)
+    ABI_PIN_CHECK(p!=MAP_FAILED && !((uintptr_t)p&(PIN_PAGE-1)),"map own private page");
+    unsigned long va=(unsigned long)(uintptr_t)p;
+    p[0]=0x36;p[PIN_PAGE-1]=0x9c;
+    ABI_PIN_CHECK(ioctl(control,0xd051,va)==1 && p[0]==0x36 && p[PIN_PAGE-1]==0x9c,
+                  "synchronous current private RW pin and release");
+    ABI_PIN_CHECK(ioctl(control,0xd051,va|3UL)==-1 && errno==EINVAL &&
+                  ioctl(control,0xd051,0UL)==-1 && errno==EINVAL,"invalid mode and zero address");
+    ABI_PIN_CHECK(mprotect((void*)p,PIN_PAGE,PROT_READ)==0,"protect own page read-only");
+    ABI_PIN_CHECK(ioctl(control,0xd051,va|1UL)==1 && p[0]==0x36 && p[PIN_PAGE-1]==0x9c,
+                  "read-only pin accepted, write pin denied inside native fixture");
+    ABI_PIN_CHECK(mprotect((void*)p,PIN_PAGE,PROT_READ|PROT_WRITE)==0,"restore own page permissions");
+    p[PIN_PAGE-1]=0x47;
+    ABI_PIN_CHECK(ioctl(control,0xd051,va)==1 && p[PIN_PAGE-1]==0x47,"fresh repeat after exact release");
+
+    fd=memfd_create("vendor-pin-own-shared-denial",MFD_CLOEXEC);
+    ABI_PIN_CHECK(fd>=0 && ftruncate(fd,PIN_PAGE)==0,"create own separate shared backing");
+    shared=mmap(NULL,PIN_PAGE,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+    ABI_PIN_CHECK(shared!=MAP_FAILED,"map own shared page");
+    shared[0]=0x28;
+    ABI_PIN_CHECK(ioctl(control,0xd051,(unsigned long)(uintptr_t)shared|2UL)==1 && shared[0]==0x28,
+                  "shared backing denied and unchanged");
+    ABI_PIN_CHECK(munmap((void*)p,PIN_PAGE)==0,"unmap our private page");p=MAP_FAILED;
+    ABI_PIN_CHECK(ioctl(control,0xd051,va|2UL)==1,"just-unmapped own range denied");
+    ok=1;
+done:
+    if (shared!=MAP_FAILED && munmap((void*)shared,PIN_PAGE)<0) ok=0;
+    if (fd>=0) close(fd);
+    if (p!=MAP_FAILED && munmap((void*)p,PIN_PAGE)<0) ok=0;
+    if (!ok) printf("nvtest: synchronous native CPU pin fixture: %s (errno %d)\n",step,errno);
+    else puts("nvtest: synchronous native CPU pin ABI verified own RW/RO and shared/unmapped denial; no DMA");
+#undef ABI_PIN_CHECK
+    return ok?0:1;
+}
+
 // Exact descriptor-generation fixture. The kernel creates only its own
 // harmless /dev/null Files; no descriptor here carries RM/capability authority.
 static int fixture_node_is(int fd,const char *path) {
@@ -697,6 +740,7 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd,0xd041,0UL)==1); // private trace fixture + real aggregate, no fabricated GPU events
     CHECK(ioctl(fd,0xd041,1UL)==-1 && errno==EINVAL);
     if (no_gpu) CHECK(pin_lifecycle_checks(fd)==0);
+    if (no_gpu) CHECK(vendor_pin_abi_checks(fd)==0);
     if (no_gpu) CHECK(fd_lifecycle_checks(fd)==0);
     if (no_gpu) CHECK(reservation_checks(fd)==0);
     CHECK(ioctl(fd,0xd040,0UL)==1); // real completed probe/control lifecycle only; no full RM state
