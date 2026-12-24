@@ -268,6 +268,9 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             if (arg == 0) return neko_nv_sys_platform_check() ? 1 : proc::kErrIo;
             if (arg == 1) return neko_nv_sys_platform_report();
             return proc::kErrBadArgument;
+        case 0xd03b:
+            if (arg) return proc::kErrBadArgument;
+            return neko_nv_phys_refs_check() ? 1 : proc::kErrIo;
         default: return proc::kErrNotSupported;
     }
 }
