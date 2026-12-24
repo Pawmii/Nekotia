@@ -28,7 +28,7 @@ $(OUTPUTDIR)/kernel-gsp-native.o: $(OUTPUTDIR)/kernel-gsp-keep.o $(NEKO_NV)/rm.m
 # Exactly the version-pinned open vendor startup-library and table derivatives.
 # Generate into selected output only, never modify the verified source.
 NEKO_INIT_SRC := $(OUTPUTDIR)/native-init-src
-$(NEKO_INIT_SRC)/tls.c $(NEKO_INIT_SRC)/thread_state.c $(NEKO_INIT_SRC)/nvlog.c $(NEKO_INIT_SRC)/nvlog_printf.c $(NEKO_INIT_SRC)/os_stubs.c $(NEKO_INIT_SRC)/registry.c $(NEKO_INIT_SRC)/manifest.json &: $(NEKO_NV)/native_init_patch.py $(NEKO_NV)/native_init_patch.h $(NEKO_NV)/mcfg_os.h $(NEKO_NV)/registry_boot.h src/libraries/tls/tls.c src/kernel/core/thread_state.c src/kernel/diagnostics/nvlog.c src/kernel/diagnostics/nvlog_printf.c src/kernel/os/os_stubs.c arch/nvalloc/unix/src/registry.c
+$(NEKO_INIT_SRC)/core.c $(NEKO_INIT_SRC)/tls.c $(NEKO_INIT_SRC)/thread_state.c $(NEKO_INIT_SRC)/nvlog.c $(NEKO_INIT_SRC)/nvlog_printf.c $(NEKO_INIT_SRC)/os_stubs.c $(NEKO_INIT_SRC)/registry.c $(NEKO_INIT_SRC)/manifest.json &: $(NEKO_NV)/native_init_patch.py $(NEKO_NV)/native_init_patch.h $(NEKO_NV)/mcfg_os.h $(NEKO_NV)/registry_boot.h src/libraries/nvport/core/core.c src/libraries/tls/tls.c src/kernel/core/thread_state.c src/kernel/diagnostics/nvlog.c src/kernel/diagnostics/nvlog_printf.c src/kernel/os/os_stubs.c arch/nvalloc/unix/src/registry.c
 	python3 -I $(NEKO_NV)/native_init_patch.py --source $(CURDIR) --out $(NEKO_INIT_SRC)
 
 $(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_INIT_SRC)/nvlog.c,$(OUTPUTDIR)/nvlog-native.o))
@@ -68,7 +68,11 @@ $(OUTPUTDIR)/probe.o: $(NV_PROBE_INPUTS) $(NEKO_NV)/rm.mk
 # The Linux build refers to external retpoline symbols. Generate inline thunks
 # for the freestanding driver so no Linux kernel helper is required.
 CFLAGS += -fcf-protection=none -mindirect-branch=thunk-inline
+$(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_INIT_SRC)/core.c,$(OUTPUTDIR)/port-core-native.o))
+$(OUTPUTDIR)/port-core-native.o: CFLAGS += -I$(NEKO_NV)
+$(OUTPUTDIR)/port-core-native.o: $(NEKO_INIT_SRC)/manifest.json $(NEKO_NV)/native_init_patch.h
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/port.c))
+$(OUTPUTDIR)/port.o: $(NEKO_NV)/native_init_patch.h
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/pages.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/gsp.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/rm_start.c))
@@ -180,7 +184,8 @@ include $(NEKO_NV)/mbedtls.mk
 # coreInitializeRm -> sysConstruct -> threadStateGlobalAlloc. Retain only this
 # real prerequisite, not unresolved GPU/OBJSYS or full RM startup entry points.
 RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o gpu-lock-native.o gpu_lock_boot.o thread-state-native.o tls-native.o map.o os_init.o system.o log_boot.o nvlog-printf-native.o nvlog-native.o os-stubs-native.o mcfg_os.o registry_boot.o registry-native.o rmapi-lock-native.o rmapi_lock_boot.o rmapi-cache-native.o rmapi_cache_os.o rs-server-native.o sharing-native.o server_boot.o oplog-native.o oplog_boot.o list.o multimap.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o process_os.o rm_start_hal.o runtime.o g_object_nvoc.o g_hal_mgr_nvoc.o g_hal_nvoc.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o desktop_services_os.o optional_platform_os.o trace_os.o cache_os.o device_facts_os.o temp_file_os.o rm_file_private.o user-pages-diag.o tdisp-platform-diag.o)
-PORT_OBJS := $(call BUILD_OBJECT_LIST,$(filter src/libraries/nvport/%.c,$(SRCS)))
+# Exact original NVPort core unit with read-only private-ref observer only.
+PORT_OBJS := $(filter-out $(OUTPUTDIR)/core.o,$(call BUILD_OBJECT_LIST,$(filter src/libraries/nvport/%.c,$(SRCS)))) $(OUTPUTDIR)/port-core-native.o
 $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/gsp.o $(OUTPUTDIR)/kernel-gsp-native.o $(OUTPUTDIR)/nvassert-early.o $(OUTPUTDIR)/nvstatus.o $(OUTPUTDIR)/osapi-native.o $(OUTPUTDIR)/pci.o $(OUTPUTDIR)/mmio.o $(RM_THREAD_OBJS) $(PORT_OBJS) $(NEKO_SPDM_OBJS) $(NEKO_NV)/rm.mk
 	$(LD) -r --gc-sections $(NV_PROBE_ROOTS) -u neko_nv_port_start -u neko_nv_port_stop -u neko_nv_port_check \
 		-u neko_nv_port_base_start -u neko_nv_port_base_stop -u neko_nv_port_base_check -u neko_nv_port_base_idle -u neko_nv_port_base_ref_check \

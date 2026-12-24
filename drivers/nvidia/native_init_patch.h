@@ -26,6 +26,7 @@ int neko_nv_init_fixture_allowed(void);
 
 // Read-only, actual internal state from the pinned generated units.
 // No pointer or object identity is ever copied to userspace.
+uint32_t neko_nv_port_native_refs(void);
 uint32_t neko_nv_tls_native_refs(void);
 int neko_nv_tls_native_ready(void);
 int neko_nv_tls_native_idle(void);

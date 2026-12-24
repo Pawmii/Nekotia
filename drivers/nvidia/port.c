@@ -12,6 +12,7 @@
 #include "rmapi_cache_os.h"
 #include "server_boot.h"
 #include "oplog_boot.h"
+#include "native_init_patch.h"
 
 #ifdef __use_altstack__
 #error "Nekotia uses the kernel thread stack for RM calls"
@@ -249,14 +250,15 @@ int neko_nv_port_base_stop(void)
 
 int neko_nv_port_base_ref_check(void)
 {
-    if (!neko_nv_can_sleep() || !neko_nv_port_base_check() || SYS_GET_INSTANCE())
+    if (!neko_nv_can_sleep() || !neko_nv_port_base_check() || SYS_GET_INSTANCE() ||
+        neko_nv_port_native_refs() != 1)
         return 0;
-    // Take and release one genuine additional ref, then ensure the owning
-    // base keeps NVPort live. Final base_stop must observe actual cold state.
+    // Take and release one genuine additional ref. Verify the actual
+    // private NVPort count, not just the nonzero initialized Boolean.
     if (portInitialize() != NV_OK) return 0;
-    int ok = portIsInitialized();
-    portShutdown();
-    return ok && neko_nv_port_base_check();
+    int ok = portIsInitialized() && neko_nv_port_native_refs() == 2;
+    portShutdown(); // release only the genuine additional reference
+    return ok && neko_nv_port_base_check() && neko_nv_port_native_refs() == 1;
 }
 
 int neko_nv_control_events_start(void)

@@ -232,6 +232,8 @@ COMPILED_REPLACEMENTS = {
                        ("neko_nv_vendor_dbg_printf", "neko_nv_vendor_dbg_vprintf", "nvDbgInit", "nvDbgDestroy")),
     "nvlog.o": ("nvlog-native.o", "nvlog.c",
                 ("nvlogInit", "nvlogDestroy", "neko_nv_nvlog_native_ready", "neko_nv_nvlog_native_idle")),
+    "core.o": ("port-core-native.o", "core.c",
+               ("portInitialize", "portShutdown", "portIsInitialized", "neko_nv_port_native_refs")),
     "tls.o": ("tls-native.o", "tls.c",
               ("tlsInitialize", "tlsShutdown", "neko_nv_tls_native_refs", "neko_nv_tls_native_idle")),
     "thread_state.o": ("thread-state-native.o", "thread_state.c",
@@ -271,6 +273,8 @@ COMPILED_REPLACEMENTS = {
 # startup-library failure-unwind derivatives. Original aggregate remains an independent
 # comparison; raw closure selects only one genuine compiled unit per source.
 NATIVE_INIT_HASHES = {
+    "port-core-native.o": ("core.c", "src/libraries/nvport/core/core.c",
+        "9c218913cff6c69dd74a42ac5321ee9e94849d11bf12963206b10f65f8db694d"),
     "tls-native.o": ("tls.c", "src/libraries/tls/tls.c",
         "93616683de4ac1c51d458c7c3f25f7ecee3ddae06e3c22e2bae7a84fd61c8f9c"),
     "thread-state-native.o": ("thread_state.c", "src/kernel/core/thread_state.c",
@@ -692,6 +696,13 @@ def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=No
     provenance.update(osinit_registry_provenance(osinit_registry_manifest, source_dir, raw_by_name))
     provenance.update(server_boot_provenance(server_boot_manifest, source_dir, raw_by_name))
     provenance.update(oplog_boot_provenance(oplog_boot_manifest, source_dir, raw_by_name))
+    if "port-core-native.o" in raw_names:
+        originals = [p for p in vendor_units if p.name == "core.o"]
+        if (len(originals) != 1 or not source_identity(originals[0], "core.c") or
+                not all(nm(originals[0]).get(n) == "T" for n in
+                        ("portInitialize", "portShutdown", "portIsInitialized")) or
+                "neko_nv_port_native_refs" in nm(originals[0])):
+            raise RuntimeError("expected exactly one actual original pinned NVPort core.c unit")
     if "oplog-native.o" in raw_names:
         originals = [p for p in vendor_units if p.name == "op_event_log.o"]
         if (len(originals) != 1 or not source_identity(originals[0], "op_event_log.c") or
@@ -1000,6 +1011,17 @@ def main():
              "_ZN4neko8user_pin7releaseEPKvRNS0_5LeaseEPNS0_11ReleaseInfoE")},
         "exact_vendor_cpu_pin_provider_raw_only": ("user_pages_os.o" in {p.name for p in raw_only}),
         "limitation": "actual native private realized user-page ownership and retained CPU-only backing lease; signed no-GPU integration diagnostic uses private aliases, exact vendor pin/unpin raw only, no NVIDIA RM registration/import authorization, DMA mapping, foreign process or arbitrary physical address"})
+    if any(p.name == "port-core-native.o" for p in a.raw_provider):
+        port_observers = {"portInitialize", "portShutdown", "portIsInitialized",
+                          "neko_nv_port_native_refs", "neko_nv_log_vendor_start_status"}
+        retained = sorted(port_observers & set(prelink) & set(final))
+        if set(retained) != port_observers:
+            raise RuntimeError("actual signed NVPort owner/refcount and native log status observer incomplete")
+        report["native_foundations"].append({
+            "facility": "pinned-actual-NVPort-reference-observer",
+            "retained_private_lifecycle_symbols": retained,
+            "raw_replacement_source": "src/libraries/nvport/core/core.c",
+            "limitation": "read-only actual private Port init count, actual native log startup status and private existing owner rollback; no refcount writes beyond original vendor initialization/shutdown, no full coreInitializeRm"})
     if any(p.name == "oplog-native.o" for p in a.raw_provider):
         oplog_roots = {"opEventLogConstruct", "opEventLogDestruct",
                        "neko_nv_oplog_native_idle", "neko_nv_oplog_native_empty",

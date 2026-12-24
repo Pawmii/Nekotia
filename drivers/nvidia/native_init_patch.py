@@ -13,6 +13,8 @@ from pathlib import Path
 
 VERSION = "620.73.04"
 UNITS = {
+    "core.c": ("src/libraries/nvport/core/core.c",
+                "9c218913cff6c69dd74a42ac5321ee9e94849d11bf12963206b10f65f8db694d"),
     "tls.c": ("src/libraries/tls/tls.c",
               "93616683de4ac1c51d458c7c3f25f7ecee3ddae06e3c22e2bae7a84fd61c8f9c"),
     "thread_state.c": ("src/kernel/core/thread_state.c",
@@ -37,6 +39,29 @@ def exact(source, old, new, name, changes):
         raise RuntimeError(f"pinned exact source fragment missing or ambiguous: {name}")
     changes.append(name)
     return source.replace(old, new, 1)
+
+
+def port_core_derivative(source):
+    changes = []
+    source = exact(source, '#include "nvport/nvport.h"\n',
+                   '#include "nvport/nvport.h"\n#include "native_init_patch.h"\n',
+                   "private native actual port-refcount observer declaration", changes)
+    source = exact(source, """NvBool portIsInitialized(void)
+{
+    return portState.initCount > 0;
+}""",
+                   """NvBool portIsInitialized(void)
+{
+    return portState.initCount > 0;
+}
+
+/* The exact same actual private count as portIsInitialized above.
+ * Read-only under the serialized native loader/fixture; never a setter. */
+uint32_t neko_nv_port_native_refs(void)
+{
+    return portState.initCount;
+}""", "observe actual private port refcount without altering acquire/release", changes)
+    return source, changes
 
 
 def tls_derivative(source):
@@ -654,7 +679,7 @@ static void regCountEntriesAndSize""",
 
 
 def generate(source, out, verify):
-    result = {"vendor_version": VERSION, "purpose": "native TLS/thread-state, NvLog/DBG, global registry failure ownership; immutable MCFG copy contract",
+    result = {"vendor_version": VERSION,  "purpose": "native actual port refcount observer, TLS/thread-state, NvLog/DBG, global registry failure ownership; immutable MCFG copy contract",
               "generator_sha256": digest(Path(__file__).read_bytes()), "units": []}
     generated = {}
     for name, (relative, expected) in UNITS.items():
@@ -662,7 +687,7 @@ def generate(source, out, verify):
         actual = digest(original)
         if actual != expected:
             raise RuntimeError(f"pinned {VERSION} source checksum mismatch: {relative}")
-        change = {"tls.c": tls_derivative, "thread_state.c": thread_derivative,
+        change = {"core.c": port_core_derivative, "tls.c": tls_derivative, "thread_state.c": thread_derivative,
                   "nvlog.c": nvlog_derivative, "nvlog_printf.c": nvlog_printf_derivative,
                   "os_stubs.c": os_stubs_derivative, "registry.c": registry_derivative}[name]
         actual_source, changes = change(original.decode("utf-8"))

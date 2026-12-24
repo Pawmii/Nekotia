@@ -253,12 +253,15 @@ int neko_nv_log_vendor_ref_check(void)
     PORT_SPINLOCK *main = NvLogLogger.mainLock, *debug = neko_nv_vendor_debug_lock;
     PORT_MUTEX *buffers = NvLogLogger.buffersLock;
     PORT_RWLOCK *flush = NvLogLogger.flushCbsLock;
+    const NvU32 port_refs = neko_nv_port_native_refs();
     NVLOG_INIT(NULL);
     int ok = nvlogInitCount == 2 && NvLogLogger.mainLock == main &&
              NvLogLogger.buffersLock == buffers && NvLogLogger.flushCbsLock == flush &&
-             DBG_INIT() && neko_nv_vendor_debug_lock == debug;
+             DBG_INIT() && neko_nv_vendor_debug_lock == debug &&
+             neko_nv_port_native_refs() == port_refs;
     NVLOG_DESTROY();
-    return ok && vendor_live() && NvLogLogger.mainLock == main &&
+    return ok && neko_nv_port_native_refs() == port_refs &&
+           vendor_live() && NvLogLogger.mainLock == main &&
            NvLogLogger.buffersLock == buffers && NvLogLogger.flushCbsLock == flush &&
            neko_nv_vendor_debug_lock == debug;
 }
