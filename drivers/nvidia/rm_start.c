@@ -8,6 +8,8 @@
 #include "bridge.h"
 #include "port.h"
 #include "native_init_patch.h"
+#include "log.h"
+#include "nvlog/nvlog.h"
 
 extern THREAD_STATE_DB threadStateDatabase;
 static NvBool started;
@@ -76,6 +78,8 @@ static NvU64 fault_thread;
 static NvU32 fault_site, fault_ordinal, fault_hits;
 static NvBool faults_verified;
 static NvU32 verified_cases;
+static NvBool log_faults_verified;
+static NvU32 log_verified_cases;
 
 int neko_nv_init_alloc_fault(uint32_t site, uint32_t ordinal)
 {
@@ -279,6 +283,113 @@ int neko_nv_thread_init_failure_check(void)
         neko_nv_log("); no OBJSYS\n");
     }
     return faults_verified;
+}
+
+
+// Genuine independent vendor NvLog/DBG allocation-failure lifecycle. The
+// sink and root already exist, but no DB, global vendor logger or user file
+// is published. Each injected failure is local to its actual call site.
+static int try_real_log_cycle(NvU32 existing)
+{
+    PORT_MEM_TRACK_ALLOCATOR_STATS baseline;
+    if (!neko_nv_log_sink_check() || !neko_nv_log_vendor_absent() ||
+        !neko_nv_thread_native_idle() || !tls_live_refs(existing) ||
+        !allocation_snapshot(&baseline) || !neko_nv_log_vendor_start())
+        return 0;
+    if (!neko_nv_log_vendor_state_check() || !tls_live_refs(existing + 1))
+        return 0; // ownership failed validation, never blindly destroy
+    int ok = neko_nv_log_vendor_ref_check() && neko_nv_log_check() &&
+             !neko_nv_log_vendor_start() && !assertion_count;
+    ok &= neko_nv_log_vendor_stop() && neko_nv_log_vendor_absent() &&
+          neko_nv_nvlog_native_idle() && tls_live_refs(existing) &&
+          neko_nv_thread_native_idle() && same_allocations(&baseline);
+    return ok;
+}
+
+static int check_log_failure(NvU32 site, NvBool external_tls)
+{
+    PORT_MEM_TRACK_ALLOCATOR_STATS baseline, owner;
+    if (!neko_nv_tls_native_idle() || !neko_nv_thread_native_idle() ||
+        !neko_nv_log_vendor_absent() || !allocation_snapshot(&baseline)) return 0;
+    const NvU32 existing = external_tls ? 1 : 0;
+    if (external_tls && (tlsInitialize() != NV_OK || !tls_live_refs(1))) return 0;
+    if (!allocation_snapshot(&owner) || !arm_fault(site, 0))
+    {
+        if (external_tls) tlsShutdown();
+        return 0;
+    }
+    int acquired = neko_nv_log_vendor_start();
+    int hit = disarm_fault();
+    int ok = !acquired && hit && neko_nv_log_vendor_absent() &&
+             neko_nv_nvlog_native_idle() && tls_live_refs(existing) &&
+             neko_nv_thread_native_idle() && same_allocations(&owner);
+    if (!ok)
+    {
+        if (acquired && neko_nv_log_vendor_state_check() && tls_live_refs(existing + 1))
+            (void)neko_nv_log_vendor_stop();
+        if (external_tls && neko_nv_log_vendor_absent() && tls_live_refs(1))
+            tlsShutdown();
+        return 0;
+    }
+    // A failed first acquire owns neither destructor; prove actual
+    // repeated vendor cleanup leaves independent TLS/port ownership.
+    NV_STATUS destroy_status = nvlogDestroy();
+    DBG_DESTROY();
+    ok &= destroy_status == NV_OK && !neko_nv_log_vendor_stop() &&
+          neko_nv_log_vendor_absent() && tls_live_refs(existing) &&
+          same_allocations(&owner) && try_real_log_cycle(existing);
+    if (external_tls && neko_nv_log_vendor_absent() && tls_live_refs(1))
+        tlsShutdown();
+    return ok && neko_nv_log_vendor_absent() && neko_nv_thread_native_idle() &&
+           neko_nv_tls_native_idle() && same_allocations(&baseline) &&
+           !assertion_count && portIsInitialized();
+}
+
+int neko_nv_log_init_failure_check(void)
+{
+    if (!neko_nv_init_fixture_allowed() || !neko_nv_can_sleep() || started ||
+        !neko_nv_log_sink_check() || !neko_nv_log_vendor_absent() ||
+        !neko_nv_tls_native_idle() || !neko_nv_thread_native_idle() || assertion_count)
+        return 0;
+    log_faults_verified = NV_FALSE;
+    log_verified_cases = 0;
+    const NvU32 cold[] = {
+        NEKO_NV_INIT_NVLOG_MAIN, NEKO_NV_INIT_NVLOG_BUFFERS, NEKO_NV_INIT_NVLOG_FLUSH,
+        NEKO_NV_INIT_TLS_ALLOCATOR, NEKO_NV_INIT_TLS_PASSIVE_LOCK, NEKO_NV_INIT_TLS_ISR_LOCK,
+        NEKO_NV_INIT_DBG_LOCK
+    };
+    const NvU32 external[] = {
+        NEKO_NV_INIT_NVLOG_MAIN, NEKO_NV_INIT_NVLOG_BUFFERS, NEKO_NV_INIT_NVLOG_FLUSH,
+        NEKO_NV_INIT_DBG_LOCK
+    };
+    for (NvU32 i = 0; i < NV_ARRAY_ELEMENTS(cold); ++i)
+    {
+        if (!check_log_failure(cold[i], NV_FALSE)) return 0;
+        ++log_verified_cases;
+    }
+    for (NvU32 i = 0; i < NV_ARRAY_ELEMENTS(external); ++i)
+    {
+        if (!check_log_failure(external[i], NV_TRUE)) return 0;
+        ++log_verified_cases;
+    }
+    log_faults_verified = neko_nv_log_vendor_absent() && neko_nv_tls_native_idle() &&
+        neko_nv_thread_native_idle() && !assertion_count &&
+        log_verified_cases == NV_ARRAY_ELEMENTS(cold) + NV_ARRAY_ELEMENTS(external);
+    if (log_faults_verified)
+    {
+        neko_nv_log("[nvidia] actual pinned NvLog/DBG allocation failures, rollback and restart passed (cases ");
+        neko_nv_log_number(log_verified_cases);
+        neko_nv_log("); no OBJSYS\n");
+    }
+    return log_faults_verified;
+}
+
+int neko_nv_log_init_failure_status(void)
+{
+    return log_faults_verified && log_verified_cases == 11 && started &&
+           !assertion_count && !__atomic_load_n(&fault_thread, __ATOMIC_ACQUIRE) &&
+           neko_nv_log_vendor_state_check() && neko_nv_thread_native_ready() &&
+           neko_nv_tls_native_ready();
 }
 
 int neko_nv_thread_init_failure_status(void)

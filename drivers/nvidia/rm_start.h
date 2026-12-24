@@ -13,6 +13,8 @@ int neko_nv_thread_state_check(void);
 // published control file. Status after publication never arms failures.
 int neko_nv_thread_init_failure_check(void);
 int neko_nv_thread_init_failure_status(void);
+int neko_nv_log_init_failure_check(void);
+int neko_nv_log_init_failure_status(void);
 int neko_nv_in_irq(void);
 
 #ifdef __cplusplus

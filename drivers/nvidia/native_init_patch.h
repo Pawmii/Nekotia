@@ -11,7 +11,11 @@ enum NekoNvInitAllocationSite {
     NEKO_NV_INIT_THREAD_SPIN,
     NEKO_NV_INIT_THREAD_DEFERRED,
     NEKO_NV_INIT_THREAD_CPU_ARRAY,
-    NEKO_NV_INIT_THREAD_CPU_NODE
+    NEKO_NV_INIT_THREAD_CPU_NODE,
+    NEKO_NV_INIT_NVLOG_MAIN,
+    NEKO_NV_INIT_NVLOG_BUFFERS,
+    NEKO_NV_INIT_NVLOG_FLUSH,
+    NEKO_NV_INIT_DBG_LOCK
 };
 
 #ifdef __cplusplus
@@ -27,6 +31,8 @@ int neko_nv_tls_native_ready(void);
 int neko_nv_tls_native_idle(void);
 int neko_nv_thread_native_ready(void);
 int neko_nv_thread_native_idle(void);
+int neko_nv_nvlog_native_ready(void);
+int neko_nv_nvlog_native_idle(void);
 #ifdef __cplusplus
 }
 #endif

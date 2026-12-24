@@ -25,11 +25,21 @@ $(OUTPUTDIR)/kernel-gsp-native.o: $(OUTPUTDIR)/kernel-gsp-keep.o $(NEKO_NV)/rm.m
 	llvm-nm --defined-only $@ | grep -Eq ' T _kgspFwContainerGetSection$$'
 	llvm-nm --defined-only $@ | grep -Eq ' T _kgspFwContainerVerifyVersion$$'
 
-$(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,src/kernel/diagnostics/nvlog_printf.c,$(OUTPUTDIR)/nvlog-printf-keep.o))
-$(OUTPUTDIR)/nvlog-printf-keep.o: CFLAGS += -DnvDbg_Printf=neko_nv_vendor_dbg_printf -DnvDbg_vPrintf=neko_nv_vendor_dbg_vprintf
+# Exactly the version-pinned open vendor startup-library derivatives.
+# Generate into selected output only, never modify the verified source.
+NEKO_INIT_SRC := $(OUTPUTDIR)/native-init-src
+$(NEKO_INIT_SRC)/tls.c $(NEKO_INIT_SRC)/thread_state.c $(NEKO_INIT_SRC)/nvlog.c $(NEKO_INIT_SRC)/nvlog_printf.c $(NEKO_INIT_SRC)/manifest.json &: $(NEKO_NV)/native_init_patch.py $(NEKO_NV)/native_init_patch.h src/libraries/tls/tls.c src/kernel/core/thread_state.c src/kernel/diagnostics/nvlog.c src/kernel/diagnostics/nvlog_printf.c
+	python3 -I $(NEKO_NV)/native_init_patch.py --source $(CURDIR) --out $(NEKO_INIT_SRC)
+
+$(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_INIT_SRC)/nvlog.c,$(OUTPUTDIR)/nvlog-native.o))
+$(OUTPUTDIR)/nvlog-native.o: CFLAGS += -I$(NEKO_NV)
+$(OUTPUTDIR)/nvlog-native.o: $(NEKO_INIT_SRC)/manifest.json $(NEKO_NV)/native_init_patch.h
+$(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_INIT_SRC)/nvlog_printf.c,$(OUTPUTDIR)/nvlog-printf-keep.o))
+$(OUTPUTDIR)/nvlog-printf-keep.o: $(NEKO_INIT_SRC)/manifest.json $(NEKO_NV)/native_init_patch.h
+$(OUTPUTDIR)/nvlog-printf-keep.o: CFLAGS += -I$(NEKO_NV) -DnvDbg_Printf=neko_nv_vendor_dbg_printf -DnvDbg_vPrintf=neko_nv_vendor_dbg_vprintf
 # Expose exactly the actual vendor private debug-lock state inside the
 # native aggregate for read-only lifetime verification. Its sole writers
-# remain the unchanged pinned nvDbgInit/nvDbgDestroy routines.
+# remain the pinned native-corrected nvDbgInit and original nvDbgDestroy.
 $(OUTPUTDIR)/nvlog-printf-native.o: $(OUTPUTDIR)/nvlog-printf-keep.o $(NEKO_NV)/rm.mk
 	llvm-nm --defined-only $< | grep -Eq ' [bBdD] _nv_dbg_lock$$'
 	llvm-objcopy --globalize-symbol=_nv_dbg_lock --redefine-sym=_nv_dbg_lock=neko_nv_vendor_debug_lock $< $@
@@ -57,16 +67,11 @@ $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/port.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/pages.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/gsp.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/rm_start.c))
-# Exactly two version-pinned open vendor derivatives. Generate into the
-# selected output directory only; don't modify the verified source tree.
-NEKO_INIT_SRC := $(OUTPUTDIR)/native-init-src
-$(NEKO_INIT_SRC)/tls.c $(NEKO_INIT_SRC)/thread_state.c $(NEKO_INIT_SRC)/manifest.json &: $(NEKO_NV)/native_init_patch.py $(NEKO_NV)/native_init_patch.h src/libraries/tls/tls.c src/kernel/core/thread_state.c
-	python3 -I $(NEKO_NV)/native_init_patch.py --source $(CURDIR) --out $(NEKO_INIT_SRC)
 $(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_INIT_SRC)/tls.c,$(OUTPUTDIR)/tls-native.o))
 $(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_INIT_SRC)/thread_state.c,$(OUTPUTDIR)/thread-state-native.o))
 $(OUTPUTDIR)/tls-native.o $(OUTPUTDIR)/thread-state-native.o: CFLAGS += -I$(NEKO_NV)
 $(OUTPUTDIR)/tls-native.o $(OUTPUTDIR)/thread-state-native.o: $(NEKO_INIT_SRC)/manifest.json $(NEKO_NV)/native_init_patch.h
-$(OUTPUTDIR)/rm_start.o: $(NEKO_NV)/native_init_patch.h
+$(OUTPUTDIR)/rm_start.o $(OUTPUTDIR)/log_boot.o: $(NEKO_NV)/native_init_patch.h
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/rm_start_hal.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/log_boot.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/registry_boot.c))
@@ -91,7 +96,7 @@ $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/temp_file_os.c))
 include $(NEKO_NV)/mbedtls.mk
 # coreInitializeRm -> sysConstruct -> threadStateGlobalAlloc. Retain only this
 # real prerequisite, not unresolved GPU/OBJSYS or full RM startup entry points.
-RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread-state-native.o tls-native.o map.o os_init.o system.o log_boot.o nvlog-printf-native.o nvlog.o registry_boot.o registry.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o process_os.o rm_start_hal.o runtime.o g_object_nvoc.o g_hal_mgr_nvoc.o g_hal_nvoc.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o optional_platform_os.o trace_os.o cache_os.o device_facts_os.o temp_file_os.o)
+RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread-state-native.o tls-native.o map.o os_init.o system.o log_boot.o nvlog-printf-native.o nvlog-native.o registry_boot.o registry.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o process_os.o rm_start_hal.o runtime.o g_object_nvoc.o g_hal_mgr_nvoc.o g_hal_nvoc.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o optional_platform_os.o trace_os.o cache_os.o device_facts_os.o temp_file_os.o)
 PORT_OBJS := $(call BUILD_OBJECT_LIST,$(filter src/libraries/nvport/%.c,$(SRCS)))
 $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/gsp.o $(OUTPUTDIR)/kernel-gsp-native.o $(OUTPUTDIR)/nvassert-early.o $(OUTPUTDIR)/nvstatus.o $(OUTPUTDIR)/osapi-native.o $(OUTPUTDIR)/pci.o $(OUTPUTDIR)/mmio.o $(RM_THREAD_OBJS) $(PORT_OBJS) $(NEKO_SPDM_OBJS) $(NEKO_NV)/rm.mk
 	$(LD) -r --gc-sections $(NV_PROBE_ROOTS) -u neko_nv_port_start -u neko_nv_port_stop -u neko_nv_port_check \
@@ -104,6 +109,7 @@ $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)
 		-u os_get_reclaimable_memory_usage -u nv_get_device_memory_config -u nv_dma_is_map_resource_usable -u neko_nv_memory_stats_check \
 		-u neko_nv_thread_state_start -u neko_nv_thread_state_stop -u neko_nv_thread_state_check \
 		-u neko_nv_thread_init_failure_check -u neko_nv_thread_init_failure_status \
+		-u neko_nv_log_init_failure_check -u neko_nv_log_init_failure_status \
 		-u neko_nv_hal_start -u neko_nv_hal_stop -u neko_nv_hal_match_ga106 -u neko_nv_hal_check \
 		-u neko_nv_log_start -u neko_nv_log_stop -u neko_nv_log_check -u neko_nv_log_apply_registry \
 		-u neko_nv_log_sink_start -u neko_nv_log_sink_stop -u neko_nv_log_sink_check -u neko_nv_log_vendor_start -u neko_nv_log_vendor_stop \

@@ -191,6 +191,7 @@ bool check_base_resource_handoff() {
         // Actual pinned TLS/DB allocation failures and cold retries on the
         // same root-only private thread, before any NvLog or control lock.
         ok = neko_nv_thread_init_failure_check() &&
+             neko_nv_log_init_failure_check() &&
              neko_nv_port_base_check() && neko_nv_caps_root_check() &&
              neko_nv_log_vendor_absent() && neko_nv_control_events_absent();
     }
@@ -553,6 +554,12 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             // Harmless ordinary /dev/null reservations, no authority.
             // Native entry enforces the integration-only and owner/image gates.
             return proc::fd_reservation_diagnostic(arg);
+        case 0xd053:
+            if (arg) return proc::kErrBadArgument;
+            if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
+            // Completed private NvLog/DBG fault/retry fixture and actual
+            // live ownership. No failure injection after publication.
+            return neko_nv_log_init_failure_status() ? 1 : proc::kErrIo;
         default: return proc::kErrNotSupported;
     }
 }

@@ -10,9 +10,10 @@
 #include <os-interface.h>
 #include "bridge.h"
 #include "log.h"
+#include "native_init_patch.h"
 
-// Original pinned nvlog_printf.c is compiled once with only these two
-// entry names changed, so the native early wrapper can sanitize its inputs.
+// The pinned native nvlog_printf.c derivative retains the real formatter.
+// Only these two entry names change so the early wrapper sanitizes inputs.
 extern void neko_nv_vendor_dbg_printf(const char *, int, const char *, int, const char *, ...);
 // Actual pinned private vendor lock, made observable only inside our module
 // from the generated native object. Never assign to it or expose its address.
@@ -117,7 +118,7 @@ void neko_nv_log_apply_registry(void) { os_dbg_init(); }
 int neko_nv_log_vendor_absent(void)
 {
     return !log_started && !nvlogInitCount && !neko_nv_vendor_debug_lock &&
-           !NvLogLogger.mainLock && !NvLogLogger.buffersLock && !NvLogLogger.flushCbsLock;
+           neko_nv_nvlog_native_idle();
 }
 
 int neko_nv_log_resources_live(void)
@@ -128,7 +129,7 @@ int neko_nv_log_resources_live(void)
 static int vendor_live(void)
 {
     return log_started && nvlogInitCount == 1 && neko_nv_vendor_debug_lock &&
-           NvLogLogger.mainLock && NvLogLogger.buffersLock && NvLogLogger.flushCbsLock;
+           neko_nv_nvlog_native_ready() && neko_nv_tls_native_ready();
 }
 
 int neko_nv_log_sink_check(void)
@@ -188,35 +189,33 @@ int neko_nv_log_vendor_start(void)
     if (!neko_nv_log_sink_check() || SYS_GET_INSTANCE() || !neko_nv_log_vendor_absent())
         return 0;
 
-    // Take a separately checked upstream TLS *reference*, not a second
-    // thread-state database. This also works with no private thread-state
-    // DB. nvlogInit itself discards nested tlsInitialize's status.
-    if (tlsInitialize() != NV_OK) return 0;
-    portAtomicIncrementU32(&nvlogInitCount);
+    // Native prepublication is serialized. The real version-pinned
+    // constructor now checks and owns its exact port/TLS/lock resources;
+    // do not fabricate balancing references around a failed allocation.
+    NvU32 refs = portAtomicIncrementU32(&nvlogInitCount);
+    if (refs != 1)
+    {
+        portAtomicDecrementU32(&nvlogInitCount);
+        NV_ASSERT(refs == 1); // unexpected competing owner, no retained ref
+        return 0;
+    }
     NV_STATUS status = nvlogInit(NULL);
     if (status != NV_OK)
     {
-        // Pinned nvlogInit's error exits all precede its TLS acquisition;
-        // real nvlogDestroy unconditionally releases TLS. The already
-        // checked live guard makes this balancing acquisition genuine.
-        if (tlsInitialize() == NV_OK)
-            NVLOG_DESTROY();
-        tlsShutdown();
+        // The constructor already unwound its actual resources. Retire
+        // only the failed first reference reservation, never another owner.
+        refs = portAtomicDecrementU32(&nvlogInitCount);
+        NV_ASSERT(refs == 0);
         return 0;
     }
     if (!DBG_INIT())
     {
-        // Pinned DBG_INIT acquired a real port ref before failing lock
-        // allocation. No DBG owner was published; destroy cannot release
-        // that ref when the observed private lock is NULL.
-        if (!neko_nv_vendor_debug_lock) portShutdown();
+        // The corrected genuine DBG constructor already unwound its
+        // failed port reference. Only NvLog successfully owns resources.
         NVLOG_DESTROY();
-        tlsShutdown();
         return 0;
     }
     log_started = NV_TRUE;
-    // NvLog now owns its own TLS reference; release the independent guard.
-    tlsShutdown();
     return vendor_live();
 }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Generate the small native TLS/thread-state failure-unwind derivatives.
+"""Generate small native startup-library failure-unwind derivatives.
 
-Only these two verified 620.73.04 open-source compilation units are copied.
+Only these verified 620.73.04 open-source compilation units are copied.
 Original pinned source files/archives are never modified. The test hook
 selects ordinary allocation failure at an exact site, only for private
 prepublication integration tests; it is inert in the production lifecycle.
@@ -17,6 +17,10 @@ UNITS = {
               "93616683de4ac1c51d458c7c3f25f7ecee3ddae06e3c22e2bae7a84fd61c8f9c"),
     "thread_state.c": ("src/kernel/core/thread_state.c",
                        "bf8738910a40463632d1ffb42d63689318152858e228ca9376b6d3ddbba569de"),
+    "nvlog.c": ("src/kernel/diagnostics/nvlog.c",
+                "03c9b5a1d79ded64b53f2fd069d2e20a9ecb889ec6f89f1d18ff851482c1c624"),
+    "nvlog_printf.c": ("src/kernel/diagnostics/nvlog_printf.c",
+                       "9dc3b7e985b9979c00338c5f764fee6fccb688d97252d3ae18142b911b9f63b6"),
 }
 
 
@@ -272,8 +276,186 @@ int neko_nv_thread_native_idle(void)
     return source, changes
 
 
+
+def nvlog_derivative(source):
+    changes = []
+    def replace(old, new, name):
+        nonlocal source
+        source = exact(source, old, new, name, changes)
+    replace('#include "tls/tls.h"\n',
+            '#include "tls/tls.h"\n#include "native_init_patch.h"\n',
+            "private scoped allocation-failure declarations")
+    replace("static void *nvlogRegRoot;",
+            "static void *nvlogRegRoot;\n/* The constructor owns all locks, the port and TLS refs only on success. */\n"
+            "static NvBool nvlogNativeOwned;",
+            "track genuine successful singleton ownership")
+    old = """NV_STATUS
+nvlogInit(void *pData)
+{
+    NV_STATUS status = NV_OK;
+
+    nvlogRegRoot = pData;
+    portInitialize();
+    NvLogLogger.mainLock = portSyncSpinlockCreate(portMemAllocatorGetGlobalNonPaged());
+    if (NvLogLogger.mainLock == NULL)
+    {
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    }
+    NvLogLogger.buffersLock = portSyncMutexCreate(portMemAllocatorGetGlobalNonPaged());
+    if (NvLogLogger.buffersLock == NULL)
+    {
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    }
+    NvLogLogger.flushCbsLock = portSyncRwLockCreate(portMemAllocatorGetGlobalNonPaged());
+    if (NvLogLogger.flushCbsLock == NULL)
+    {
+        return NV_ERR_INSUFFICIENT_RESOURCES;
+    }
+    tlsInitialize();
+
+    portMemSet(nvlogFlushCbs, '\\0', sizeof(nvlogFlushCbs));
+    return status;
+}"""
+    new = """NV_STATUS
+nvlogInit(void *pData)
+{
+    NV_STATUS status;
+
+    NV_ASSERT_OR_RETURN(!nvlogNativeOwned && !NvLogLogger.mainLock &&
+                        !NvLogLogger.buffersLock && !NvLogLogger.flushCbsLock &&
+                        !nvlogRegRoot, NV_ERR_STATE_IN_USE);
+    status = portInitialize();
+    if (status != NV_OK)
+        return status;
+
+    NvLogLogger.mainLock = neko_nv_init_alloc_fault(NEKO_NV_INIT_NVLOG_MAIN, 0) ?
+        NULL : portSyncSpinlockCreate(portMemAllocatorGetGlobalNonPaged());
+    if (NvLogLogger.mainLock == NULL)
+    {
+        status = NV_ERR_INSUFFICIENT_RESOURCES;
+        goto failed_port;
+    }
+    NvLogLogger.buffersLock = neko_nv_init_alloc_fault(NEKO_NV_INIT_NVLOG_BUFFERS, 0) ?
+        NULL : portSyncMutexCreate(portMemAllocatorGetGlobalNonPaged());
+    if (NvLogLogger.buffersLock == NULL)
+    {
+        status = NV_ERR_INSUFFICIENT_RESOURCES;
+        goto failed_main;
+    }
+    NvLogLogger.flushCbsLock = neko_nv_init_alloc_fault(NEKO_NV_INIT_NVLOG_FLUSH, 0) ?
+        NULL : portSyncRwLockCreate(portMemAllocatorGetGlobalNonPaged());
+    if (NvLogLogger.flushCbsLock == NULL)
+    {
+        status = NV_ERR_INSUFFICIENT_RESOURCES;
+        goto failed_buffers;
+    }
+    // The real TLS constructor either owns one reference or unwinds it
+    // itself. Never publish a logger and proceed when TLS init failed.
+    status = tlsInitialize();
+    if (status != NV_OK)
+        goto failed_flush;
+
+    nvlogRegRoot = pData;
+    portMemSet(nvlogFlushCbs, '\\0', sizeof(nvlogFlushCbs));
+    nvlogNativeOwned = NV_TRUE;
+    return status;
+
+failed_flush:
+    portSyncRwLockDestroy(NvLogLogger.flushCbsLock);
+    NvLogLogger.flushCbsLock = NULL;
+failed_buffers:
+    portSyncMutexDestroy(NvLogLogger.buffersLock);
+    NvLogLogger.buffersLock = NULL;
+failed_main:
+    portSyncSpinlockDestroy(NvLogLogger.mainLock);
+    NvLogLogger.mainLock = NULL;
+failed_port:
+    // No log buffer or successful TLS reference was published by a
+    // failed constructor. Undo only the resources actually acquired.
+    portShutdown();
+    return status;
+}"""
+    replace(old, new, "propagate real TLS error and unwind exact partial logger lock/port ownership")
+    replace("""    NvU32 i;
+
+    for (i = 0; i < NVLOG_MAX_BUFFERS; i++)
+    {
+        nvlogDeallocBuffer(i, NV_TRUE);
+    }""",
+            """    NvU32 i;
+
+    // A caller can tear down a never-entered or failed constructor
+    // without accidentally consuming an independent port/TLS owner.
+    if (!nvlogNativeOwned)
+    {
+        NV_ASSERT(!NvLogLogger.mainLock && !NvLogLogger.buffersLock &&
+                  !NvLogLogger.flushCbsLock && !nvlogRegRoot);
+        return NV_OK;
+    }
+    NV_ASSERT_OR_RETURN(NvLogLogger.mainLock && NvLogLogger.buffersLock &&
+                        NvLogLogger.flushCbsLock, NV_ERR_INVALID_STATE);
+
+    for (i = 0; i < NVLOG_MAX_BUFFERS; i++)
+    {
+        nvlogDeallocBuffer(i, NV_TRUE);
+    }""",
+            "only retire successfully owned logger, preserve invariant assertions")
+    replace("""    tlsShutdown();
+    /// @todo Destructor should return void.
+    portShutdown();""",
+            """    nvlogNativeOwned = NV_FALSE;
+    nvlogRegRoot = NULL;
+    tlsShutdown();
+    /// @todo Destructor should return void.
+    portShutdown();""",
+            "retire actual logger ownership and registry root before releasing refs")
+    source += """
+/* Read-only observers for the native independent library lifecycle. */
+int neko_nv_nvlog_native_ready(void)
+{
+    return nvlogNativeOwned && NvLogLogger.mainLock &&
+           NvLogLogger.buffersLock && NvLogLogger.flushCbsLock;
+}
+int neko_nv_nvlog_native_idle(void)
+{
+    return !nvlogNativeOwned && !nvlogRegRoot && !NvLogLogger.mainLock &&
+           !NvLogLogger.buffersLock && !NvLogLogger.flushCbsLock &&
+           NvLogLogger.nextFree == 1 && NvLogLogger.totalFree == NVLOG_MAX_BUFFERS - 1;
+}
+"""
+    changes.append("read-only actual logger singleton and free buffer observers")
+    return source, changes
+
+
+def nvlog_printf_derivative(source):
+    changes = []
+    def replace(old, new, name):
+        nonlocal source
+        source = exact(source, old, new, name, changes)
+    replace('#include "core/core.h"\n',
+            '#include "core/core.h"\n#include "native_init_patch.h"\n',
+            "private scoped allocation-failure declarations")
+    replace("""    _nv_dbg_lock = portSyncSpinlockCreate(portMemAllocatorGetGlobalNonPaged());
+    if (_nv_dbg_lock == NULL)
+        return NV_FALSE;
+    else
+        return NV_TRUE;""",
+            """    _nv_dbg_lock = neko_nv_init_alloc_fault(NEKO_NV_INIT_DBG_LOCK, 0) ?
+        NULL : portSyncSpinlockCreate(portMemAllocatorGetGlobalNonPaged());
+    if (_nv_dbg_lock == NULL)
+    {
+        // The port reference belongs to DBG only after the actual lock
+        // was allocated. nvDbgDestroy cannot undo this failed acquire.
+        portShutdown();
+        return NV_FALSE;
+    }
+    return NV_TRUE;""",
+            "balance the real debug port reference on lock allocation failure")
+    return source, changes
+
+
 def generate(source, out, verify):
-    result = {"vendor_version": VERSION, "purpose": "native TLS/thread-state allocation failure ownership",
+    result = {"vendor_version": VERSION, "purpose": "native TLS/thread-state and NvLog/DBG allocation failure ownership",
               "generator_sha256": digest(Path(__file__).read_bytes()), "units": []}
     generated = {}
     for name, (relative, expected) in UNITS.items():
@@ -281,7 +463,8 @@ def generate(source, out, verify):
         actual = digest(original)
         if actual != expected:
             raise RuntimeError(f"pinned {VERSION} source checksum mismatch: {relative}")
-        change = tls_derivative if name == "tls.c" else thread_derivative
+        change = {"tls.c": tls_derivative, "thread_state.c": thread_derivative,
+                  "nvlog.c": nvlog_derivative, "nvlog_printf.c": nvlog_printf_derivative}[name]
         actual_source, changes = change(original.decode("utf-8"))
         derivative = actual_source.encode("utf-8")
         if (out / name).resolve() == (source / relative).resolve():
@@ -295,7 +478,7 @@ def generate(source, out, verify):
         for name, content in generated.items():
             if (out / name).read_bytes() != content:
                 raise RuntimeError(f"native derivative/source manifest mismatch: {name}")
-        print("verified exact pinned TLS/thread-state native derivatives")
+        print("verified exact pinned native startup-library derivatives")
     else:
         out.mkdir(parents=True, exist_ok=True)
         for name, content in generated.items():
