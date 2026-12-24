@@ -116,6 +116,9 @@ static int convert(const struct NekoNvPciSnapshot *p, nv_state_t *nv)
     // Zero is a possible RM domain ID, not the no-domain sentinel. Only
     // the full RM GPU-registration/remap lifecycle may assign a domain ID.
     nv->iovaspace_id = NV_IOVA_DOMAIN_NONE;
+    // Pinned nv-platform.c uses -1 for no SoC interrupt in progress.
+    // The PCI GA106 adapter has no registered SoC interrupt sources.
+    nv->current_soc_irq = -1;
     __builtin_memcpy(nv->cached_gpu_info.vbios_version, "??.??.??.??.??", 15);
     // handle, os_state and DMA pending descriptor are bound only to a real
     // live enumerated function by create(). Interrupt_line, gpu_id, flags,
@@ -134,7 +137,7 @@ static int metadata_matches(const nv_state_t *nv, const struct NekoNvPciSnapshot
         nv->fb != &nv->bars[NV_GPU_BAR_INDEX_FB] ||
         nv->flags != 0 || nv->priv || nv->queue || nv->event_spinlock || nv->event_list ||
         nv->gpu_id || nv->interrupt_line || nv->dma_mask || nv->niso_dma_dev ||
-        nv->iovaspace_id != NV_IOVA_DOMAIN_NONE)
+        nv->iovaspace_id != NV_IOVA_DOMAIN_NONE || nv->num_soc_irqs || nv->current_soc_irq != -1)
         return 0;
     for (NvU32 n = 0; n < NV_GPU_NUM_BARS; ++n)
     {
@@ -224,6 +227,59 @@ struct NekoNvAdapterState *neko_nv_adapter_create(uint32_t index, uint32_t boot4
 nv_state_t *neko_nv_adapter_native(struct NekoNvAdapterState *state)
 {
     return member(state) ? &state->native : NULL;
+}
+
+static struct NekoNvAdapterState *from_native(const nv_state_t *native)
+{
+    if (!native) return NULL;
+    // Do not read arbitrary nv->os_state/handle before native identity.
+    for (NvU32 i = 0; i < NEKO_NV_ADAPTER_MAX; ++i)
+        if (adapters[i] && &adapters[i]->native == native)
+            return adapters[i];
+    return NULL;
+}
+
+enum NekoNvPciResult neko_nv_adapter_pci_provenance(const nv_state_t *native, void **handle)
+{
+    if (!handle) return NEKO_NV_PCI_INVALID_ARGUMENT;
+    struct NekoNvAdapterState *state = from_native(native);
+    if (!state) return NEKO_NV_PCI_INVALID_DEVICE;
+    // This is identity-only, not the stronger preattach invariant: the
+    // upstream UUID reader may run after real RM private state is created.
+    // Do not require priv == NULL or an unbound DMA mask just to read
+    // identity; neither can authorize another function or a DMA operation.
+    const struct NekoNvPciSnapshot *saved = &state->pci;
+    if (!saved->handle || native->os_state != state || native->handle != saved->handle ||
+        native->pci_info.domain != saved->domain || native->pci_info.bus != saved->bus ||
+        native->pci_info.slot != saved->slot || native->pci_info.function != saved->function ||
+        native->pci_info.vendor_id != saved->vendor || native->pci_info.device_id != saved->device ||
+        native->subsystem_vendor != saved->subsystem_vendor ||
+        native->subsystem_id != saved->subsystem_device)
+        return NEKO_NV_PCI_INVALID_DEVICE;
+    struct NekoNvPciSnapshot live = {0};
+    enum NekoNvPciResult result = neko_nv_pci_snapshot(saved->index, &live);
+    if (result != NEKO_NV_PCI_OK) return result;
+    if (live.handle != saved->handle || live.index != saved->index ||
+        live.domain != saved->domain || live.bus != saved->bus || live.slot != saved->slot ||
+        live.function != saved->function || live.vendor != saved->vendor || live.device != saved->device ||
+        live.subsystem_vendor != saved->subsystem_vendor || live.subsystem_device != saved->subsystem_device ||
+        live.class_code != saved->class_code || live.subclass != saved->subclass ||
+        live.prog_if != saved->prog_if || live.revision != saved->revision)
+        return NEKO_NV_PCI_GONE;
+    // The full RM/hotplug owner must replace this serialized lifetime gate
+    // with a real held adapter lease before introducing such concurrency.
+    *handle = saved->handle;
+    return NEKO_NV_PCI_OK;
+}
+
+int neko_nv_adapter_soc_irq_idle(const nv_state_t *native)
+{
+    struct NekoNvAdapterState *state = from_native(native);
+    // An idle SoC source is not a live/non-live PCI INTx/MSI assertion.
+    // Only read state already known to be our native PCI preattach object.
+    return state && state->native.os_state == state && state->native.handle == state->pci.handle &&
+           state->native.num_soc_irqs == 0 && state->native.current_soc_irq == -1 &&
+           !NV_IS_SOC_DISPLAY_DEVICE(&state->native);
 }
 
 void neko_nv_adapter_destroy(struct NekoNvAdapterState *state)
@@ -338,7 +394,8 @@ int neko_nv_adapter_conversion_check(void)
     p.config[8] = 0x200;
     if (!convert(&p, &nv) || !metadata_matches(&nv, &p) || nv.handle || nv.os_state || nv.dma_dev ||
         nv.bars[0].offset != 0x10 || nv.bars[1].offset != 0x14 || nv.bars[2].offset != 0x1C ||
-        nv.iovaspace_id != NV_IOVA_DOMAIN_NONE || nv.dma_mask)
+        nv.iovaspace_id != NV_IOVA_DOMAIN_NONE || nv.dma_mask ||
+        nv.current_soc_irq != -1 || nv.num_soc_irqs)
         return 0;
     // A zero or another numeric IOVA domain is NOT an unbound adapter, and
     // a nonzero operative DMA mask is never allowed in our preattach state.
@@ -348,7 +405,13 @@ int neko_nv_adapter_conversion_check(void)
     nv.dma_mask = 1;
     if (metadata_matches(&nv, &p)) return 0;
     nv.dma_mask = 0;
-    if (!metadata_matches(&nv, &p)) return 0;
+    nv.current_soc_irq = 0;
+    if (metadata_matches(&nv, &p)) return 0;
+    nv.current_soc_irq = -1;
+    nv.num_soc_irqs = 1;
+    if (metadata_matches(&nv, &p)) return 0;
+    nv.num_soc_irqs = 0;
+    if (!metadata_matches(&nv, &p) || neko_nv_adapter_soc_irq_idle(&nv)) return 0;
     p.slot = 32;
     if (convert(&p, &nv)) return 0;
     p.slot = 28;
