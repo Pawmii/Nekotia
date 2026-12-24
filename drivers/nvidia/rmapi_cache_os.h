@@ -15,6 +15,10 @@ int neko_nv_rmapi_cache_native_lock_check(void);
 // fixture. Always false outside its admitted thread/context.
 int neko_nv_rmapi_cache_alloc_fault(void);
 int neko_nv_rmapi_cache_fixture(void);
+// Actual cache storage cold AND fixture parent/baseline ownership verified.
+// A failed construction can still be clean; uncertain ownership is latched
+// until the private registry and full outer allocation baseline are proven.
+int neko_nv_rmapi_cache_boot_clean(void);
 int neko_nv_rmapi_cache_fixture_status(void);
 
 #ifdef __cplusplus

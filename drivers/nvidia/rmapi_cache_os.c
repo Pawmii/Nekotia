@@ -15,13 +15,15 @@
 #include "native_init_patch.h"
 #include "rmapi_cache_os.h"
 
-#if !PORT_IS_FUNC_SUPPORTED(portMemExTrackingGetActiveStats)
-#error "Actual native RMAPI cache fixture requires genuine NVPort allocation tracking"
+#if !PORT_IS_FUNC_SUPPORTED(portMemExTrackingGetActiveStats) || \
+    !PORT_IS_FUNC_SUPPORTED(portMemExTrackingGetTotalStats)
+#error "Actual native RMAPI cache fixture requires genuine NvPort active and cumulative allocation tracking"
 #endif
 
 static NvU64 fault_thread;
 static NvU32 fault_hits;
 static NvBool fixture_verified;
+static NvBool fixture_unverified; // no parent teardown while true
 
 int neko_nv_rmapi_cache_alloc_fault(void)
 {
@@ -44,6 +46,36 @@ static int same_allocations(const PORT_MEM_TRACK_ALLOCATOR_STATS *before)
     return allocation_snapshot(&now) && now.numAllocations == before->numAllocations &&
            now.allocatedSize == before->allocatedSize && now.usefulSize == before->usefulSize &&
            now.metaSize == before->metaSize;
+}
+
+int neko_nv_rmapi_cache_boot_clean(void)
+{
+    return !fixture_unverified &&
+           !__atomic_load_n(&fault_thread, __ATOMIC_ACQUIRE) &&
+           neko_nv_rmapi_cache_native_idle();
+}
+
+static int real_allocation_growth(const PORT_MEM_TRACK_ALLOCATOR_STATS *baseline,
+                                  const PORT_MEM_TRACK_ALLOCATOR_STATS *live,
+                                  const PORT_MEM_TRACK_ALLOCATOR_STATS *total_before)
+{
+    // NvPort release builds without per-allocation size metadata track
+    // active counts, not active useful bytes. Cumulative size/count are
+    // still updated by _portMemCounterInc in the pinned implementation.
+    // Do not change the build profile or mistake untracked zeros for leaks.
+    if (live->numAllocations <= baseline->numAllocations) return 0;
+#if PORT_MEM_TRACK_ALLOC_SIZE
+    if (live->usefulSize <= baseline->usefulSize ||
+        live->allocatedSize <= baseline->allocatedSize) return 0;
+#else
+    if (live->usefulSize != baseline->usefulSize ||
+        live->allocatedSize != live->usefulSize + live->metaSize) return 0;
+#endif
+    PORT_MEM_TRACK_ALLOCATOR_STATS total;
+    return portMemExTrackingGetTotalStats(NULL, &total) == NV_OK &&
+           total.numAllocations > total_before->numAllocations &&
+           total.usefulSize > total_before->usefulSize &&
+           total.allocatedSize > total_before->allocatedSize;
 }
 
 static NvU32 actual_expected_mode(void)
@@ -81,13 +113,16 @@ static int fail_actual_lock(const PORT_MEM_TRACK_ALLOCATOR_STATS *baseline)
 
 static int actual_empty_cycle(const PORT_MEM_TRACK_ALLOCATOR_STATS *baseline, NvU32 expected_mode)
 {
-    if (!neko_nv_rmapi_cache_native_idle() || rmapiControlCacheInit() != NV_OK)
+    PORT_MEM_TRACK_ALLOCATOR_STATS total_before;
+    if (!neko_nv_rmapi_cache_native_idle() ||
+        portMemExTrackingGetTotalStats(NULL, &total_before) != NV_OK ||
+        rmapiControlCacheInit() != NV_OK)
         return 0;
     // Never blindly destroy an unexpected or uncertain partial owner.
     if (!neko_nv_rmapi_cache_native_empty_owned()) return 0;
     PORT_MEM_TRACK_ALLOCATOR_STATS live;
     int ok = rmapiControlCacheGetMode() == expected_mode &&
-             allocation_snapshot(&live) && live.numAllocations > baseline->numAllocations;
+             allocation_snapshot(&live) && real_allocation_growth(baseline, &live, &total_before);
     if (ok)
         ok = rmapiControlCacheInit() == NV_ERR_INVALID_STATE &&
              rmapiControlCacheGetMode() == expected_mode &&
@@ -107,10 +142,16 @@ int neko_nv_rmapi_cache_fixture(void)
     fixture_verified = NV_FALSE;
     if (!neko_nv_init_fixture_allowed() || !neko_nv_can_sleep() ||
         !neko_nv_port_base_check() || SYS_GET_INSTANCE() ||
-        !neko_nv_rmapi_cache_native_idle() || neko_nv_registry_check()) return 0;
+        !neko_nv_early_assertions_clear() || !neko_nv_rmapi_cache_boot_clean() ||
+        !neko_nv_registry_boot_clean()) return 0;
     PORT_MEM_TRACK_ALLOCATOR_STATS before_registry, baseline;
-    if (!allocation_snapshot(&before_registry) || !neko_nv_registry_start()) return 0;
-    int ok = neko_nv_registry_check() && allocation_snapshot(&baseline);
+    if (!allocation_snapshot(&before_registry)) return 0;
+    // From before any real registry allocation until objectively complete
+    // native cache/registry retirement and the exact outer active baseline.
+    // A failed registry constructor may be clean; don't assume or force it.
+    fixture_unverified = NV_TRUE;
+    const int registry_owned = neko_nv_registry_start();
+    int ok = registry_owned && neko_nv_registry_check() && allocation_snapshot(&baseline);
     if (ok) {
         const NvU32 mode = actual_expected_mode();
         ok = fail_actual_lock(&baseline) &&
@@ -120,11 +161,16 @@ int neko_nv_rmapi_cache_fixture(void)
     }
     // The fixture owns its actual private global registry. Never release
     // its upstream parent on uncertain cache ownership; the module's
-    // root-only handoff must also confirm native_idle before base teardown.
+    // root-only handoff must confirm boot_clean before base teardown.
     if (!neko_nv_rmapi_cache_native_idle() ||
         __atomic_load_n(&fault_thread, __ATOMIC_ACQUIRE)) return 0;
-    if (!neko_nv_registry_stop() || !same_allocations(&before_registry)) return 0;
-    fixture_verified = ok;
+    if (registry_owned && !neko_nv_registry_stop()) return 0;
+    if (!neko_nv_registry_boot_clean() || !same_allocations(&before_registry))
+        return 0;
+    fixture_unverified = NV_FALSE;
+    if (!ok || !neko_nv_init_fixture_allowed() || !neko_nv_early_assertions_clear())
+        return 0;
+    fixture_verified = NV_TRUE;
     if (fixture_verified)
         neko_nv_log("[nvidia] actual pinned empty RMAPI control-cache allocation, lock failure rollback and cold restart verified; no cache entries or RM clients\n");
     return fixture_verified;
@@ -133,6 +179,6 @@ int neko_nv_rmapi_cache_fixture(void)
 int neko_nv_rmapi_cache_fixture_status(void)
 {
     // Historical private root-only result, not a live cache/root ready bit.
-    return fixture_verified && neko_nv_rmapi_cache_native_idle() &&
-           !__atomic_load_n(&fault_thread, __ATOMIC_ACQUIRE);
+    return fixture_verified && neko_nv_rmapi_cache_boot_clean() &&
+           neko_nv_early_assertions_clear();
 }
