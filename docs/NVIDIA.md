@@ -903,6 +903,49 @@ root port → PCIe-to-PCI bridge → единственный виртуальн
 Нет выдачи внутренних токенов/адресов пользователю, VRAM, GPU DMA или
 новой физической вехи.
 
+**Пустой RM file-private, native backing, таймеры и реальные firmware
+snapshot lifetimes.** Срез `aff70d6`: все **24** BIOS/UEFI прогона успешны.
+NVIDIA stock/FW/отказ GSP/отказ UCODES/PCI route/mixed RAM/Intel DMAR —
+четырнадцать по 243/0; обычный профиль и writable MMIO — четыре по 239/0;
+Vulkan/EGL loader-only и compositor IPC-only — шесть по 240/0.
+
+Во всех четырнадцати NVIDIA-гостях `0xd058` подтвердил два фактических
+prepublication прогона пустого vendor RM file-private в анонимном File,
+три отказа конструктора с rollback, native VA locks и retirement; живых
+RM-клиентов/событий или разрешения ресурса нет. `0xd023` 16 раз подтвердил
+точный owner native compound/scatter CPU backing и map-frame metadata,
+`0xd055` сохранил измеренную low/high RAM семантику. `0xd059` подтвердил два
+реальных прогона coarse passive timer worker (deadline, replacement,
+periodic rearm и synchronous callback retirement), без RM timer/GPU IRQ.
+`0xd05a = 1` во всех этих Q35 гостях подтвердил именно обычный не-CC x86 и
+недоступность native TSM/TDISP protected mapping; неизвестная/активная CC
+платформа не проверена и не допускается. Нет TDI, DMA или GPU grant.
+
+Проверка `0xd021` сохранила точную маску 0..3, `0xd026`/`0xd02a` —
+независимые результаты staging. В двух FW гостях фактический маркер
+`actual verified GSP and UCODES snapshot pair independent opaque handles and retirement verified`;
+в четырёх гостях специально повреждённых отдельных копий —
+`actual partial firmware snapshot independent opaque handle and missing resource refusal verified`
+(отказ GSP: mask=2, GSP=0, UCODES=1; отказ UCODES: mask=1, GSP=1, UCODES=0);
+в оставшихся восьми без прошивок —
+`actual absent/invalid firmware snapshot refusal and unchanged outputs verified`.
+Каждый ожидаемый маркер встретился ровно один раз, ни одного
+`firmware snapshot ownership invariant failed`. Это проверка собственных
+digest-pinned host snapshots и retirement, не исполнение GSP или
+аутентификация устройства.
+
+Предыдущий срез `8b047a7` завершил только 19/20: отдельный EGL UEFI прогон
+остановился с реальным kernel fault в `Semaphore::cancel` на обычном
+signal/wait пути (архив `build/nvidia-experiments/batch94-egl-uefi-fail-8b047a7/`).
+После исправления lifetime регистрации ожидания и завершения matched wake
+отдельные EGL BIOS/UEFI прошли; во всех 24 свежих гостях дополнительно
+проверены обычные раздельные finite timeout, собственный сигнал EINTR,
+реальное уведомление eventfd с чтением и повторный timeout без ложной
+готовности. Маркер `ordinary finite poll timeout, own signal and actual readiness lifetime verified`.
+Это фактические регрессии без намеренного воспроизведения сбоя, не
+доказательство всех SMP interleavings. Аппаратный RM/DMA/GSP этап всё ещё
+не готов, новой перезагрузки RTX не требуется.
+
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
 `build/nvidia-owned-mmio/`; код fixture присутствует только с
@@ -1112,23 +1155,23 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `71c9238`). В `build/nvidia/audit/native/native.json` сравнивайте именно
+  `aff70d6`). В `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
-  | Область аудита | Внешних имён до учёта ядра | После 133 экспортов ядра |
+  | Область аудита | Внешних имён до учёта ядра | После 145 экспортов ядра |
   |---|---:|---:|
-  | `raw_combined_link`: глобальные startup/driver roots | 189 | **56** |
-  | `raw_runtime_extended_link`: расширенный runtime/очередь | 191 | **58** |
-  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 251 | **118** |
+  | `raw_combined_link`: глобальные startup/driver roots | 201 | **56** |
+  | `raw_runtime_extended_link`: расширенный runtime/очередь | 203 | **58** |
+  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 260 | **115** |
 
   Расширенный набор добавляет два **явных будущих условия интеграции**
   `neko_nv_full_rm_work_ready` и `neko_nv_full_rm_device_work_ready`, а не
   два готовых обработчика; число реальных отсутствующих vendor/native ABI
   осталось 56. Среди этих 56 — 38 device ownership/runtime, 11 desktop/client,
-  7 optional feature contracts. Путь устройства требует ещё 60 имён сверх
-  расширенного набора (116 vendor/native ABI + те же 2 будущих условия;
-  дополнительные 60 требуют анализа мест вызова).
+  7 optional feature contracts. Путь устройства требует ещё 57 имён сверх
+  расширенного набора (113 vendor/native ABI + те же 2 будущих условия;
+  дополнительные 57 требуют анализа мест вызова).
   Это три разные области анализа; 56 нельзя выдавать за число недостающих
   функций всей RTX-инициализации. Все три промежуточных raw-объекта —
   **не поставляемые драйверы**, не подписываются и не исполняют эти вызовы.

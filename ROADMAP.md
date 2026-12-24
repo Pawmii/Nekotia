@@ -263,7 +263,11 @@
 - [x] Typed per-open VFS poll lifecycle и действительный version-only control File без ложной готовности/epoll; не GPU event
 - [x] Реальная Q35 nested PCI ancestor route и отказ unrelated sibling в двух BIOS/UEFI гостях; остальные восемь NVIDIA flat route, только read-only provenance
 - [x] Native nonrecycled CPU allocation/map identities на реальных contiguous/scatter leases, независимые kernel views и точный retirement; 20 полных гостевых прогонов, не VRAM/DMA
-- [x] Раздельный raw-аудит: глобальный 56, runtime extended 58 (2 будущих gate), per-device 118 (116 ABI + 2 gate, ещё 60 сверх extended); промежуточные объекты не выполняются
+- [x] Реальный пустой vendor RM file-private: анонимный File, три отказа конструктора/rollback и native VA locks с retirement; typed compound/scatter CPU backing и точная map-frame metadata, не RM client/VRAM/DMA
+- [x] Два действительных prepublication coarse timer worker fixtures с retirement; обычная x86 TDISP service absence подтверждена, не RM timer/IRQ, TDI или разрешение устройства
+- [x] Независимые digest-verified GSP/UCODES host snapshot handles, pair/partial/absent и точный retirement: 14 NVIDIA-гостей, в том числе четыре отрицательных с масками 2/1; не исполнение GSP
+- [x] Исправление lifetime ordinary signal/wait после фактической EGL UEFI ошибки; все 24 полных BIOS/UEFI прогонов с новой обычной timeout/EINTR/credit регрессией прошли, не доказательство всех конкурентных интерливингов
+- [x] Раздельный raw-аудит: глобальный 56, runtime extended 58 (2 будущих gate), per-device 115 (113 ABI + 2 gate, ещё 57 сверх extended); промежуточные объекты не выполняются
 - [ ] Запустить полный RM на карте, обработать настоящий GPU IRQ, подтвердить готовность GSP и проверить буфер в VRAM
 - [x] Гостевой glibc 2.36 + Vulkan loader 1.3.239: настоящий клиент достиг `main` и правильно сообщил
       об отсутствии ICD и в BIOS, и в UEFI (не аппаратный Vulkan)
