@@ -589,7 +589,7 @@ static void concurrent_private_memory(void) {
             ok=0;
         }
     }
-    check(ok,"SMP private VM: two concurrent owners, protection/unmap and fresh remap integrity");
+    check(ok,"SMP private VM: two threads, distinct private mappings and protection/remap integrity");
 }
 
 static void processes(void) {
