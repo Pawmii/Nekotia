@@ -1,6 +1,7 @@
 // Linux ABI client. Keep this definition independent of the driver's bridge.
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -48,6 +49,15 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, 0xd021, 0UL) == EXPECT_FW_MASK);
     CHECK(ioctl(fd, 0xd024, 0UL) == 1);
     CHECK(ioctl(fd, 0xd026, 0UL) == !!(EXPECT_FW_MASK & 1));
+    int boot = ioctl(fd, 0xd027, 0UL);
+    printf("nvtest: firmware boot type %u\n", (unsigned)boot);
+    if (no_gpu) CHECK(boot == 0 || boot == 2);  // compare with expected BIOS/UEFI in host logs
+    uint32_t input = 0x6e76636f, wrong = 0x12345678;
+    static const uint32_t readonly = 0x6e76636f;
+    CHECK(ioctl(fd, 0xd028, &input) == 1 && input == 0x6e76706f);
+    CHECK(ioctl(fd, 0xd028, &wrong) == -1 && errno == EFAULT && wrong == 0x12345678);
+    CHECK(ioctl(fd, 0xd028, NULL) == -1 && errno == EFAULT);
+    CHECK(ioctl(fd, 0xd028, &readonly) == -1 && errno == EFAULT);
     for (int i = 0; i < 16; ++i) {
         CHECK(ioctl(fd, 0xd022, 0) == 1);
         CHECK(ioctl(fd, 0xd023, 0) == 1);
