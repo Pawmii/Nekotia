@@ -27,6 +27,8 @@ KERNEL_LDFLAGS += -u _ZN4neko4proc19fd_diagnostic_checkEm -u _ZN4neko4proc18fd_d
 KERNEL_LDFLAGS += -u _ZN4neko8user_pin24diagnostic_begin_currentEm -u _ZN4neko8user_pin15diagnostic_stepEm
 # Actual private-current CPU lease only; no RM mapping/authority interface.
 KERNEL_LDFLAGS += -u _ZN4neko8user_pin15acquire_currentEPKvmjNS0_6AccessERNS0_5LeaseE -u _ZN4neko8user_pin15inspect_currentEPKvNS0_5LeaseERNS0_4InfoE -u _ZN4neko8user_pin7releaseEPKvRNS0_5LeaseEPNS0_11ReleaseInfoE
+# Actual typed private host-RAM arena lease; no generic VMM mutation or DMA grants.
+KERNEL_LDFLAGS += -u _ZN4neko3vmm10nvidia_ram19diagnostic_rollbackEv -u _ZN4neko3vmm10nvidia_ram7acquireEPKvjRNS1_5LeaseE -u _ZN4neko3vmm10nvidia_ram7releaseEPKvRNS1_5LeaseE -u _ZN4neko3vmm10nvidia_ram8physicalEPKvNS1_5LeaseEjRm
 ifneq ($(NVIDIA_FW_DIR),)
 NV_FIRMWARE := $(addprefix $(NVIDIA_FW_DIR)/,gsp_ga10x.bin ucodes_ga10x.bin)
 TEST_MEMORY := 512M
