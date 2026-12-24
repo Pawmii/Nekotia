@@ -7,6 +7,10 @@ nvidia test-nvidia:
 nvidia-audit:
 	$(MAKE) NVIDIA=1 BUILD=$(NV_BUILD) audit-rm
 
+.PHONY: nvidia-native-audit
+nvidia-native-audit:
+	$(MAKE) NVIDIA=1 BUILD=$(NV_BUILD) audit-native-rm
+
 ifeq ($(NVIDIA),1)
 DRIVER_NAMES += nvidia
 KERNEL_LDFLAGS += -u crypto_sha512
@@ -111,7 +115,25 @@ $(MOD)/nvidia.fw.o: drivers/nvidia/firmware.cpp drivers/nvidia/bridge.h drivers/
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -I$(MONO) -c $< -o $@
 
-$(MOD)/nvidia.prelink $(MOD)/nvidia.drv: $(MOD)/nvidia.o $(MOD)/nvidia.fw.o $(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o $(MOD)/nvidia.os.o $(MOD)/nvidia.pages.o $(MOD)/nvidia.pci.o $(MOD)/nvidia.irq.o $(MOD)/nvidia.mmio.o
+NV_DRIVER_OBJECTS := $(addprefix $(MOD)/,nvidia.o nvidia.fw.o nvidia.rm.o nvidia.port.o nvidia.os.o nvidia.pages.o nvidia.pci.o nvidia.irq.o nvidia.mmio.o)
+$(MOD)/nvidia.prelink $(MOD)/nvidia.drv: $(NV_DRIVER_OBJECTS)
+
+# Build an intentionally non-shippable full vendor closure, with the same
+# native compiler flags as rm.mk and an isolated object directory. Disable
+# vendor-relative dependency files here so the outer Makefile won't discover
+# them under its own BUILD tree. Compare to the exact objects/links used by the
+# signed release, and retain the failed combined-link diagnostics if any.
+NV_NATIVE_AUDIT := $(abspath $(BUILD)/audit/native)
+NV_NATIVE_VENDOR := $(NV_NATIVE_AUDIT)/vendor-objects
+.PHONY: audit-native-rm
+audit-native-rm: $(MOD)/nvidia.sys $(MOD)/nvidia.prelink $(NV_ROOT)/.ready
+	@mkdir -p $(NV_NATIVE_VENDOR)
+	$(MAKE) -C $(NV_RM) -f Makefile -f $(NV_LOCAL)/audit_native.mk NV_BUILD_HOST=nekotia \
+		NEKO_NV=$(NV_LOCAL) NV_AUTO_DEPEND=0 OUTPUTDIR=$(NV_NATIVE_VENDOR) OUTPUTDIR_ABSOLUTE=$(NV_NATIVE_VENDOR) audit-native-startup
+	python3 -I drivers/nvidia/native_audit.py --self-test
+	python3 -I drivers/nvidia/native_audit.py --ld $(LD) --out $(NV_NATIVE_AUDIT) \
+		--vendor $(NV_NATIVE_VENDOR)/startup-native.audit.o --prelink $(MOD)/nvidia.prelink \
+		--final $(MOD)/nvidia.elf --kernel-ld $(MOD)/kernel.ld $(NV_DRIVER_OBJECTS)
 
 # Both artifacts are signed NEKOSYS1 modules. The boot catalog uses the Unix .drv name.
 $(MOD)/nvidia.sys: $(MOD)/nvidia.drv $(MOD)/NVIDIA.COPYING
