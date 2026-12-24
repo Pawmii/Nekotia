@@ -236,6 +236,8 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, 0xd033, 0UL) == 1); // firmware screen origin only, never a fabricated GPU match
     CHECK(ioctl(fd, 0xd034, 0UL) == 1); // actual NVOC private probe catalog, not full RM/engine init
     CHECK(capability_metadata_checks(fd,no_gpu)==0);
+    CHECK(ioctl(fd,0xd03b,0UL)==1); // actual host frame pins/compound/scatter lifetime, not VRAM or general PMA
+    CHECK(ioctl(fd,0xd03b,1UL)==-1 && errno==EINVAL);
     CHECK(ioctl(fd,0xd03a,0UL)==1);
     int system_facts = ioctl(fd,0xd03a,1UL);
     CHECK(system_facts>=0 && !(system_facts>>6));
