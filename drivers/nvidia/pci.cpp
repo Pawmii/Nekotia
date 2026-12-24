@@ -200,7 +200,7 @@ extern "C" int neko_nv_pci_release_preattach(uint32_t index, const void* owner, 
 }
 
 extern "C" int neko_nv_pci_reservation_check(int profile) {
-    if (profile < 0 || profile > 1) return 0;
+    if (profile < 0 || profile > 2) return 0;
     uint8_t owner = 0, stranger = 0;
     bool legacy = false;
     uint32_t fixture = pci::kMaxDevices;
@@ -218,6 +218,12 @@ extern "C" int neko_nv_pci_reservation_check(int profile) {
     // GPU/device. Fixture profile requires actual unbound QEMU testdev.
     if (!legacy || fixture >= pci::count() || pci::reservation_purpose(fixture) != RP::None) return 0;
     uint64_t token = 0, duplicate = 7;
+    // Check the real fixture Command register independently of reserve()'s
+    // reason. Some UEFI firmware enables BME on an otherwise unbound fixture;
+    // this is a safety refusal, never a successful reservation.
+    uint32_t initial_command = 0;
+    if (profile && pci::config_read(fixture, 4, 2, initial_command) != pci::ConfigResult::Ok)
+        return 0;
     auto r = pci::reserve(fixture, &owner, RP::Preattach, token);
     if (!profile) {
         // Stock VGA has a display; disjoint CPU memory does not prove scanout
@@ -243,7 +249,28 @@ extern "C" int neko_nv_pci_reservation_check(int profile) {
         valid = token != first && !pci::release_reservation(fixture, &owner, RP::LegacyProbe, first);
         return pci::release_reservation(fixture, &owner, RP::LegacyProbe, token) && valid;
     }
-    if (r != RR::Reserved || !token) {
+    if (profile == 2) {
+        // This separate profile requires measured firmware-active DMA denial.
+        // A quiescent fixture belongs to the positive profile, not this one.
+        if (r == RR::Reserved) {
+            pci::release_reservation(fixture, &owner, RP::Preattach, token);
+            return 0;
+        }
+        uint32_t after = 0;
+        if (!(initial_command & 4) || r != RR::ActiveDma || token ||
+            pci::reservation_purpose(fixture) != RP::None ||
+            pci::config_read(fixture, 4, 2, after) != pci::ConfigResult::Ok ||
+            after != initial_command)
+            return 0;
+        term::write("[nvidia] headless fixture PCI Command ");
+        term::write_hex(initial_command);
+        term::write(": firmware BME set; preattach denied, command unchanged\n");
+        term::write("[nvidia] headless fixture firmware BME set; preattach denied, command unchanged\n");
+        return 1;
+    }
+    if (r != RR::Reserved || !token || (initial_command & 4)) {
+        if (r == RR::Reserved && token)
+            pci::release_reservation(fixture, &owner, RP::Preattach, token);
         term::write("[nvidia] headless fixture reservation denied, reason ");
         term::write_udec(uint32_t(r)); term::write("\n");
         return 0;
@@ -255,6 +282,7 @@ extern "C" int neko_nv_pci_reservation_check(int profile) {
         pci::reserve(fixture, &stranger, RP::LegacyProbe, duplicate) == RR::Busy && !duplicate &&
         !pci::release_reservation(fixture, &stranger, RP::Preattach, token) &&
         pci::config_read(fixture, 4, 2, command) == pci::ConfigResult::Ok &&
+        command == initial_command &&
         pci::config_write(fixture, 4, 2, command) == pci::ConfigResult::Reserved &&
         !pci::map_bar(fixture, 0) &&
         pci::config_read(fixture, 4, 2, after) == pci::ConfigResult::Ok && command == after;
