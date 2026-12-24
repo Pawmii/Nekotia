@@ -979,6 +979,32 @@ file/backing ownership, timer/TDISP и ordinary signal/wait маркеры.
 Это реальные последовательные приватные root-only lifecycles, не запущенный
 OBJSYS, не доступ к RM API/GPU lock, не клиент или готовность 3D.
 
+**Actual private resource-server storage и нативный UART.** Срез
+`711a2d1`: снова все **24** BIOS/UEFI прогона успешны (14 NVIDIA по 243/0,
+4 обычных/writable MMIO по 239/0, 6 реализации открытого loader/IPC-only
+по 240/0). Во всех 14 NVIDIA после прежнего root-only cache fixture и до
+публикации драйвера ровно один раз появился фактический маркер
+`actual pinned private empty resource-server storage, eight allocation refusal rollbacks and cold restart passed; no global server, clients or catalogue`.
+Проверены именно приватная пустая storage, восемь отказов выделения и
+cold retirement/restart; не живой глобальный server, RM-клиенты или
+каталог ресурсов. Прежние root/file/memory/firmware/timer/ordinary
+маркеры также подтверждены в текущих полных прогонах.
+
+`make test-serial-tx` действительно запускает host fixture общей bounded
+UART-loop на собственном детерминированном backend, результат
+`serial-tx-test: PASS (private bounded backend, not hardware)`.
+Во всех 24 свежих serial logs фактически однократно и в строгом порядке
+получены отдельные строки `[serial] native UART TX probe` и
+`[serial] local TX drain verified (not receiver)`. В первоначальном
+прогоне UEFI (`cb834f5`) firmware вывод не завершился новой строкой:
+само ядро 239/0, UART bytes записаны, но строгий host gate правильно
+отклонил склеенную строку probe (архив
+`build/nvidia-experiments/serial-marker-uefi-cb834f5/`). Реальная ведущая
+новая строка UART исправила формат (CRLF), критерий не ослаблен; обе
+обычные BIOS/UEFI и новая полная матрица прошли. Проверены локальный
+bounded transmit/drain и захват эмулятором, не приём данных физическим
+удалённым устройством.
+
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
 `build/nvidia-owned-mmio/`; код fixture присутствует только с
@@ -1220,7 +1246,7 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `e476f2c`). В `build/nvidia/audit/native/native.json` сравнивайте именно
+  `711a2d1`). В `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
@@ -1237,9 +1263,14 @@ read-only/uncached отображение и снятие отдельного *
   7 optional feature contracts. Путь устройства требует ещё 57 имён сверх
   расширенного набора (113 vendor/native ABI + те же 2 будущих условия;
   дополнительные 57 требуют анализа мест вызова).
-  Глобальная raw-компоновка проверяет 11 явно описанных замен закреплённых
+  Глобальная raw-компоновка проверяет 14 явно описанных замен закреплённых
   source units (`explicit_source_unit_replacements`); число unresolved
   ABI от добавления этих реально проверенных lifecycles не уменьшилось.
+  Отдельная raw-only replacement `osinit-registry-native.o` передаёт
+  фактический статус обязательной registry initialization оригинальной
+  границе отказа `sysConstruct`; исходник и компоновка проверены, но
+  `runtime_proved: false`. Не входит в signed runtime provider, и
+  полноценный OBJSYS/его failure ownership не исполнены.
   Это три разные области анализа; 56 нельзя выдавать за число недостающих
   функций всей RTX-инициализации. Все три промежуточных raw-объекта —
   **не поставляемые драйверы**, не подписываются и не исполняют эти вызовы.

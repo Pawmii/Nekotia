@@ -268,7 +268,9 @@
 - [x] Независимые digest-verified GSP/UCODES host snapshot handles, pair/partial/absent и точный retirement: 14 NVIDIA-гостей, в том числе четыре отрицательных с масками 2/1; не исполнение GSP
 - [x] Исправление lifetime ordinary signal/wait после фактической EGL UEFI ошибки; все 24 полных BIOS/UEFI прогонов с новой обычной timeout/EINTR/credit регрессией прошли, не доказательство всех конкурентных интерливингов
 - [x] Actual root-only vendor lifecycles: ограничение TLS ID, global GPU-lock registry 2 и global registry 6 отказов/rollback, RMAPI lock и пустой control-cache cold restart; 14 подписанных гостей в точном порядке и все 24 проверки, не OBJSYS, RM API/GPU lock или клиент
-- [x] Раздельный raw-аудит: 11 явных source-unit replacements, глобальный 56, runtime extended 58 (2 будущих gate), per-device 115 (113 ABI + 2 gate, ещё 57 сверх extended); промежуточные объекты не выполняются
+- [x] Реальная private empty resource-server storage: восемь отказов выделения, rollback и cold restart в 14 подписанных NVIDIA-гостях; не global server, RM client или catalogue
+- [x] Bounded native UART TX: действительный host same-loop fixture и локальный drain, две точные строки во всех 24 BIOS/UEFI прогонах; не физическое подтверждение приёма данных
+- [x] Раздельный raw-аудит: 14 явных source-unit replacements, глобальный 56, runtime extended 58 (2 будущих gate), per-device 115 (113 ABI + 2 gate, ещё 57 сверх extended); raw-only registry status propagation `runtime_proved: false`, промежуточные объекты не выполняются
 - [ ] Запустить полный RM на карте, обработать настоящий GPU IRQ, подтвердить готовность GSP и проверить буфер в VRAM
 - [x] Гостевой glibc 2.36 + Vulkan loader 1.3.239: настоящий клиент достиг `main` и правильно сообщил
       об отсутствии ICD и в BIOS, и в UEFI (не аппаратный Vulkan)
