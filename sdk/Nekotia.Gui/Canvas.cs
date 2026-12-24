@@ -9,6 +9,7 @@ namespace Nekotia.Gui;
 public unsafe struct Canvas
 {
     public uint* Pixels;
+    public bool IsValid => Pixels != null;
     public int Width, Height;
     public int Stride;   // pixels per row
     public Rect Clip;
@@ -373,6 +374,13 @@ public unsafe struct Canvas
     }
 
     // ---------------------------------------------------------------- blits
+
+    public void Blit(ref Canvas source, Rect from, int x, int y)
+    {
+        fixed (Canvas* p = &source) {
+            Blit(p, from, x, y);
+        }
+    }
 
     /// <summary>Copies <paramref name="from"/> of <paramref name="src"/> to (x, y) — opaque.</summary>
     public void Blit(Canvas* src, Rect from, int x, int y)

@@ -3,15 +3,15 @@ using Nekotia.User;
 
 namespace EchoProgram;
 
-public static unsafe class Program
+public static class Program
 {
-    public static int Main(int argc, byte** argv)
+    public static int Main(string[] args)
     {
-        for (int i = 1; i < argc; i++)
+        for (int i = 0; i < args.Length; i++)
         {
-            if (i > 1)
+            if (i > 0)
                 Console.WriteChar((byte)' ');
-            Console.Write(argv[i]);
+            Console.Write(args[i]);
         }
         Console.WriteLine();
         return 0;

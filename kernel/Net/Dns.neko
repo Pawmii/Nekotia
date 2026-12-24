@@ -1,4 +1,4 @@
-// DNS: name → IPv4 address with one A query to the DHCP-given server (QEMU: 10.0.2.3, which asks
+// DNS: name → IPv4 address with A queries to the DHCP-given servers (QEMU: 10.0.2.3, which asks
 // the host's resolver). Dotted addresses and "localhost" are answered without asking; answers are
 // cached for a minute.
 using Nekotia;
@@ -21,6 +21,14 @@ public static unsafe class Dns
     static DnsEntry* _cache;
     static int _next;
 
+    // Called under Stack.Lock on each new lease.
+    internal static void ClearCache()
+    {
+        if (_cache != null)
+            for (int i = 0; i < CacheSize; i++)
+                _cache[i].Until = 0;
+    }
+
     /// 0 with the address in `ip`, or ErrNotFound (no such name, no answer) / ErrBadArgument (bad name).
     public static long Resolve(byte* name, out uint ip)
     {
@@ -36,13 +44,15 @@ public static unsafe class Dns
             return Process.ErrBadArgument;
         if (!Stack.Up || Stack.Dns == 0)
             return Process.ErrNotFound;
-        if (_cache == null)
-            _cache = Heap.NewArray<DnsEntry>(CacheSize);
-        ulong now = Time.UptimeMs();
-        for int i in 0..CacheSize {
-            if (_cache[i].Until > now && Str.Equals(_cache[i].Name, name)) {
-                ip = _cache[i].Ip;
-                return 0;
+        lock (Stack.Lock) {
+            if (_cache == null)
+                _cache = Heap.NewArray<DnsEntry>(CacheSize);
+            ulong now = Time.UptimeMs();
+            for int i in 0..CacheSize {
+                if (_cache[i].Until > now && Str.Equals(_cache[i].Name, name)) {
+                    ip = _cache[i].Ip;
+                    return 0;
+                }
             }
         }
 
@@ -51,27 +61,35 @@ public static unsafe class Dns
             return socket;
         defer Udp.Close(socket);
         byte* q = stackalloc byte[512];
+        byte* reply = stackalloc byte[512];
         ushort id = (ushort)Cpu.ReadTimestamp();
         int size = Query(q, id, name, length);
         if (size < 0)
             return Process.ErrBadArgument;
         for int attempt in 0..3 {
-            Udp.SendTo(socket, Stack.Dns, 53, q, size);
+            uint server = attempt == 1 && Stack.SecondaryDns != 0 ? Stack.SecondaryDns : Stack.Dns;
+            if (Udp.SendTo(socket, server, 53, q, size) < 0)
+                continue;
             ulong until = Time.UptimeMs() + 1500;
             while (Time.UptimeMs() < until) {
                 uint from = 0;
                 ushort port = 0;
-                long n = Udp.ReceiveFrom(socket, q, 512, out from, out port, 100);
+                long n = Udp.ReceiveFrom(socket, reply, 512, out from, out port, 100);
                 if (n < 0)
                     return n;
-                if (n < 12 || Stack.Get16(q) != id || port != 53)
+                if (n < 12 || from != server || port != 53 || Stack.Get16(reply) != id || (reply[2] & 0x80) == 0)
                     continue;
-                long r = Answer(q, (int)n, out ip);
-                if (r == 0)
-                    Remember(name, ip);
+                int status = reply[3] & 15;
+                if (status == 2 || status == 5)   // server failure or refused
+                    break;
+                long r = Answer(reply, (int)n, out ip);
+                if (r == 0 && length < 64) {
+                    lock (Stack.Lock) {
+                        Remember(name, ip);
+                    }
+                }
                 return r;
             }
-            size = Query(q, id, name, length);   // the buffer held the (wrong) answer
         }
         return Process.ErrNotFound;
     }

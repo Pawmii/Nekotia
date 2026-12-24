@@ -6,27 +6,32 @@ using Nekotia.User;
 
 namespace HttpdProgram;
 
+struct Connection
+{
+    public int Fd;
+    public uint Address;
+}
+
 public static unsafe class Program
 {
     const int RequestSize = 2048;
     static byte* _root;
     static long _served;
 
-    public static int Main(int argc, byte** argv)
+    public static int Main(string[] args)
     {
-        ushort port = 80;
-        if (argc > 1)
-        {
-            port = 0;
-            for (byte* p = argv[1]; *p >= '0' && *p <= '9'; p++)
-                port = (ushort)(port * 10 + (*p - '0'));
+        long number = args.Length > 0 ? Tool.ParseNumber(args[0], -1, ushort.MaxValue) : 80;
+        if (number < 0) {
+            Console.WriteLine("usage: httpd [PORT] [DIR]");
+            return 2;
         }
-        _root = argc > 2 ? argv[2] : Str.Bytes("/");
+        ushort port = (ushort)number;
+        _root = Str.Bytes(args.Length > 1 ? args[1] : "/");
         if (!File.IsDirectory(_root))
             return Tool.Fail("httpd", _root, Process.ErrNotDirectory);
-        long listener = Net.Listen(port);
+        int listener = Net.Listen(port);
         if (listener < 0)
-            return Tool.Fail("httpd", null, listener);
+            return Tool.Fail("httpd", listener);
         uint* config = stackalloc uint[4];
         Net.Config(config);
         Console.Write(Ansi.Green, "httpd: serving ");
@@ -36,26 +41,30 @@ public static unsafe class Program
         Console.WriteLine($":{port}/ — Ctrl+C stops");
         while (true)
         {
-            uint* peer = (uint*)Memory.Alloc(16);
-            long fd = Net.Accept((int)listener, peer);
+            uint address = 0;
+            ushort portNumber = 0;
+            int fd = Net.Accept(listener, out address, out portNumber);
             if (fd < 0)
-            {
-                Memory.Free(peer);
-                return Tool.Fail("httpd", null, fd);
+                return Tool.Fail("httpd", fd);
+            Connection* peer = Memory.New<Connection>();
+            if (peer == null) {
+                File.Close(fd);
+                return Tool.Fail("httpd", Process.ErrNoMemory);
             }
-            peer[2] = (uint)fd;
+            peer->Fd = fd;
+            peer->Address = address;
             if (Thread.Start(&Serve, (ulong)peer) == 0)
             {
-                File.Close((int)fd);
-                Memory.Free(peer);
+                File.Close(fd);
+                Memory.Delete(peer);
             }
         }
     }
 
     static void Serve(ulong arg)
     {
-        uint* peer = (uint*)arg;
-        int fd = (int)peer[2];
+        Connection* peer = (Connection*)arg;
+        int fd = peer->Fd;
         byte* request = (byte*)Memory.Alloc(RequestSize);
         byte* path = (byte*)Memory.Alloc(File.MaxPath);
         int length = 0;
@@ -73,7 +82,7 @@ public static unsafe class Program
         request[length] = 0;
         int status = Handle(fd, request, path);
         Console.Write(Ansi.Gray);
-        Net.WriteIp(peer[0]);
+        Net.WriteIp(peer->Address);
         Console.Write(" ");
         int i = 0;
         while (request[i] != 0 && request[i] != '\r' && request[i] != '\n' && i < 80)
@@ -82,7 +91,7 @@ public static unsafe class Program
         File.Close(fd);
         Memory.Free(request);
         Memory.Free(path);
-        Memory.Free(peer);
+        Memory.Delete(peer);
     }
 
     static bool Contains(byte* s, string what)
@@ -135,7 +144,7 @@ public static unsafe class Program
             return Error(fd, 404, "Not Found");
         if (st.Type == (byte)NodeType.Directory)
             return Listing(fd, path, request, head);
-        long file = File.Open(path, File.Read);
+        int file = File.Open(path, File.Read);
         if (file < 0)
             return Error(fd, 403, "Forbidden");
         Header(fd, 200, "OK", Type(path), (long)st.Size);
@@ -144,13 +153,13 @@ public static unsafe class Program
             byte* buffer = (byte*)Memory.Alloc(16384);
             while (true)
             {
-                long got = File.ReadBytes((int)file, buffer, 16384);
+                long got = File.ReadBytes(file, buffer, 16384);
                 if (got <= 0 || !Net.WriteAll(fd, buffer, got))
                     break;
             }
             Memory.Free(buffer);
         }
-        File.Close((int)file);
+        File.Close(file);
         return 200;
     }
 
@@ -222,13 +231,13 @@ public static unsafe class Program
 
     static int Listing(int fd, byte* path, byte* request, bool head)
     {
-        long dir = File.Open(path, File.Read);
+        int dir = File.Open(path, File.Read);
         if (dir < 0)
             return Error(fd, 403, "Forbidden");
         Header(fd, 200, "OK", "text/html; charset=utf-8", -1);
         if (head)
         {
-            File.Close((int)dir);
+            File.Close(dir);
             return 200;
         }
         // The URL path as the browser sent it (for links and the title).
@@ -246,7 +255,7 @@ public static unsafe class Program
         if (urlLength > 1)
             Net.WriteAll(fd, "<tr><td><a href=\"..\">..</a></td><td></td></tr>");
         DirEntry e = default;
-        for (uint i = 0; File.ReadDirectory((int)dir, i, out e) == 1; i++)
+        for (uint i = 0; File.ReadDirectory(dir, i, out e) == 1; i++)
         {
             Net.WriteAll(fd, "<tr><td><a href=\"");
             if (!slash)
@@ -272,7 +281,7 @@ public static unsafe class Program
                 Net.WriteAll(fd, "device");
             Net.WriteAll(fd, "</td></tr>");
         }
-        File.Close((int)dir);
+        File.Close(dir);
         Net.WriteAll(fd, "</table><p style=\"color:#999\">served by a C# program in ring 3 of Nekotia</p>\n");
         return 200;
     }

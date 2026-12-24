@@ -1,29 +1,28 @@
 // host NAME… — looks names up in DNS (the server DHCP gave us; QEMU forwards to the host's resolver).
-using Nekotia;
 using Nekotia.User;
 
 namespace HostProgram;
 
-public static unsafe class Program
+public static class Program
 {
-    public static int Main(int argc, byte** argv)
+    public static int Main(string[] args)
     {
-        if (argc < 2)
+        if (args.Length == 0)
         {
             Console.WriteLine("usage: host NAME…   (e.g. host example.com)");
             return 2;
         }
         int status = 0;
-        for (int i = 1; i < argc; i++)
+        foreach (string name in args)
         {
             uint ip = 0;
-            long e = Net.Resolve(argv[i], out ip);
+            long e = Net.Resolve(name, out ip);
             if (e < 0)
             {
-                status = Tool.Fail("host", argv[i], e);
+                status = Tool.Fail("host", name, e);
                 continue;
             }
-            Console.Write(argv[i]);
+            Console.Write(name);
             Console.Write(" has address ");
             Net.WriteIp(ip);
             Console.WriteLine();

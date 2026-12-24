@@ -5,7 +5,7 @@
 //                                     window contents, panel, menu, cursor)
 //   applications ◄─ window protocol ─► WindowServer (sdk/Nekotia.Gui)
 //
-// Keys: Alt+Tab next window, Alt+F4 close, Ctrl+Alt+T terminal, Super (Win) launcher, Ctrl+Alt+Backspace (kernel)
+// Keys: Alt+Tab next window, Alt+F4 close, Ctrl+Alt+T terminal, Super+E files, Super (Win) launcher, Ctrl+Alt+Backspace (kernel)
 // kills the desktop. Started from either shell with `nekowm`; leaving it ("Exit desktop") gives the screen back
 // to the console.
 using Nekotia;
@@ -32,7 +32,7 @@ public static unsafe class Desktop
 
     // Areas of the screen the pointer can be over (HitTest).
     public const int AreaNone = 0, AreaContent = 1, AreaTitle = 2, AreaClose = 3, AreaMaximize = 4, AreaMinimize = 5,
-        AreaResize = 6, AreaPanel = 7, AreaLauncherButton = 8, AreaTask = 9, AreaMenu = 10;
+        AreaResize = 6, AreaPanel = 7, AreaLauncherButton = 8, AreaTask = 9, AreaMenu = 10, AreaFiles = 11;
 
     // Drag modes
     const int DragNone = 0, DragMove = 1, DragResize = 2;
@@ -62,7 +62,7 @@ public static unsafe class Desktop
     static int _drag, _dragWindow = -1, _dragOffsetX, _dragOffsetY;
     // Live resizing: the size the pointer asks for, and the Configure the client has not answered yet.
     static int _resizeWindow = -1, _wantWidth, _wantHeight;
-    static bool _configureOutstanding;
+    static bool _configureOutstanding, _resizePending;
     static ulong _configureSentMs;
     static ulong _lastTitleClick;
     static int _lastTitleWindow = -1;
@@ -78,9 +78,9 @@ public static unsafe class Desktop
     static bool _stats;    // nekowm -v: frame timings on stdout every 2 s
     static ulong _mhz;
 
-    public static int Main()
+    public static int Main(string[] args)
     {
-        _stats = Process.ArgCount() > 1 && Str.Equals(Process.Arg(1), "-v");
+        _stats = args.Length > 0 && Str.Equals(args[0], "-v");
         _mhz = CpuMhz();
         Output = Memory.New<Screen>();
         long r = Screen.Open(0, out *Output);
@@ -180,11 +180,11 @@ public static unsafe class Desktop
     static ulong CpuMhz()
     {
         byte* text = stackalloc byte[512];
-        long fd = File.Open("/proc/cpuinfo", File.Read);
+        int fd = File.Open("/proc/cpuinfo", File.Read);
         if (fd < 0)
             return 1000;
-        long n = File.ReadBytes((int)fd, text, 511);
-        File.Close((int)fd);
+        long n = File.ReadBytes(fd, text, 511);
+        File.Close(fd);
         text[n < 0 ? 0 : n] = 0;
         for (byte* p = text; *p != 0; p++) {
             if (Str.StartsWith(p, "cpu MHz:")) {
@@ -312,6 +312,8 @@ public static unsafe class Desktop
         ServerWindow* w = WindowServer.Get(i);
         if ((w->Flags & Protocol.FlagFixedSize) != 0)
             return;
+        if (_resizeWindow == i)
+            _resizeWindow = -1;
         if (w->Maximized) {
             w->Maximized = false;
             DamageWindow(i);
@@ -332,12 +334,17 @@ public static unsafe class Desktop
     /// not answered for 250 ms — so a slow client is never flooded and a fast one follows the pointer.
     static void SendResize()
     {
+        // The client can snap to a character grid or enforce a minimum size. Only a new
+        // pointer position warrants another request, even if the reply differs in pixels.
+        if (!_resizePending)
+            return;
         ServerWindow* w = WindowServer.Get(_resizeWindow);
         if (w == null || !w->Used || w->Dying)
             return;
-        if (_wantWidth == w->Width && _wantHeight == w->Height)
-            return;
         if (_configureOutstanding && Time.UptimeMs() - _configureSentMs < 250)
+            return;
+        _resizePending = false;
+        if (!_configureOutstanding && _wantWidth == w->Width && _wantHeight == w->Height)
             return;
         WindowServer.SendConfigure(_resizeWindow, _wantWidth, _wantHeight);
         _configureOutstanding = true;
@@ -395,12 +402,16 @@ public static unsafe class Desktop
                 }
                 if (_resizeWindow == e->Window)
                     _resizeWindow = -1;
+                if (_lastTitleWindow == e->Window)
+                    _lastTitleWindow = -1;
                 bool focused = Focus == e->Window;
                 WindowServer.Release(e->Window);
                 if (focused) {
                     Focus = -1;
                     SetFocus(TopWindow(-1));
                 }
+                if (_drag == DragNone && _grab < 0)
+                    UpdateHover();
                 DamageRect(Render.PanelRect());
                 break;
             }
@@ -472,8 +483,16 @@ public static unsafe class Desktop
             if (e->Pressed != 0) {
                 _superAlone = true;
             } else if (_superAlone) {
+                _superAlone = false;
                 ToggleMenu();
             }
+            return;
+        }
+        if (e->Pressed != 0 && _superAlone && e->Code == 0x12) {   // Super+E
+            _superAlone = false;
+            if (MenuOpen)
+                ToggleMenu();
+            Launch(Str.Bytes("/bin/files"), null);
             return;
         }
         if (e->Pressed != 0)
@@ -541,6 +560,7 @@ public static unsafe class Desktop
             ServerWindow* w = WindowServer.Get(_dragWindow);
             _wantWidth = Clamp(x - w->X + _dragOffsetX, 120, Width);
             _wantHeight = Clamp(y - w->Y + _dragOffsetY, 60, Height);
+            _resizePending = true;
             SendResize();
         } else if (_grab >= 0) {
             ServerWindow* w = WindowServer.Get(_grab);
@@ -589,7 +609,7 @@ public static unsafe class Desktop
             ServerWindow* w = WindowServer.Get(HoverIndex);
             if (w != null && w->Used)
                 DamageRect(Frame(w));
-        } else if (HoverArea == AreaLauncherButton || HoverArea == AreaTask || HoverArea == AreaPanel) {
+        } else if (HoverArea == AreaFiles || HoverArea == AreaLauncherButton || HoverArea == AreaTask || HoverArea == AreaPanel) {
             DamageRect(Render.PanelRect());
         } else if (HoverArea == AreaMenu) {
             DamageRect(Render.MenuRect());
@@ -632,6 +652,10 @@ public static unsafe class Desktop
             ToggleMenu();
         switch (area)
         {
+            case AreaFiles:
+                if (button == 0)
+                    Launch(Str.Bytes("/bin/files"), null);
+                return;
             case AreaLauncherButton:
                 ToggleMenu();
                 return;
@@ -702,6 +726,7 @@ public static unsafe class Desktop
                 _wantWidth = win->Width;
                 _wantHeight = win->Height;
                 _configureOutstanding = false;
+                _resizePending = false;
                 break;
         }
     }
@@ -717,6 +742,8 @@ public static unsafe class Desktop
         if (Render.PanelRect().Contains(x, y)) {
             if (Render.LauncherButtonRect().Contains(x, y))
                 return AreaLauncherButton;
+            if (Render.FilesRect().Contains(x, y))
+                return AreaFiles;
             index = Render.TaskAt(x, y);
             return index >= 0 ? AreaTask : AreaPanel;
         }
@@ -794,12 +821,12 @@ public static unsafe class Desktop
     static void LoadApps()
     {
         Apps = Memory.NewArray<AppEntry>(MaxApps);
-        long fd = File.Open("/etc/nekowm/apps", File.Read);
+        int fd = File.Open("/etc/nekowm/apps", File.Read);
         if (fd < 0)
             return;
         byte* text = (byte*)Memory.AllocZeroed(4096);
-        long n = File.ReadBytes((int)fd, text, 4095);
-        File.Close((int)fd);
+        long n = File.ReadBytes(fd, text, 4095);
+        File.Close(fd);
         if (n < 0)
             n = 0;
         byte* line = text;

@@ -16,6 +16,7 @@ struct Slot {
     Device dev;
     bool used;
     uint32_t owner;    // pid of the process that opened it for writing (0 = none; kernel threads: ~0)
+    uint32_t opens;    // includes readers, mapped files and callbacks still in close()
     uint32_t shown;    // buffer on screen
     uint64_t stride;   // bytes from one buffer to the next (page aligned)
     uint64_t size;     // bytes to map: every buffer
@@ -49,10 +50,11 @@ uint32_t caller() {
 
 int64_t fb_open(void* context, uint32_t flags) {
     auto* s = static_cast<Slot*>(context);
-    if (!(flags & vfs::kWrite)) return 0;
     {
         sync::ScopedLock guard(g_lock);
-        if (s->owner) return kErrBusy;
+        if ((flags & vfs::kWrite) && s->owner) return kErrBusy;
+        ++s->opens;
+        if (!(flags & vfs::kWrite)) return 0;
         s->owner = caller();
     }
     if (s->dev.flags & kPrimary) term::pause_console(true);
@@ -63,9 +65,12 @@ int64_t fb_open(void* context, uint32_t flags) {
 
 void fb_close(void* context, uint32_t flags) {
     auto* s = static_cast<Slot*>(context);
-    if (!(flags & vfs::kWrite)) return;
     {
         sync::ScopedLock guard(g_lock);
+        if (!(flags & vfs::kWrite)) {
+            --s->opens;
+            return;
+        }
         s->owner = 0;
         if (s->shown && s->dev.driver->flip) {
             s->shown = 0;  // the console lives in buffer 0
@@ -75,6 +80,8 @@ void fb_close(void* context, uint32_t flags) {
     if (s->dev.driver->owner_changed) s->dev.driver->owner_changed(s->dev.context, 0);
     if (s->dev.flags & kPrimary) term::pause_console(false);  // the console repaints the whole screen
     log::info((Line() << "display: " << s->path << " released").text);
+    sync::ScopedLock guard(g_lock);
+    --s->opens;
 }
 
 uint64_t fb_size(void* context) { return static_cast<Slot*>(context)->size; }
@@ -268,7 +275,7 @@ bool replace(uint32_t index, const Device& d) {
     Slot* s;
     {
         sync::ScopedLock guard(g_lock);
-        if (index >= g_count || g_slots[index].owner) return false;
+        if (index >= g_count || g_slots[index].opens) return false;
         s = &g_slots[index];
         uint32_t primary = s->dev.flags & kPrimary;
         describe(s, d);

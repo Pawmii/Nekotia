@@ -1,5 +1,5 @@
 // The network stack, in C#: Ethernet → ARP / IPv4 → ICMP / UDP (→ DHCP). Frames come from the
-// runtime's interface layer (Nekotia.Net.NetDevice, driver: virtio-net).
+// runtime's interface layer (Nekotia.Net.NetDevice, virtio-net or Realtek).
 //
 //   net-rx thread   waits for frames and handles them with the stack lock held: answers ARP and
 //                   ping, queues UDP datagrams, learns MAC addresses from what it receives
@@ -32,7 +32,7 @@ public static unsafe class Stack
     public static uint Address;
     public static uint Netmask;
     public static uint Gateway;
-    public static uint Dns;
+    public static uint Dns, SecondaryDns;
     public static bool Configured;
 
     /// Everything below: ARP cache, sockets, ping state, the transmit buffer.
@@ -49,48 +49,55 @@ public static unsafe class Stack
     internal static void Start()
     {
         Init();
-        if (!Up)
-        {
+        if (!Up) {
+            Log.Warn("net: no supported Ethernet interface (check lspci)");
             return;
         }
-        if (Dhcp.Configure())
-        {
-            byte* buffer = stackalloc byte[96];
-            Text message = new Text(buffer, 96);
-            message.Write("net: eth0 ");
-            WriteIp(ref message, Address);
-            message.Write(" via ");
-            WriteIp(ref message, Gateway);
-            message.Write(" (DHCP)");
-            Log.Info($"{buffer}");
-            WriteResolvConf();
+        // A copper gigabit PHY may take several seconds to negotiate after reset.
+        for (int i = 0; i < 60 && !NetDevice.LinkUp(Device); i++)
+            Thread.Sleep(100);
+        if (!NetDevice.LinkUp(Device)) {
+            Log.Warn("net: no Ethernet link (check cable, then run dhcp)");
+            return;
         }
-        else
-        {
-            Log.Warn("net: eth0 is up, but no DHCP server answered (`dhcp` tries again)");
+        if (!Dhcp.Configure()) {
+            Log.Warn("net: link up, no DHCP reply (run dhcp to retry)");
+            return;
         }
+        byte* buffer = stackalloc byte[96];
+        Text message = new Text(buffer, 96);
+        message.Write("net: eth0 ");
+        WriteIp(ref message, Address);
+        message.Write(" via ");
+        WriteIp(ref message, Gateway);
+        message.Write(" DNS ");
+        WriteIp(ref message, Dns);
+        message.Write(" (DHCP)");
+        Log.Info($"{buffer}");
     }
 
-    // Linux programs use musl's resolver, which reads the DNS server from this file.
-    static void WriteResolvConf()
+    // Keep musl and the kernel on the same resolvers, including after a manual DHCP retry.
+    internal static void WriteResolvConf()
     {
-        if (Dns == 0)
-        {
-            return;
-        }
-
         byte* buffer = stackalloc byte[64];
         Text message = new Text(buffer, 64);
-        message.Write("nameserver ");
-        WriteIp(ref message, Dns);
-        message.Write("\n");
-
+        if (Dns != 0) {
+            message.Write("nameserver ");
+            WriteIp(ref message, Dns);
+            message.Write("\n");
+        }
+        if (SecondaryDns != 0) {
+            message.Write("nameserver ");
+            WriteIp(ref message, SecondaryDns);
+            message.Write("\n");
+        }
         OpenFile* file = null;
-        if (Vfs.Open("/etc/resolv.conf", Vfs.Write | Vfs.Create | Vfs.Truncate, out file) < 0)
-        {
+        if (Vfs.Open("/etc/resolv.conf", Vfs.Write | Vfs.Create | Vfs.Truncate, out file) < 0) {
+            Log.Warn("net: cannot open /etc/resolv.conf");
             return;
         }
-        Vfs.WriteFile(file, buffer, Str.Length(buffer));
+        if (Vfs.WriteFile(file, buffer, Str.Length(buffer)) != message.Length)
+            Log.Warn("net: cannot write /etc/resolv.conf");
         Vfs.Close(file);
     }
 

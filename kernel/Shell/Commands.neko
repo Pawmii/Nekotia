@@ -13,7 +13,7 @@ namespace Nekotia.OS;
 public static unsafe class Commands
 {
     /// Space-separated, used by Tab completion.
-    public const string Names = "help clear info ps lspci lsusb dmesg loglevel ifconfig ping arp dhcp netstat disks mount umount mkfs sync ls cd pwd cat mkdir rm mv write df run progs kill spawn mem vm pages alloc uptime echo sleep irq layout colors neko beep volume selftest panic crash reboot shutdown";
+    public const string Names = "help clear info ps lspci lsusb drivers dmesg loglevel ifconfig ping arp dhcp netstat disks mount umount mkfs sync ls cd pwd cat mkdir rm mv write df run progs kill spawn mem vm pages alloc uptime echo sleep irq layout colors neko beep volume selftest panic crash reboot shutdown";
 
     public static void Run(byte* cmd, byte* args)
     {
@@ -23,6 +23,7 @@ public static unsafe class Commands
         else if (Is(cmd, "ps")) Ps();
         else if (Is(cmd, "lspci")) Lspci(args);
         else if (Is(cmd, "lsusb")) Lsusb();
+        else if (Is(cmd, "drivers")) DriversCommand(args);
         else if (Is(cmd, "dmesg")) Dmesg();
         else if (Is(cmd, "loglevel")) SetLogLevel(args);
         else if (Is(cmd, "ifconfig")) Network.Ifconfig();
@@ -162,12 +163,13 @@ public static unsafe class Commands
         Line("spawn KIND", "start a demo kernel thread: spinner primes burn counter");
         Section("Network:");
         Line("ifconfig", "address, MAC, gateway, DNS and packet counters of eth0");
-        Line("ping IP [N]", "ICMP echo, e.g. ping 10.0.2.2 (the QEMU gateway); programs: httpd, fetch, nc, host (in sh)");
+        Line("ping HOST [N]", "ICMP echo, e.g. ping wikipedia.org or ping 10.0.2.2; programs: httpd, fetch, nc, host (in sh)");
         Line("arp", "ARP cache: who has which MAC");
         Line("dhcp", "ask for an address again");
         Line("netstat", "TCP connections and UDP sockets");
         Section("System:");
         Line("info", "system information");
+        Line("drivers", "list signed modules, load/unload NAME or ioctl NAME CODE [ARG]");
         Line("lspci [-v]", "PCI devices (-v: BARs, IRQ, capabilities)");
         Line("lsusb", "USB devices: hubs and what hangs on them, sticks and their disks, keyboard and mouse activity");
         Line("dmesg", "the kernel log: the boot transcript, then leveled messages (also /proc/log)");
@@ -369,6 +371,62 @@ public static unsafe class Commands
     }
 
     // ---------------------------------------------------------------- PCI
+
+    static byte* NextWord(byte* word)
+    {
+        while (*word != 0 && *word != ' ')
+            word++;
+        while (*word == ' ')
+            *word++ = 0;
+        return word;
+    }
+
+    static bool DriverNumber(byte* s, out ulong number)
+    {
+        number = 0;
+        uint radix = 10;
+        if (Str.StartsWith(s, "0x")) {
+            s += 2;
+            radix = 16;
+        }
+        if (*s == 0)
+            return false;
+        while (*s != 0) {
+            byte c = *s++;
+            uint digit = c >= '0' && c <= '9' ? (uint)(c - '0')
+                : c >= 'a' && c <= 'f' ? (uint)(c - 'a' + 10)
+                : c >= 'A' && c <= 'F' ? (uint)(c - 'A' + 10) : 16u;
+            if (digit >= radix || number > (ulong.MaxValue - digit) / radix)
+                return false;
+            number = number * radix + digit;
+        }
+        return true;
+    }
+
+    static void DriversCommand(byte* action)
+    {
+        if (*action == 0) {
+            DriverManager.List();
+            return;
+        }
+        byte* name = NextWord(action);
+        byte* code = NextWord(name);
+        byte* arg = NextWord(code);
+        byte* extra = NextWord(arg);
+        ulong request = 0, value = 0;
+        bool valid = Is(action, "ioctl")
+            ? DriverNumber(code, out request) && (*arg == 0 || DriverNumber(arg, out value))
+            : (Is(action, "load") || Is(action, "unload")) && *code == 0;
+        if (*name == 0 || *extra != 0 || !valid) {
+            Terminal.WriteLine("usage: drivers [load NAME | unload NAME | ioctl NAME CODE [ARG]]");
+            return;
+        }
+        long result = DriverManager.Dispatch(action, name, request, value);
+        if (result < 0)
+            Terminal.WriteLine(Process.ErrorText(result));
+        else
+            Terminal.WriteLine($"result {result}");
+    }
 
     static void Lspci(byte* args)
     {

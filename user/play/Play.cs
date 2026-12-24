@@ -1,39 +1,38 @@
 // play FILE.wav… — plays WAV files (PCM, 8 or 16 bits, mono or stereo, any rate: converted to 48 kHz stereo).
-using Nekotia;
 using Nekotia.User;
 
 namespace PlayProgram;
 
-public static unsafe class Program
+public static class Program
 {
     const int Chunk = 4096;   // frames per write
 
-    public static int Main(int argc, byte** argv)
+    public static int Main(string[] args)
     {
-        if (argc < 2) {
+        if (args.Length == 0) {
             Console.WriteLine("usage: play FILE.wav…   (try: play /usr/share/sounds/meow.wav)");
             return 2;
         }
-        long audio = Audio.Open();
+        int audio = Audio.Open();
         if (audio < 0) {
             Console.Write("play: no sound device: ");
             Console.WriteLine(Process.ErrorText(audio));
             return 1;
         }
         int failed = 0;
-        for (int i = 1; i < argc; i++) {
-            if (PlayFile((int)audio, argv[i]) != 0)
+        foreach (string path in args) {
+            if (PlayFile(audio, path) != 0)
                 failed++;
         }
-        Audio.Drain((int)audio);
-        File.Close((int)audio);
+        Audio.Drain(audio);
+        File.Close(audio);
         return failed == 0 ? 0 : 1;
     }
 
-    static uint U32(byte* p) => (uint)p[0] | ((uint)p[1] << 8) | ((uint)p[2] << 16) | ((uint)p[3] << 24);
-    static uint U16(byte* p) => (uint)p[0] | ((uint)p[1] << 8);
+    static uint U32(byte[] data, long at) => U16(data, at) | (U16(data, at + 2) << 16);
+    static uint U16(byte[] data, long at) => (uint)data[at] | ((uint)data[at + 1] << 8);
 
-    static int Fail(byte* path, string why)
+    static int Fail(string path, string why)
     {
         Console.Write("play: ");
         Console.Write(path);
@@ -42,47 +41,45 @@ public static unsafe class Program
         return 1;
     }
 
-    static int PlayFile(int audio, byte* path)
+    static int PlayFile(int audio, string path)
     {
-        long fd = File.Open(path, File.Read);
+        int fd = File.Open(path, File.Read);
         if (fd < 0)
             return Fail(path, Process.ErrorText(fd));
         FileStat st = default;
-        File.Stat((int)fd, out st);
+        File.Stat(fd, out st);
         if (st.Size < 44 || st.Size > (64ul << 20)) {
-            File.Close((int)fd);
+            File.Close(fd);
             return Fail(path, "not a WAV file (or larger than 64 MiB)");
         }
-        byte* data = (byte*)Memory.Alloc(st.Size);
+        byte[] data = new byte[st.Size];
         long got = 0;
         while ((ulong)got < st.Size) {
-            long n = File.ReadBytes((int)fd, data + got, st.Size - (ulong)got);
+            long n = File.ReadBytes(fd, data, (int)got, data.Length - got);
             if (n <= 0)
                 break;
             got += n;
         }
-        File.Close((int)fd);
-        int r = Decode(audio, path, data, got);
-        Memory.Free(data);
-        return r;
+        File.Close(fd);
+        return Decode(audio, path, data, got);
     }
 
-    static int Decode(int audio, byte* path, byte* data, long size)
+    static int Decode(int audio, string path, byte[] data, long size)
     {
-        if (U32(data) != 0x46464952 || U32(data + 8) != 0x45564157)   // "RIFF" … "WAVE"
+        if (size < 44 || U32(data, 0) != 0x46464952 || U32(data, 8) != 0x45564157)   // "RIFF" … "WAVE"
             return Fail(path, "not a WAV file");
         uint format = 0, channels = 0, rate = 0, bits = 0;
-        byte* samples = null;
+        long samples = -1;
         long length = 0;
         long at = 12;
         while (at + 8 <= size) {
-            uint id = U32(data + at), chunk = U32(data + at + 4);
-            byte* body = data + at + 8;
-            if (id == 0x20746D66 && chunk >= 16) {   // "fmt "
-                format = U16(body);
-                channels = U16(body + 2);
-                rate = U32(body + 4);
-                bits = U16(body + 14);
+            uint id = U32(data, at), chunk = U32(data, at + 4);
+            long body = at + 8;
+            if (id == 0x20746D66 && chunk >= 16 && body + 16 <= size) {   // "fmt "
+                format = U16(data, body);
+                channels = U16(data, body + 2);
+                rate = U32(data, body + 4);
+                bits = U16(data, body + 14);
             } else if (id == 0x61746164) {           // "data"
                 samples = body;
                 length = (long)chunk;
@@ -91,13 +88,13 @@ public static unsafe class Program
             }
             at += 8 + (long)chunk + (long)(chunk & 1);
         }
-        if (samples == null || format != 1 || (bits != 8 && bits != 16) || channels < 1 || channels > 2 || rate < 1000 || rate > 192000)
+        if (samples < 0 || format != 1 || (bits != 8 && bits != 16) || channels < 1 || channels > 2 || rate < 1000 || rate > 192000)
             return Fail(path, "unsupported WAV (PCM, 8/16 bits, 1-2 channels only)");
         uint frameBytes = channels * bits / 8;
         long frames = length / frameBytes;
         Console.WriteLine($"{path}: {rate} Hz, {bits}-bit, {(channels == 1 ? "mono" : "stereo")}, {frames / rate}.{frames % rate * 10 / rate} s");
 
-        short* output = (short*)Memory.Alloc(Chunk * 4);
+        short[] output = new short[Chunk * 2];
         // Linear interpolation: the position in the input advances by rate / 48000 per output frame (32.32 fixed point).
         ulong step = ((ulong)rate << 32) / Audio.Rate;
         ulong position = 0;
@@ -110,28 +107,27 @@ public static unsafe class Program
             int fraction = (int)((position >> 16) & 0xFFFF);
             for (uint c = 0; c < 2; c++) {
                 uint source = c < channels ? c : 0;
-                int a = Sample(samples, index, source, frameBytes, bits), b = Sample(samples, next, source, frameBytes, bits);
+                int a = Sample(data, samples, index, source, frameBytes, bits), b = Sample(data, samples, next, source, frameBytes, bits);
                 output[n * 2 + (int)c] = (short)(a + (((b - a) * fraction) >> 16));
             }
             n++;
             position += step;
             if (n == Chunk) {
-                if (File.WriteBytes(audio, output, (ulong)n * 4) < 0)
+                if (Audio.WriteFrames(audio, output, n) < 0)
                     break;
                 n = 0;
             }
         }
         if (n > 0)
-            File.WriteBytes(audio, output, (ulong)n * 4);
-        Memory.Free(output);
+            Audio.WriteFrames(audio, output, n);
         return 0;
     }
 
-    static int Sample(byte* samples, long frame, uint channel, uint frameBytes, uint bits)
+    static int Sample(byte[] data, long samples, long frame, uint channel, uint frameBytes, uint bits)
     {
-        byte* p = samples + frame * frameBytes + channel * (bits / 8);
+        long at = samples + frame * frameBytes + channel * (bits / 8);
         if (bits == 8)
-            return ((int)p[0] - 128) << 8;
-        return (short)(p[0] | (p[1] << 8));
+            return ((int)data[at] - 128) << 8;
+        return (short)U16(data, at);
     }
 }

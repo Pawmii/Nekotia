@@ -31,8 +31,6 @@ public unsafe struct Window
 /// </summary>
 public static unsafe class App
 {
-    const int PendingMax = 64;
-
     static int _fd = -1;
     static int _screenWidth, _screenHeight;
     static uint _nextId = 1;
@@ -40,8 +38,7 @@ public static unsafe class App
     static SmoothFont _small, _ui, _large;
     static byte* _drop;          // the text of the last Drop
     static byte* _serverName;
-    static Message* _pending;    // messages that arrived while Present waited for a Release
-    static int _pendingHead, _pendingCount;
+    static PendingMessages _pending;   // input received while waiting for a reply
 
     /// <summary>The channel to the server (to poll it together with other fds — check HasPending too).</summary>
     public static int Fd => _fd;
@@ -49,7 +46,7 @@ public static unsafe class App
     public static int ScreenHeight => _screenHeight;
 
     /// <summary>Messages already received and waiting for Next (poll would not show them).</summary>
-    public static bool HasPending => _pendingCount > 0;
+    public static bool HasPending => _pending.Any;
 
     /// <summary>The system font (Terminus 8×16), loaded by Connect.</summary>
     public static Font* SystemFont
@@ -106,14 +103,20 @@ public static unsafe class App
     /// <summary>The name of the running desktop.</summary>
     public static byte* ServerName => _serverName;
 
+    public static void WriteServerName(ref Label label)
+    {
+        for (byte* s = _serverName; *s != 0; s++)
+            label.WriteByte(*s);
+    }
+
     /// <summary>Connects to the display server: 0, or a negative error (ErrNotFound: no desktop is running).</summary>
     public static long Connect()
     {
-        long fd = Channel.Connect(Protocol.ServiceName);
+        int fd = Channel.Connect(Protocol.ServiceName);
         if (fd < 0)
             return fd;
-        _fd = (int)fd;
-        _pending = Memory.NewArray<Message>(PendingMax);
+        _fd = fd;
+        _pending.Clear();
         _drop = Memory.NewArray<byte>(Protocol.MaxDrag);
         _serverName = Memory.NewArray<byte>(64);
         Message m = default;
@@ -177,28 +180,18 @@ public static unsafe class App
         return n;
     }
 
-    static void Keep(Message* m)
-    {
-        if (_pendingCount == PendingMax) {   // full: the oldest goes
-            _pendingHead = (_pendingHead + 1) % PendingMax;
-            _pendingCount--;
-        }
-        _pending[(_pendingHead + _pendingCount) % PendingMax] = *m;
-        _pendingCount++;
-    }
-
     /// <summary>Two buffers of width × height pixels, mapped here: the fd (to attach) and the address.</summary>
-    static long NewBuffers(int width, int height, out byte* pixels, out ulong bytes)
+    static int NewBuffers(int width, int height, out byte* pixels, out ulong bytes)
     {
         pixels = null;
         bytes = (ulong)width * (ulong)height * 4;
-        long shm = SharedMemory.Create(bytes * 2);
+        int shm = SharedMemory.Create(bytes * 2);
         if (shm < 0)
             return shm;
-        long at = Device.Map((int)shm, bytes * 2, Device.MapWrite);
+        long at = Device.Map(shm, bytes * 2, Device.MapWrite);
         if (at < 0) {
-            File.Close((int)shm);
-            return at;
+            File.Close(shm);
+            return (int)at;   // negative mapping error
         }
         pixels = (byte*)at;
         return shm;
@@ -221,7 +214,7 @@ public static unsafe class App
             return Process.ErrBadArgument;
         byte* pixels = null;
         ulong bytes = 0;
-        long shm = NewBuffers(width, height, out pixels, out bytes);
+        int shm = NewBuffers(width, height, out pixels, out bytes);
         if (shm < 0)
             return shm;
         window.Id = _nextId++;
@@ -240,8 +233,8 @@ public static unsafe class App
         m.Height = height;
         m.Flags = flags | Protocol.FlagDoubleBuffered;
         m.SetText(title);
-        long r = Send(&m, (int)shm);
-        File.Close((int)shm);   // the mapping (and the server's copy) keep the memory
+        long r = Send(&m, shm);
+        File.Close(shm);   // the mapping (and the server's copy) keep the memory
         return r < 0 ? r : 0;
     }
 
@@ -291,7 +284,7 @@ public static unsafe class App
                     break;
                 continue;
             }
-            Keep(&got);
+            _pending.Push(&got);
         }
         // Bring the other buffer up to date (both differ only in what this frame changed), then draw there.
         uint* from = w.Canvas.Pixels;
@@ -315,13 +308,13 @@ public static unsafe class App
             return Process.ErrBadArgument;
         byte* pixels = null;
         ulong bytes = 0;
-        long shm = NewBuffers(width, height, out pixels, out bytes);
+        int shm = NewBuffers(width, height, out pixels, out bytes);
         if (shm < 0)
             return shm;
         if (w.PendingAttach >= 0)
             File.Close(w.PendingAttach);
         Device.Unmap(w.Base);   // the server keeps its own mapping until it gets the new pair
-        w.PendingAttach = (int)shm;
+        w.PendingAttach = shm;
         w.Width = width;
         w.Height = height;
         w.Base = pixels;
@@ -336,15 +329,15 @@ public static unsafe class App
     {
         if (_fd < 0 || length < 0)
             return;
-        long shm = SharedMemory.Create(length > 0 ? (ulong)length : 1);
+        int shm = SharedMemory.Create(length > 0 ? (ulong)length : 1);
         if (shm < 0)
             return;
-        File.WriteBytes((int)shm, text, (ulong)length);
+        File.WriteBytes(shm, text, (ulong)length);
         Message m = default;
         m.Type = Protocol.ClipboardSet;
         m.Width = (int)length;
-        Send(&m, (int)shm);
-        File.Close((int)shm);
+        Send(&m, shm);
+        File.Close(shm);
     }
 
     /// <summary>The clipboard's text into <paramref name="buffer"/> (NUL-terminated); its length, 0 when empty.</summary>
@@ -374,7 +367,7 @@ public static unsafe class App
             if (got.Type != Protocol.ClipboardData) {
                 TakeFile(&got, fdOut);
                 if (got.Type != Protocol.Release)
-                    Keep(&got);
+                    _pending.Push(&got);
                 continue;
             }
             long length = 0;
@@ -466,10 +459,9 @@ public static unsafe class App
     public static int Next(out Message m, long timeoutMs)
     {
         m = default;
-        if (_pendingCount > 0) {
-            m = _pending[_pendingHead];
-            _pendingHead = (_pendingHead + 1) % PendingMax;
-            _pendingCount--;
+        if (_pending.Any) {
+            m = *_pending.First;
+            _pending.Pop();
             return 1;
         }
         if (_fd < 0)

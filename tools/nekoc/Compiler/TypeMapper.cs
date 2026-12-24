@@ -28,7 +28,7 @@ sealed class TypeMapper(DiagnosticSink diag)
                 return Symbols.Escape(tp.Name);
 
             case IArrayTypeSymbol:
-                diag.Error("NEKO0201", $"managed arrays ('{type.ToDisplayString()}') are not supported yet — use a pointer from Heap.Alloc, stackalloc, or a fixed buffer", at?.GetLocation());
+                diag.Error("NEKO0201", $"'{type.ToDisplayString()}' is only supported as a local array or an ordinary parameter in user programs", at?.GetLocation());
                 return "void*";
         }
 

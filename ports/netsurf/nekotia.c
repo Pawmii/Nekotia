@@ -94,6 +94,21 @@ static long recv_msg(struct msg* m)
 
 static void keep(const struct msg* m)
 {
+    /* update() can read a whole channel of input before RELEASE. Do not evict
+     * the quit request or fill the local queue with intermediate positions. */
+    if (m->type == FRAME || m->type == FOCUS || (g.count && g.queue[g.head].type == CLOSE))
+        return;
+    if (m->type == CLOSE)
+        g.count = 0;
+    if (g.count && m->type == POINTER && m->code == P_MOVE) {
+        struct msg* last = &g.queue[(g.head + g.count - 1) % 64];
+        if (last->type == POINTER && last->code == P_MOVE) {
+            *last = *m;
+            return;
+        }
+        if (g.count == 64)
+            return;
+    }
     if (g.count == 64) {
         g.head = (g.head + 1) % 64;
         g.count--;

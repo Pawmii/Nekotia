@@ -165,6 +165,8 @@ sealed partial class CppEmitter
                 var recv = Receiver(out var sep);
                 return FieldRef(f, recv, sep, ma);
             }
+            case IPropertySymbol { Name: "Length" } when _config.IsUser && TypeOf(ma.Expression) is IArrayTypeSymbol:
+                return $"{Expr(ma.Expression)}.length()";
             case IPropertySymbol { Name: "Length", ContainingType.SpecialType: SpecialType.System_String }
                 when _model.GetConstantValue(ma.Expression).Value is string constant:
                 return constant.Length.ToString(CultureInfo.InvariantCulture); // "abc".Length of a constant
@@ -291,6 +293,8 @@ sealed partial class CppEmitter
             return Unsupported(a.Syntax, "this argument");
         if (expr is DeclarationExpressionSyntax)
             return Unsupported(expr, "out variable declarations", "declare the variable before the call");
+        if (param?.Type is IArrayTypeSymbol && TypeOf(expr) is not IArrayTypeSymbol)
+            return Unsupported(expr, "a null array argument");
         if (param is not null && param.RefKind != RefKind.None && IsVolatile(expr))
             return $"const_cast<{Map(TypeOf(expr), expr)}&>({Expr(expr)})";
         if (param is null || param.RefKind != RefKind.None)
@@ -351,6 +355,8 @@ sealed partial class CppEmitter
 
     string Assignment(AssignmentExpressionSyntax a)
     {
+        if (TypeOf(a.Left) is IArrayTypeSymbol)
+            return Unsupported(a, "array reassignment", "modify individual elements instead");
         if (_model.GetSymbolInfo(a.Left).Symbol is IPropertySymbol p)
         {
             if (!a.IsKind(SyntaxKind.SimpleAssignmentExpression))
@@ -389,6 +395,8 @@ sealed partial class CppEmitter
 
         var lt = TypeOf(b.Left);
         var rt = TypeOf(b.Right);
+        if (lt is IArrayTypeSymbol || rt is IArrayTypeSymbol)
+            return Unsupported(b, "binary operations on array references");
         bool leftString = lt?.SpecialType == SpecialType.System_String;
         bool rightString = rt?.SpecialType == SpecialType.System_String;
         if (b.IsKind(SyntaxKind.AddExpression) && (leftString || rightString))
@@ -426,8 +434,8 @@ sealed partial class CppEmitter
         // Indexing a compile-time string: a UTF-16 literal has exactly C#'s char semantics.
         if (_model.GetConstantValue(ea.Expression).Value is string table && ea.ArgumentList.Arguments.Count == 1)
             return $"{Utf16Literal(table)}[{Expr(ea.ArgumentList.Arguments[0].Expression)}]";
-        if (TypeOf(ea.Expression) is not IPointerTypeSymbol)
-            return Unsupported(ea, $"indexing a '{TypeOf(ea.Expression)?.ToDisplayString()}'", "only pointers and fixed buffers can be indexed");
+        if (TypeOf(ea.Expression) is not IPointerTypeSymbol && !(_config.IsUser && TypeOf(ea.Expression) is IArrayTypeSymbol))
+            return Unsupported(ea, $"indexing a '{TypeOf(ea.Expression)?.ToDisplayString()}'", "use an array in user mode, a pointer or a fixed buffer");
         if (ea.ArgumentList.Arguments.Count != 1)
             return Unsupported(ea, "multi-dimensional indexing");
         return $"{Expr(ea.Expression)}[{Expr(ea.ArgumentList.Arguments[0].Expression)}]";

@@ -1,55 +1,54 @@
 // wc [FILE…] — lines, words and bytes of files or stdin.
-using Nekotia;
 using Nekotia.User;
 
 namespace WcProgram;
 
-public static unsafe class Program
+public static class Program
 {
     static ulong _lines, _words, _bytes;
 
-    public static int Main(int argc, byte** argv)
+    public static int Main(string[] args)
     {
-        byte* buffer = (byte*)Memory.Alloc(4096);
-        if (argc < 2)
+        if (args.Length == 0)
         {
-            Count(0, buffer);
+            Count(0);
             Report(_lines, _words, _bytes, null);
             return 0;
         }
         ulong tl = 0, tw = 0, tb = 0;
         int status = 0;
-        for (int i = 1; i < argc; i++)
+        foreach (string path in args)
         {
-            long fd = File.Open(argv[i], File.Read);
+            int fd = File.Open(path, File.Read);
             if (fd < 0)
             {
-                status = Tool.Fail("wc", argv[i], fd);
+                status = Tool.Fail("wc", path, fd);
                 continue;
             }
             _lines = _words = _bytes = 0;
-            Count((int)fd, buffer);
-            File.Close((int)fd);
-            Report(_lines, _words, _bytes, argv[i]);
+            Count(fd);
+            File.Close(fd);
+            Report(_lines, _words, _bytes, path);
             tl += _lines;
             tw += _words;
             tb += _bytes;
         }
-        if (argc > 2)
-            Report(tl, tw, tb, Str.Bytes("total"));
+        if (args.Length > 1)
+            Report(tl, tw, tb, "total");
         return status;
     }
 
-    static void Count(int fd, byte* buffer)
+    static void Count(int fd)
     {
+        byte[] buffer = new byte[4096];
         bool inWord = false;
         while (true)
         {
-            long n = File.ReadBytes(fd, buffer, 4096);
+            long n = File.ReadBytes(fd, buffer);
             if (n <= 0)
                 return;
             _bytes += (ulong)n;
-            for (long i = 0; i < n; i++)
+            for (int i = 0; i < n; i++)
             {
                 byte c = buffer[i];
                 if (c == '\n')
@@ -72,7 +71,7 @@ public static unsafe class Program
         Console.WriteDec(v);
     }
 
-    static void Report(ulong lines, ulong words, ulong bytes, byte* name)
+    static void Report(ulong lines, ulong words, ulong bytes, string name)
     {
         Column(lines);
         Column(words);

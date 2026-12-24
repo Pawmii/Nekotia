@@ -53,7 +53,8 @@ struct Thread {
     volatile bool kill_pending; // the thread must end before it returns to ring 3 (kill, exit of a sibling)
     bool interrupted;           // its interruptible wait was cancelled by interrupt()
     sync::Semaphore* volatile waiting_sem;  // semaphore of an interruptible wait in progress
-    Thread* next;         // run queue / wait queue link
+    Thread* next;         // sleep or synchronisation wait queue
+    Thread* ready_next;   // a timed-out thread can still be on a semaphore until it runs
     Thread* all_next;     // list of every thread
     exc::State exc;       // C# try/catch frames and scope guards of this thread
     Priority base_priority;   // `priority` may be raised above it while it holds a mutex others wait for

@@ -15,7 +15,7 @@ public unsafe struct NetInfo
 }
 
 /// <summary>
-/// Ethernet interfaces (runtime/src/core/netif.cpp; driver: virtio-net). The protocol stack on top of them is
+/// Ethernet interfaces (runtime/src/core/netif.cpp; virtio-net or Realtek). The protocol stack on top of them is
 /// C# — kernel/Net/.
 /// </summary>
 public static unsafe class NetDevice
@@ -24,6 +24,9 @@ public static unsafe class NetDevice
 
     [Native("::neko::net::count")]
     public static extern uint Count();
+
+    [Native("::neko::net::link_up")]
+    public static extern bool LinkUp(uint index);
 
     [Native("::neko::net::info")]
     public static extern bool GetInfo(uint index, out NetInfo info);

@@ -81,6 +81,8 @@ public static unsafe class SelfTest
         Threads();
         PriorityInheritance();
         PciBus();
+        if (Kernel.IntegrationTests && !Kernel.Info->Hosted)
+            Check(DriverManager.SelfTest(), "signed drivers: tampering, wrong slot, unload, reload and ioctl");
         FileSystem();
         Disks();
         SoundOutput();
@@ -512,6 +514,14 @@ public static unsafe class SelfTest
     static Semaphore _ping;
     static Semaphore _pong;
     static Semaphore _late;
+    static Semaphore _sharedWait;
+
+    static void SecondWaiter(ulong unused)
+    {
+        Thread.Sleep(10);
+        _sharedWait.WaitFor(500, false);
+        _done.Signal();
+    }
 
     static void SignalLater(ulong unused)
     {
@@ -652,6 +662,13 @@ public static unsafe class SelfTest
             waited = Time.UptimeMs() - start;
             Check(r == 1 && waited < 500, "threads: a timed wait ends early when signalled");
             Check(timed.WaitFor(0, false) == 0, "threads: a zero timeout only looks");
+            // The timer puts the first waiter back on the run queue before it leaves the semaphore.
+            // Its successor must remain reachable. Bound both waits even on a broken scheduler.
+            Thread.Start("selftest-second", &SecondWaiter, 0);
+            r = _sharedWait.WaitFor(60, false);
+            _sharedWait.Signal();
+            _done.Wait();
+            Check(r == 0 && !_sharedWait.TryWait(), "threads: timing out the first waiter preserves the next one");
         }
 
         if (!Kernel.Info->Hosted) {           // no timer interrupt in host mode
@@ -1154,15 +1171,24 @@ public static unsafe class SelfTest
     /// Under QEMU's user network (`make test` and `make run` attach one): DHCP, ARP, ping, UDP over loopback.
     static void Networking()
     {
-        if (!Stack.Up)
+        if (!Stack.Up) {
+            if (Kernel.IntegrationTests)
+                Check(false, "net: expected a network interface");
             return;
-        Check(Stack.Configured && Stack.Address == 0x0A00020F && Stack.Gateway == 0x0A000202, "net: DHCP gave 10.0.2.15 via 10.0.2.2");
-        byte* mac = stackalloc byte[6];
-        Check(Arp.Resolve(Stack.Gateway, mac), "net: ARP resolves the gateway");
+        }
         byte ttl = 0;
         int bytes = 0;
-        Icmp.SendEcho(Stack.Gateway, 7001, 32);
-        Check(Icmp.WaitReply(7001, 1000, out ttl, out bytes) && bytes == 40, "net: the gateway answers ping");
+        // Only the integration harness promises a particular lease and a pingable gateway.
+        if (Kernel.IntegrationTests) {
+            Check(Stack.Configured && Stack.Address == 0x0A00020F && Stack.Gateway == 0x0A000202, "net: DHCP gave 10.0.2.15 via 10.0.2.2");
+            byte* resolv = stackalloc byte[64];
+            Check(Stack.Dns == 0x0A000203 && Get("/etc/resolv.conf", resolv, 64) > 0 &&
+                Str.StartsWith(resolv, "nameserver 10.0.2.3\n"), "net: kernel and musl use the DHCP DNS server");
+            byte* mac = stackalloc byte[6];
+            Check(Arp.Resolve(Stack.Gateway, mac), "net: ARP resolves the gateway");
+            Icmp.SendEcho(Stack.Gateway, 7001, 32);
+            Check(Icmp.WaitReply(7001, 1000, out ttl, out bytes) && bytes == 40, "net: the gateway answers ping");
+        }
         Icmp.SendEcho(0x7F000001, 7002, 1000);
         Check(Icmp.WaitReply(7002, 1000, out ttl, out bytes) && bytes == 1008, "net: ping over loopback (127.0.0.1)");
 

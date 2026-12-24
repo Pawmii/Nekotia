@@ -3,8 +3,10 @@
   "name": "Nekotia",
   "sources": [
     "sdk/Nekotia.Sdk",
-    "kernel"
+    "kernel",
+    "drivers/platform"
   ],
+  "driverNamespace": "Nekotia.OS.Drivers",
   "output": "build/gen",
   "lineDirectives": true,
   "defines": ["NEKOTIA"]

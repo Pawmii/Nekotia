@@ -15,6 +15,7 @@
 //   usertest sigterm                 waits for SIGTERM with a handler, then exits 5
 //   usertest sigspin                 computes for a while (integers and doubles) while signals rain on it; 0 = intact
 using Nekotia;
+using Nekotia.Gui;
 using Nekotia.User;
 
 namespace UserTest;
@@ -136,6 +137,7 @@ public static unsafe class Program
         SystemCalls();
         BadPointers();
         HeapAndFpu();
+        Arrays();
         Children();
         Threads();
         Files();
@@ -147,6 +149,7 @@ public static unsafe class Program
         Signals();
         Ipc();
         Devices();
+        WindowInput();
 
         if (_verbose || _failed > 0)
             Console.WriteLine($"usertest: {_passed} passed, {_failed} failed");
@@ -242,14 +245,68 @@ public static unsafe class Program
 
     static long ReadAll(byte* path, byte* buffer, ulong capacity)
     {
-        long fd = File.Open(path, File.Read);
+        int fd = File.Open(path, File.Read);
         if (fd < 0)
             return fd;
-        long n = File.ReadBytes((int)fd, buffer, capacity - 1);
-        File.Close((int)fd);
+        long n = File.ReadBytes(fd, buffer, capacity - 1);
+        File.Close(fd);
         if (n >= 0)
             buffer[n] = 0;
         return n;
+    }
+
+    static void Fill(byte[] data)
+    {
+        for (int i = 0; i < data.Length; i++)
+            data[i] = (byte)(i + 1);
+    }
+
+    static bool RejectIndex(long index)
+    {
+        try {
+            byte[] bytes = new byte[4];
+            bytes[index] = 1;
+            return false;
+        } catch (System.IndexOutOfRangeException) {
+            return true;
+        }
+    }
+
+    static bool RejectLength(long length)
+    {
+        try {
+            byte[] bytes = new byte[length];
+            return false;
+        } catch (System.OverflowException) {
+            return true;
+        }
+    }
+
+    static void Arrays()
+    {
+        byte[] bytes = new byte[4];
+        bool zero = bytes[3] == 0;
+        Fill(bytes);
+        int sum = 0;
+        foreach (byte b in bytes)
+            sum += b;
+        Check(zero && sum == 10, "arrays: zeroed storage, borrowed parameters and foreach");
+        ulong before = Memory.UsedBytes();
+        {
+            byte[] empty = new byte[0];
+            Check(empty.Length == 0 && RejectLength(-1) && RejectLength(1L << 32),
+                  "arrays: empty array and invalid lengths");
+        }
+        Check(Memory.UsedBytes() == before, "arrays: block exit frees storage");
+        Check(RejectIndex(-1) && RejectIndex(4) && RejectIndex(1L << 32) && Memory.UsedBytes() == before,
+              "arrays: bounds checks and cleanup during exception unwinding");
+        Check(File.ReadBytes(0, bytes, 2, 3) == Process.ErrBadArgument &&
+              File.WriteAll(1, bytes, -1, 1) == Process.ErrBadArgument &&
+              File.WriteBytes(1, bytes, 0, -1) == Process.ErrBadArgument &&
+              File.WriteAll(1, bytes, long.MaxValue) == Process.ErrBadArgument,
+              "arrays: invalid I/O ranges rejected before the syscall");
+        Check(Tool.ParseNumber(" 42 ", -1, 42) == 42 && Tool.ParseNumber("43", -1, 42) == -1 &&
+              Tool.ParseNumber("9223372036854775808", -1) == -1, "decimal parsing checks its limit before multiplying");
     }
 
     static void Files()
@@ -257,46 +314,50 @@ public static unsafe class Program
         byte* buf = stackalloc byte[256];
         FileStat st = default;
         Check(File.CreateDirectory("/tmp/usertest") == 0 || File.IsDirectory(Str.Bytes("/tmp/usertest")), "mkdir /tmp/usertest");
-        long fd = File.Open("/tmp/usertest/f", File.Read | File.Write | File.Create | File.Truncate);
+        int fd = File.Open("/tmp/usertest/f", File.Read | File.Write | File.Create | File.Truncate);
         Check(fd >= 3, "open: a new file gets the lowest free fd above 0–2");
-        Check(File.WriteBytes((int)fd, Str.Bytes("nekotia"), 7) == 7 && File.Seek((int)fd, 0, File.SeekSet) == 0
-              && File.ReadBytes((int)fd, buf, 16) == 7 && buf[0] == 'n' && buf[6] == 'a', "write, seek, read back");
-        Check(File.Stat((int)fd, out st) == 0 && st.Size == 7 && st.Type == (byte)NodeType.File, "fstat");
-        long copy = File.Duplicate((int)fd);
-        Check(copy > fd && File.Seek((int)copy, 2, File.SeekSet) == 2 && File.Seek((int)fd, 0, File.SeekCurrent) == 2,
+        int redirected = File.Redirect(fd, fd);
+        int missing = File.Open("/tmp/usertest/missing", File.Read);
+        Check(redirected == fd && missing == Process.ErrNotFound && File.Duplicate(missing) == Process.ErrBadFd &&
+              File.Redirect(fd, -1) == Process.ErrBadFd, "descriptor results preserve target fds and negative errors");
+        Check(File.WriteBytes(fd, Str.Bytes("nekotia"), 7) == 7 && File.Seek(fd, 0, File.SeekSet) == 0
+              && File.ReadBytes(fd, buf, 16) == 7 && buf[0] == 'n' && buf[6] == 'a', "write, seek, read back");
+        Check(File.Stat(fd, out st) == 0 && st.Size == 7 && st.Type == (byte)NodeType.File, "fstat");
+        int copy = File.Duplicate(fd);
+        Check(copy > fd && File.Seek(copy, 2, File.SeekSet) == 2 && File.Seek(fd, 0, File.SeekCurrent) == 2,
               "dup shares the file offset");
-        Check(File.Close((int)copy) == 0 && File.Close((int)copy) == Process.ErrBadFd, "close; closing twice fails");
-        File.Close((int)fd);
+        Check(File.Close(copy) == 0 && File.Close(copy) == Process.ErrBadFd, "close; closing twice fails");
+        File.Close(fd);
         Check(File.ReadBytes(17, buf, 4) == Process.ErrBadFd && File.ReadBytes(999, buf, 4) == Process.ErrBadFd, "bad fds are refused");
         Check(Process.Syscall(16, KernelAddress, File.Read) == Process.ErrBadAddress, "open() refuses a kernel string");
         Check(Process.Syscall(19, (ulong)Str.Bytes("/tmp"), KernelAddress) == Process.ErrBadAddress, "stat() refuses a kernel buffer");
 
         // A child inherits stdout: redirect it into a file around spawn.
-        long outFd = File.Open("/tmp/usertest/out", File.Write | File.Create | File.Truncate);
-        long saved = File.Duplicate(1);
-        File.Redirect((int)outFd, 1);
-        File.Close((int)outFd);
+        int outFd = File.Open("/tmp/usertest/out", File.Write | File.Create | File.Truncate);
+        int saved = File.Duplicate(1);
+        File.Redirect(outFd, 1);
+        File.Close(outFd);
         long child = Process.Start("echo", "inherited stdout");
-        File.Redirect((int)saved, 1);
-        File.Close((int)saved);
+        File.Redirect(saved, 1);
+        File.Close(saved);
         Check(child > 0 && Process.Wait((uint)child) == 0 && ReadAll(Str.Bytes("/tmp/usertest/out"), buf, 256) == 17
               && Str.StartsWith(buf, "inherited stdout"), "a child writes to the stdout it inherited (redirection)");
 
         Check(File.ChangeDirectory("/tmp/usertest") == 0 && File.Exists(Str.Bytes("f")), "chdir + relative path");
         outFd = File.Open("cwd.txt", File.Write | File.Create | File.Truncate);
         saved = File.Duplicate(1);
-        File.Redirect((int)outFd, 1);
-        File.Close((int)outFd);
+        File.Redirect(outFd, 1);
+        File.Close(outFd);
         child = Process.Start("usertest", "cwd");
-        File.Redirect((int)saved, 1);
-        File.Close((int)saved);
+        File.Redirect(saved, 1);
+        File.Close(saved);
         Check(child > 0 && Process.Wait((uint)child) == 0 && ReadAll(Str.Bytes("cwd.txt"), buf, 256) > 0
               && Str.Equals(buf, "/tmp/usertest"), "a child starts in its parent's working directory");
 
         int opened = 0;
-        long last = 0;
-        long* fds = stackalloc long[72];
-        for (int i = 0; i < 72; i++)
+        int last = 0;
+        int[] fds = new int[72];
+        for (int i = 0; i < fds.Length; i++)
         {
             fds[i] = File.Open("f", File.Read);
             if (fds[i] >= 0)
@@ -305,18 +366,18 @@ public static unsafe class Program
                 last = fds[i];
         }
         Check(opened == 61 && last == Process.ErrTooManyFiles, "64 file descriptors per process, then ErrTooManyFiles");
-        for (int i = 0; i < 72; i++)
+        foreach (int openedFd in fds)
         {
-            if (fds[i] >= 0)
-                File.Close((int)fds[i]);
+            if (openedFd >= 0)
+                File.Close(openedFd);
         }
 
-        long dir = File.Open(".", File.Read);
+        int dir = File.Open(".", File.Read);
         DirEntry e = default;
         uint entries = 0;
-        for (uint i = 0; File.ReadDirectory((int)dir, i, out e) == 1; i++)
+        for (uint i = 0; File.ReadDirectory(dir, i, out e) == 1; i++)
             entries++;
-        File.Close((int)dir);
+        File.Close(dir);
         Check(entries == 3, "readdir lists f, out, cwd.txt");
         Check(File.Delete("f") == 0 && File.Delete("out") == 0 && File.Delete("cwd.txt") == 0 && File.ChangeDirectory("/") == 0
               && File.Delete("/tmp/usertest") == 0, "remove files and the directory");
@@ -348,11 +409,11 @@ public static unsafe class Program
         Check(File.WriteBytes(w, Str.Bytes("hey"), 3) == 3 && File.ReadBytes(r, buf, 16) == 3 && buf[2] == 'y', "write → read");
 
         // A child's stdout into the pipe.
-        long saved = File.Duplicate(1);
+        int saved = File.Duplicate(1);
         File.Redirect(w, 1);
         long child = Process.Start("echo", "through a pipe");
-        File.Redirect((int)saved, 1);
-        File.Close((int)saved);
+        File.Redirect(saved, 1);
+        File.Close(saved);
         File.Close(w);   // the child holds the only write end now
         long got = 0;
         while (true)
@@ -393,8 +454,8 @@ public static unsafe class Program
         saved = File.Duplicate(1);
         File.Redirect(w, 1);
         child = Process.Start("usertest", "flood");
-        File.Redirect((int)saved, 1);
-        File.Close((int)saved);
+        File.Redirect(saved, 1);
+        File.Close(saved);
         File.Close(w);
         Check(child > 0 && Process.Wait((uint)child) == Process.ExitBrokenPipe, "writing to a pipe without readers ends the writer (141)");
     }
@@ -405,49 +466,119 @@ public static unsafe class Program
     {
         byte* buf = stackalloc byte[64];
         // shared memory as a file and as memory
-        long shm = SharedMemory.Create(5000);
+        int shm = SharedMemory.Create(5000);
         FileStat st = default;
-        Check(shm >= 3 && File.Stat((int)shm, out st) == 0 && st.Size == 8192, "shm_create: a zeroed object of whole pages");
-        File.WriteBytes((int)shm, Str.Bytes("neko"), 4);
-        long at = Device.Map((int)shm, 8192, Device.MapWrite);
+        Check(shm >= 3 && File.Stat(shm, out st) == 0 && st.Size == 8192, "shm_create: a zeroed object of whole pages");
+        File.WriteBytes(shm, Str.Bytes("neko"), 4);
+        long at = Device.Map(shm, 8192, Device.MapWrite);
         byte* m = (byte*)at;
         Check(at > 0 && m[0] == 'n' && m[3] == 'o' && m[4] == 0 && m[8191] == 0, "mmap of shared memory sees what write() put there");
         m[4100] = 42;
-        File.Seek((int)shm, 4100, File.SeekSet);
-        Check(File.ReadBytes((int)shm, buf, 1) == 1 && buf[0] == 42, "…and read() sees what the mapping wrote");
+        File.Seek(shm, 4100, File.SeekSet);
+        Check(File.ReadBytes(shm, buf, 1) == 1 && buf[0] == 42, "…and read() sees what the mapping wrote");
         Check(Memory.ProtectPages(m, 4096, Memory.ReadOnly) < 0, "shared pages keep the rights they were mapped with (protect refused)");
         Check(Device.Map(0, 4096, 0) < 0, "mmap of something that is not mappable fails");
 
         // channels: a child gets the shared memory through a message and writes into it
-        long listener = Channel.Listen("usertest-ipc");
+        int listener = Channel.Listen("usertest-ipc");
         Check(listener >= 0 && Channel.Listen("usertest-ipc") == Process.ErrExists, "ipc_listen: a name has one owner");
         Check(Channel.Connect("usertest-nobody") == Process.ErrNotFound, "ipc_connect to a name nobody listens on fails");
         PollFd p = default;
-        p.Fd = (int)listener;
+        p.Fd = listener;
         p.Events = Poll.In;
         Check(Poll.Wait(&p, 1, 0) == 0 && p.Ready == 0, "poll: a listener without connections is not ready");
         long child = Process.Start("usertest", "ipcchild");
         p.Ready = 0;
         Check(Poll.Wait(&p, 1, 3000) == 1 && (p.Ready & Poll.In) != 0, "poll: wakes when a connection arrives");
-        long conn = Channel.Accept((int)listener);
+        int conn = Channel.Accept(listener);
         Check(conn >= 0, "ipc_accept gives the server end");
-        Check(Channel.Send((int)conn, Str.Bytes("map this"), 8, (int)shm) == 8, "ipc_send with an fd attached");
-        p.Fd = (int)conn;
+        Check(Channel.Send(conn, Str.Bytes("map this"), 8, shm) == 8, "ipc_send with an fd attached");
+        p.Fd = conn;
         p.Ready = 0;
         int fdOut = -1;
-        long n = Poll.Wait(&p, 1, 3000) == 1 ? Channel.Receive((int)conn, buf, 64, &fdOut) : -1;
+        long n = Poll.Wait(&p, 1, 3000) == 1 ? Channel.Receive(conn, buf, 64, &fdOut) : -1;
         Check(n == 4 && buf[0] == 'd' && fdOut == -1, "the reply arrives as one message, without a file");
         Check(m[0] == 'p' && m[1] == 'o' && m[2] == 'n' && m[3] == 'g', "the child wrote into the same pages (shared across address spaces)");
         Check(child > 0 && Process.Wait((uint)child) == 0, "the child exits cleanly");
         p.Ready = 0;
-        Check(Poll.Wait(&p, 1, 1000) == 1 && (p.Ready & Poll.Hup) != 0 && Channel.Receive((int)conn, buf, 64, &fdOut) == 0,
+        Check(Poll.Wait(&p, 1, 1000) == 1 && (p.Ready & Poll.Hup) != 0 && Channel.Receive(conn, buf, 64, &fdOut) == 0,
               "after the peer exits: poll says hang-up, receive says end");
-        Check(Channel.Send((int)conn, buf, 1, -1) == Process.ErrBrokenPipe, "sending to a gone peer fails (without killing the sender)");
+        Check(Channel.Send(conn, buf, 1, -1) == Process.ErrBrokenPipe, "sending to a gone peer fails (without killing the sender)");
         Check(Device.Unmap(m) == 0 && Device.Unmap(m) < 0, "munmap removes the mapping once");
-        File.Close((int)conn);
-        File.Close((int)listener);
-        File.Close((int)shm);
+        File.Close(conn);
+        File.Close(listener);
+        File.Close(shm);
         Check(Channel.Connect("usertest-ipc") == Process.ErrNotFound, "closing the listener frees the name");
+    }
+
+    // Exercise the real display channel without a framebuffer. A slow reader leaves the channel
+    // full just as it presents a buffer and the user clicks, releases the button and closes it.
+    static void WindowInput()
+    {
+        if (!WindowServer.Start(640, 480))
+            return; // usertest launched from a running desktop
+        int fd = Channel.Connect(Protocol.ServiceName);
+        int shm = SharedMemory.Create(4096);
+        Message m = default;
+        m.Type = Protocol.CreateWindow;
+        m.Window = 1;
+        m.Width = m.Height = 8;
+        m.Flags = Protocol.FlagDoubleBuffered;
+        Channel.Send(fd, &m, (ulong)sizeof(Message), shm);
+        File.Close(shm);
+        PollFd* fds = stackalloc PollFd[WindowServer.MaxClients + 1];
+        Pump(fds); // accept
+        Pump(fds); // create
+        ServerEvent e = default;
+        if (!WindowServer.NextEvent(out e) || e.Type != ServerEvent.WindowNew) {
+            Check(false, "display: create a test window");
+            return;
+        }
+        for (int i = 0; i < 256; i++)
+            WindowServer.SendPointer(e.Window, Protocol.PointerMove, i, 0, 0, 0, 0);
+        WindowServer.SendPointer(e.Window, Protocol.PointerButton, 4, 4, 0, 1, 0);
+        WindowServer.SendPointer(e.Window, Protocol.PointerButton, 4, 4, 0, 0, 0);
+        WindowServer.SendClose(e.Window);
+        // More than a local queue's worth of lower priority events should not evict the click or Close.
+        for (int i = 0; i < 160; i++)
+            WindowServer.SendPointer(e.Window, Protocol.PointerWheel, 4, 4, 0, 1, 0);
+        m.Type = Protocol.Damage;
+        Channel.Send(fd, &m, (ulong)sizeof(Message), -1);
+        Pump(fds);
+        PollFd p = default;
+        p.Fd = fd;
+        p.Events = Poll.In;
+        bool pressed = false, clicked = false, close = false, release = false;
+        for (int pass = 0; pass < 4; pass++) {
+            while (Poll.Wait(&p, 1, 0) > 0 && Channel.Receive(fd, &m, (ulong)sizeof(Message), null) > 0) {
+                if (m.Type == Protocol.Pointer && m.Code == Protocol.PointerButton) {
+                    if (m.Value == 1)
+                        pressed = true;
+                    else if (pressed)
+                        clicked = true;
+                }
+                if (m.Type == Protocol.Close)
+                    close = clicked;
+                if (m.Type == Protocol.Release && m.Value == 1)
+                    release = true;
+            }
+            if (!Pump(fds))
+                break;
+        }
+        Check(close && release, "display: button pair, close and buffer release survive a full channel");
+        File.Close(fd);
+        Pump(fds);
+        WindowServer.Release(e.Window);
+        File.Close(WindowServer.ListenFd);
+    }
+
+    static bool Pump(PollFd* fds)
+    {
+        int count = WindowServer.FillPoll(fds, 0);
+        if (Poll.Wait(fds, (uint)count, 0) <= 0)
+            return false;
+        WindowServer.Dispatch(fds, count);
+        return true;
     }
 
     // ---------------------------------------------------------------- signals
@@ -556,12 +687,12 @@ public static unsafe class Program
 
     static int IpcChild()
     {
-        long fd = Channel.Connect("usertest-ipc");
+        int fd = Channel.Connect("usertest-ipc");
         if (fd < 0)
             return 1;
         byte* buf = stackalloc byte[64];
         int shm = -1;
-        if (Channel.Receive((int)fd, buf, 64, &shm) != 8 || shm < 0)
+        if (Channel.Receive(fd, buf, 64, &shm) != 8 || shm < 0)
             return 2;
         long at = Device.Map(shm, 4096, Device.MapWrite);
         if (at < 0)
@@ -571,49 +702,55 @@ public static unsafe class Program
         m[1] = (byte)'o';
         m[2] = (byte)'n';
         m[3] = (byte)'g';
-        Channel.Send((int)fd, Str.Bytes("done"), 4, -1);
+        Channel.Send(fd, Str.Bytes("done"), 4, -1);
         return 0;
     }
 
     static void Devices()
     {
-        long fb = File.Open("/dev/fb0", File.Read);
+        int driver = File.Open("/dev/drivers/platform", File.Read);
+        Check(driver >= 0 && Device.DriverControl(driver, 0xd000) == 1 &&
+              Device.DriverControl(driver, 0xffff) == Process.ErrNotSupported,
+              "signed .drv driver receives ring-3 ioctl and rejects unknown requests");
+        if (driver >= 0)
+            File.Close(driver);
+        int fb = File.Open("/dev/fb0", File.Read);
         if (fb < 0)
             return;   // no framebuffer (host mode, serial-only machines)
         byte* info = stackalloc byte[64];
-        Check(Device.Control((int)fb, 0x4401, info) == 0 && *(uint*)info > 0 && *(uint*)(info + 12) == 32,
+        Check(Device.Control(fb, 0x4401, info) == 0 && *(uint*)info > 0 && *(uint*)(info + 12) == 32,
               "ioctl(/dev/fb0, INFO): size and 32 bpp");
-        Check(Device.Control((int)fb, 0x4402, info) == Process.ErrAccess, "presenting needs the display opened for writing");
-        Check(Device.Control((int)fb, 0x7777, info) == Process.ErrNotSupported, "unknown ioctl requests are refused");
-        File.Close((int)fb);
-        long input = File.Open("/dev/input", File.Read);
+        Check(Device.Control(fb, 0x4402, info) == Process.ErrAccess, "presenting needs the display opened for writing");
+        Check(Device.Control(fb, 0x7777, info) == Process.ErrNotSupported, "unknown ioctl requests are refused");
+        File.Close(fb);
+        int input = File.Open("/dev/input", File.Read);
         Check(input >= 0 && File.Open("/dev/input", File.Read) == Process.ErrBusy, "/dev/input has one reader at a time");
-        File.Close((int)input);
+        File.Close(input);
         AudioDevice();
     }
 
     static void AudioDevice()
     {
-        long fd = Audio.Open();
+        int fd = Audio.Open();
         if (fd < 0)
             return;   // no sound device
-        long old = Audio.Volume((int)fd);
-        Check(Audio.SetVolume((int)fd, 30) == 0 && Audio.Volume((int)fd) == 30 && Audio.SetVolume((int)fd, 101) == Process.ErrBadArgument,
+        long old = Audio.Volume(fd);
+        Check(Audio.SetVolume(fd, 30) == 0 && Audio.Volume(fd) == 30 && Audio.SetVolume(fd, 101) == Process.ErrBadArgument,
               "audio: master volume set and read back, out of range refused");
-        Audio.SetVolume((int)fd, (uint)old);
-        Check(Device.Control((int)fd, 0x4103, null) == 48000, "audio: 48 kHz");
+        Audio.SetVolume(fd, (uint)old);
+        Check(Device.Control(fd, 0x4103, null) == 48000, "audio: 48 kHz");
         int frames = 4800;   // 0.1 s of a quiet 440 Hz square
         short* pcm = (short*)Memory.Alloc((ulong)frames * 4);
         for (int i = 0; i < frames; i++)
             pcm[i * 2] = pcm[i * 2 + 1] = (short)((i / 54) % 2 == 0 ? 600 : -600);
         ulong start = Time.UptimeMs();
-        long put = File.WriteBytes((int)fd, pcm, (ulong)frames * 4);
-        long drained = Audio.Drain((int)fd);
+        long put = File.WriteBytes(fd, pcm, (ulong)frames * 4);
+        long drained = Audio.Drain(fd);
         ulong took = Time.UptimeMs() - start;
-        Check(put == frames * 4 && drained == 0 && Audio.Queued((int)fd) == 0 && took >= 80,
+        Check(put == frames * 4 && drained == 0 && Audio.Queued(fd) == 0 && took >= 80,
               "audio: 0.1 s of PCM queued, mixed and played (drain waits for it)");
         Memory.Free(pcm);
-        File.Close((int)fd);
+        File.Close(fd);
     }
 
     // ---------------------------------------------------------------- futex and pages
@@ -649,11 +786,11 @@ public static unsafe class Program
         }
         ulong touched = MemoryKib();
         Check(zero && touched - before >= 32 * 1024 && touched - before < 33 * 1024, "demand paging: pages appear zeroed when first touched");
-        long fd = File.Open("/proc/version", File.Read);
+        int fd = File.Open("/proc/version", File.Read);
         byte* fresh = (byte*)Memory.MapPages(1 << 20);
-        Check(fd >= 0 && File.ReadBytes((int)fd, fresh + 512 * 1024, 64) > 0 && fresh[512 * 1024] == 'N',
+        Check(fd >= 0 && File.ReadBytes(fd, fresh + 512 * 1024, 64) > 0 && fresh[512 * 1024] == 'N',
               "demand paging: the kernel can read() into pages nobody touched yet");
-        File.Close((int)fd);
+        File.Close(fd);
         Memory.UnmapPages(fresh, 1 << 20);
         Memory.UnmapPages(big, 32 * 1024 * 1024);
         Check(MemoryKib() - before < 64, "demand paging: unmap gives the touched pages back");
@@ -735,17 +872,17 @@ public static unsafe class Program
         Thread.Join(t);
         Check(_threadResult == 1, "try/catch in a second thread (its own TLS)");
         // Its "Unhandled exception" report goes to /dev/null: the boot self test is quiet.
-        long quiet = File.Open("/dev/null", File.Write);
-        long savedOut = File.Duplicate(1);
-        long savedErr = File.Duplicate(2);
-        File.Redirect((int)quiet, 1);
-        File.Redirect((int)quiet, 2);
+        int quiet = File.Open("/dev/null", File.Write);
+        int savedOut = File.Duplicate(1);
+        int savedErr = File.Duplicate(2);
+        File.Redirect(quiet, 1);
+        File.Redirect(quiet, 2);
         long child = Process.Start("usertest", "uncaught");
-        File.Redirect((int)savedOut, 1);
-        File.Redirect((int)savedErr, 2);
-        File.Close((int)quiet);
-        File.Close((int)savedOut);
-        File.Close((int)savedErr);
+        File.Redirect(savedOut, 1);
+        File.Redirect(savedErr, 2);
+        File.Close(quiet);
+        File.Close(savedOut);
+        File.Close(savedErr);
         Check(Process.Wait((uint)child) == 134, "an uncaught exception ends the program with 134");
     }
 
@@ -755,20 +892,20 @@ public static unsafe class Program
 
     static void EchoServer(ulong unused)
     {
-        long fd = Net.Accept(_listener, null);
+        int fd = Net.Accept(_listener, null);
         if (fd < 0)
             return;
         byte* buf = stackalloc byte[512];
         while (true)
         {
-            long n = File.ReadBytes((int)fd, buf, 512);
+            long n = File.ReadBytes(fd, buf, 512);
             if (n <= 0)
                 break;
             for (long i = 0; i < n; i++)
                 if (buf[i] >= 'a' && buf[i] <= 'z') buf[i] -= 32;
-            Net.WriteAll((int)fd, buf, n);
+            Net.WriteAll(fd, buf, n);
         }
-        File.Close((int)fd);
+        File.Close(fd);
     }
 
     static void Sockets()
@@ -780,28 +917,28 @@ public static unsafe class Program
         Check(Net.Resolve("localhost", out ip) == 0 && ip == 0x7F000001 && Net.Resolve("10.1.2.3", out ip) == 0 && ip == 0x0A010203,
               "resolve: localhost and dotted addresses");
 
-        long a = Net.UdpOpen(0);
-        long b = Net.UdpOpen(6000);
+        int a = Net.UdpOpen(0);
+        int b = Net.UdpOpen(6000);
         Check(a >= 3 && b > a, "udp_open gives socket fds");
         byte* buf = stackalloc byte[64];
         uint* from = stackalloc uint[2];
-        Check(Net.SendTo((int)a, 0x7F000001, 6000, Str.Bytes("ring3 udp"), 9) == 9
-              && Net.ReceiveFrom((int)b, buf, 64, from, 1000) == 9 && buf[0] == 'r' && from[0] == 0x7F000001,
+        Check(Net.SendTo(a, 0x7F000001, 6000, Str.Bytes("ring3 udp"), 9) == 9
+              && Net.ReceiveFrom(b, buf, 64, from, 1000) == 9 && buf[0] == 'r' && from[0] == 0x7F000001,
               "UDP between two sockets of a program");
-        Check(Net.ReceiveFrom((int)b, buf, 64, from, 30) == 0, "recvfrom times out");
-        File.Close((int)a);
-        File.Close((int)b);
+        Check(Net.ReceiveFrom(b, buf, 64, from, 30) == 0, "recvfrom times out");
+        File.Close(a);
+        File.Close(b);
 
-        long listener = Net.Listen(6001);
-        _listener = (int)listener;
+        int listener = Net.Listen(6001);
+        _listener = listener;
         ulong t = Thread.Start(&EchoServer);
-        long c = Net.Connect(0x7F000001, 6001);
+        int c = Net.Connect(0x7F000001, 6001);
         Check(listener >= 0 && c >= 0, "listen + connect from ring 3");
-        Check(Net.WriteAll((int)c, "hello, tcp") && Net.Shutdown((int)c) == 0, "write to a TCP socket, then shut down sending");
+        Check(Net.WriteAll(c, "hello, tcp") && Net.Shutdown(c) == 0, "write to a TCP socket, then shut down sending");
         long got = 0;
         while (true)
         {
-            long n = File.ReadBytes((int)c, buf + got, (ulong)(64 - got));
+            long n = File.ReadBytes(c, buf + got, (ulong)(64 - got));
             if (n <= 0)
                 break;
             got += n;
@@ -809,8 +946,8 @@ public static unsafe class Program
         buf[got] = 0;
         Thread.Join(t);
         Check(got == 10 && Str.Equals(buf, "HELLO, TCP"), "the answer arrives through read(), then end of stream");
-        File.Close((int)c);
-        File.Close((int)listener);
+        File.Close(c);
+        File.Close(listener);
         Check(Net.Connect(0x7F000001, 6002) == Process.ErrNotFound, "connect to a closed port fails");
     }
 

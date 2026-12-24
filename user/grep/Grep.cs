@@ -4,41 +4,45 @@ using Nekotia.User;
 
 namespace GrepProgram;
 
-public static unsafe class Program
+public static class Program
 {
     static bool _invert, _ignoreCase, _count;
 
-    public static int Main(int argc, byte** argv)
+    public static int Main(string[] args)
     {
-        int i = 1;
-        while (i < argc && argv[i][0] == '-' && argv[i][1] != 0)
+        int i = 0;
+        while (i < args.Length && Str.StartsWith(args[i], "-") && !Str.Equals(args[i], "-"))
         {
-            for (byte* f = argv[i] + 1; *f != 0; f++)
+            for (int j = 1; j < (int)Str.Length(args[i]); j++)
             {
-                if (*f == 'v') _invert = true;
-                else if (*f == 'i') _ignoreCase = true;
-                else if (*f == 'c') _count = true;
+                byte flag = Str.ByteAt(args[i], j);
+                if (flag == 'v') _invert = true;
+                else if (flag == 'i') _ignoreCase = true;
+                else if (flag == 'c') _count = true;
                 else return Usage();
             }
             i++;
         }
-        if (i >= argc)
+        if (i >= args.Length)
             return Usage();
-        byte* pattern = argv[i++];
+        string needle = args[i++];
+        byte[] pattern = new byte[(int)Str.Length(needle)];
+        Utf8.Copy(needle, pattern);
+        bool multiple = args.Length - i > 1;
         long matches = 0;
         int status = 0;
-        if (i >= argc)
+        if (i >= args.Length)
             matches += Search(0, pattern, null);
-        for (; i < argc; i++)
+        for (; i < args.Length; i++)
         {
-            long fd = File.Open(argv[i], File.Read);
+            int fd = File.Open(args[i], File.Read);
             if (fd < 0)
             {
-                status = Tool.Fail("grep", argv[i], fd);
+                status = Tool.Fail("grep", args[i], fd);
                 continue;
             }
-            matches += Search((int)fd, pattern, argc - i > 1 || i > 2 + (_invert || _ignoreCase || _count ? 1 : 0) ? argv[i] : null);
-            File.Close((int)fd);
+            matches += Search(fd, pattern, multiple ? args[i] : null);
+            File.Close(fd);
         }
         if (_count)
             Console.WriteLine($"{matches}");
@@ -53,29 +57,31 @@ public static unsafe class Program
 
     static byte Lower(byte c) => c >= 'A' && c <= 'Z' ? (byte)(c + 32) : c;
 
-    static bool Contains(byte* line, byte* pattern)
+    static bool Contains(byte[] line, byte[] pattern)
     {
-        if (*pattern == 0)
+        if (pattern.Length == 0)
             return true;
-        for (byte* s = line; *s != 0; s++)
-        {
-            int k = 0;
-            while (pattern[k] != 0 && s[k] != 0
-                   && (_ignoreCase ? Lower(s[k]) == Lower(pattern[k]) : s[k] == pattern[k]))
-                k++;
-            if (pattern[k] == 0)
+        for (int i = 0; i <= line.Length - pattern.Length && line[i] != 0; i++) {
+            int j = 0;
+            while (j < pattern.Length && line[i + j] != 0) {
+                byte a = line[i + j], b = pattern[j];
+                if (_ignoreCase ? Lower(a) != Lower(b) : a != b)
+                    break;
+                j++;
+            }
+            if (j == pattern.Length)
                 return true;
         }
         return false;
     }
 
-    static long Search(int fd, byte* pattern, byte* name)
+    static long Search(int fd, byte[] pattern, string name)
     {
         LineReader reader = default;
         reader.Open(fd);
-        byte* line = (byte*)Memory.Alloc(LineReader.Size);
+        byte[] line = new byte[LineReader.Size];
         long matches = 0;
-        while (reader.Next(line, LineReader.Size) >= 0)
+        while (reader.Next(line) >= 0)
         {
             if (Contains(line, pattern) == _invert)
                 continue;
@@ -89,11 +95,8 @@ public static unsafe class Program
                 Console.Write(Ansi.Reset);
                 Console.Write(":");
             }
-            Console.Write(line);
-            Console.WriteLine();
+            Console.WriteLine(line);
         }
-        Memory.Free(line);
-        reader.Close();
         return matches;
     }
 }

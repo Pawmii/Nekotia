@@ -19,6 +19,13 @@ public static unsafe class Theme
 
     public const int Radius = 6;
 
+    public static void Button(ref Canvas canvas, Rect r, string label, int state)
+    {
+        fixed (Canvas* c = &canvas) {
+            Button(c, App.UiFont, r, label, state);
+        }
+    }
+
     /// <summary>A push button; <paramref name="state"/>: 0 normal, 1 hovered, 2 pressed, 3 default (accent).</summary>
     public static void Button(Canvas* c, Font* f, Rect r, byte* label, int state)
     {

@@ -29,12 +29,13 @@ C++20, а clang собирает из него обычное freestanding-яд�
 ## Что уже умеет
 
 - **Загрузка и железо** — BIOS и UEFI через Limine, до 16 процессоров (SMP), ACPI, APIC-таймер, PCI/PCIe, MSI и MSI-X.
+- **[Драйверы](docs/DRIVERS.md)** — подписанные модули `/lib/drivers/*.drv`, загрузка и выгрузка из командной строки ядра, IOCTL из приложений.
 - **Память** — свои таблицы страниц с NX и W^X, SMEP/SMAP, buddy-аллокатор, растущая куча ядра, стеки с guard-страницами.
 - **Многозадачность** — вытесняющий планировщик с приоритетами, мьютексы и семафоры, обнаружение взаимных блокировок.
 - **Программы** — процессы в ring 3 со своими адресными пространствами и потоками, загрузчик ELF, Ctrl+C и `kill`,
   futex, TLS, исключения `try/catch`; падение программы не роняет систему.
 - **Файлы** — VFS, initrd, `/dev`, `/proc`, каналы (`a | b`), FAT32 с длинными именами на дисках virtio, SATA и NVMe, чтение ext2/3/4, кэш блоков с отложенной записью.
-- **Сеть** — virtio-net и стек TCP/IP на C#: DHCP, DNS, ping, UDP, TCP. Внутри есть веб-сервер, который открывается в
+- **Сеть** — virtio-net, RTL8139C+ и экспериментальная поддержка RTL8168H/8111H. Стек TCP/IP на C# поддерживает DHCP, DNS, ping, UDP, TCP. Внутри есть веб-сервер, который открывается в
   браузере хоста, и `fetch`, который качает страницы из интернета.
 - **USB** — контроллер xHCI, хабы, горячее подключение, клавиатура, мышь и флешки (FAT32 монтируется в `/media`).
 - **Графика** — рабочий стол `nekowm` с CPU-композитором: окна-процессы, тени, панель задач, меню запуска, терминал,
@@ -51,7 +52,7 @@ C++20, а clang собирает из него обычное freestanding-яд�
 
 ## Быстрый старт
 
-Нужны .NET SDK 10, clang/lld/llvm, xorriso, QEMU и Limine. На Arch Linux всё ставит один скрипт:
+Нужны .NET SDK 10, GNU Make 4.3+, clang/lld/llvm, OpenSSL 3 с заголовками для C, xorriso, QEMU и Limine. На Arch Linux всё ставит один скрипт:
 
 ```sh
 git clone https://github.com/Pawmii/Nekotia.git && cd Nekotia
@@ -60,20 +61,38 @@ make doctor                # проверить, всё ли на месте
 make run                   # собрать C# → C++ → ядро → ISO и запустить в QEMU
 ```
 
+При первой сборке Make создаёт пару ключей Ed25519 в `~/.config/nekotia/drivers/`.
+Закрытый ключ остаётся на машине сборки. Каждая сборка встраивает открытый ключ в ядро
+и подписывает совместимые с ним драйверы. Подробнее в [описании драйверов](docs/DRIVERS.md).
+
 Откроется окно QEMU с командной строкой ядра. Кликните в него и попробуйте:
 
 | | |
 |---|---|
 | `help`, `info`, `ps`, `lspci`, `lsusb`, `disks` | система и устройства |
+| `drivers`, `drivers ioctl stopwatch 0xd010` | список модулей и время с загрузки секундомера в миллисекундах |
 | `ifconfig`, `ping 10.0.2.2`, `netstat` | сеть (QEMU раздаёт адрес по DHCP и выпускает в интернет) |
 | `cd /mnt`, `write note.txt hi`, `cat note.txt` | `/mnt` — это диск `build/disk.img`, он переживает перезапуск |
 | `sh` | shell в ring 3: `ls /bin \| grep s \| wc`, `primes 3000000 4`, `host example.com`, `fetch example.com \| head -n 5` |
 | `httpd &` в `sh` | затем откройте **http://localhost:8080/** в браузере хоста |
-| `nekowm` | рабочий стол (или сразу `make run-desktop`); Ctrl+Alt+T — терминал, Super — меню |
+| `nekowm` | рабочий стол (или сразу `make run-desktop`); Win+E — проводник, Ctrl+Alt+T — терминал, Super — меню |
 | `neko` | котик |
 | `crash null` | посмотреть на экран смерти |
 
 Alt+Shift переключает раскладку EN/RU, ↑/↓ — история, Tab — дополнение, Ctrl+C — прервать программу.
+
+### Проводная сеть
+
+В QEMU по умолчанию используется virtio-net. Для проверки драйвера Realtek C+ выполните
+`make test TEST_NIC=rtl8139 TEST_TIMEOUT=180`. На ПК драйвер рассчитан на RTL8168H/8111H
+с PCI ID `10ec:8168` и XID `541`. Другие ревизии с тем же PCI ID могут требовать другой инициализации.
+
+При загрузке система ждёт появления сигнала на кабеле и запрашивает IPv4 по DHCP.
+Если сеть не заработала, в консоли ядра выполните `ifconfig`. Если интерфейса нет, проверьте
+`lspci` и `dmesg`. При сообщении `link down` проверьте кабель. После подключения выполните `dhcp`.
+Команда обновит адрес и DNS-серверы, включая `/etc/resolv.conf` для браузера.
+Проверить DNS отдельно от ICMP можно командой `host wikipedia.org`. Команда `ping wikipedia.org 1`
+дополнительно проверяет ответ на ICMP, который некоторые сети блокируют.
 
 ## Как выглядит код
 
@@ -84,19 +103,26 @@ Alt+Shift переключает раскладку EN/RU, ↑/↓ — исто�
 using Nekotia;
 using Nekotia.User;
 
-public static unsafe class Program
+public static class Program
 {
-    public static int Main(int argc, byte** argv)
+    public static int Main(string[] args)
     {
         Console.WriteLine($"Hello from ring 3! I am process {Process.Id()}, {Time.UptimeMs()} ms after boot.");
 
-        long fd = File.Open("/mnt/visits.txt", File.Write | File.Create | File.Append);
-        File.WriteBytes((int)fd, Str.Bytes("one more visit\n"), 15);
-        File.Close((int)fd);
-        return 0;
+        int fd = File.Open("/mnt/visits.txt", File.Write | File.Create | File.Append);
+        if (fd < 0)
+            return Tool.Fail("visits", fd);
+        foreach (string arg in args)
+            Console.WriteLine(arg);
+        long result = File.WriteText(fd, "one more visit\n");
+        File.Close(fd);
+        return result < 0 ? Tool.Fail("visits", result) : 0;
     }
 }
 ```
+
+В `args` попадают только аргументы после имени программы. Для двоичных данных можно
+передать обычный `byte[]` в `File.ReadBytes` и `File.WriteAll`. Подробнее о [массивах в user mode](docs/LANGUAGE.md#массивы-в-user-mode).
 
 Код ядра — тот же язык. Например, системный вызов, написанный на C#:
 
@@ -125,12 +151,12 @@ static long TcpConnect(ulong ip, ulong port)
                                       ▼
         clang++ -ffreestanding  +  runtime/ (C++: загрузка, память, прерывания, драйверы, VFS, FAT32)
                                       ▼
-        ld.lld → nekotia.elf  +  initrd.tar (/bin, /etc)  →  Limine  →  nekotia.iso  →  QEMU / железо
+        ld.lld → nekotia.elf  +  initrd.tar (/bin, /lib/drivers, /etc)  →  Limine  →  nekotia.iso  →  QEMU / железо
 ```
 
-Граница проходит так: всё, что работает с железом и памятью напрямую, написано на C++ в `runtime/` — загрузка,
-таблицы страниц, планировщик, драйверы virtio/AHCI/NVMe/xHCI, VFS и FAT32. Логика поверх этого — на C# в `kernel/`:
-shell, сетевой стек, `/proc`, драйверы клавиатуры и мыши, системные вызовы. Программы пользуются SDK `sdk/Nekotia.User`,
+В `runtime/` находятся загрузка, таблицы страниц, планировщик, VFS и FAT32. Драйверы PCI из `runtime/src/drivers/`
+собираются в отдельные `.drv`. Код платформы из `drivers/platform/` компилируется в `platform.drv`.
+В `kernel/` находятся shell, сетевой стек, `/proc` и системные вызовы. Программы пользуются SDK `sdk/Nekotia.User`,
 графические — ещё и `sdk/Nekotia.Gui`.
 Подробное описание всех подсистем — [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -163,6 +189,7 @@ shell, сетевой стек, `/proc`, драйверы клавиатуры �
 | `make test-nekoc` | тесты транслятора |
 | `make run-host` | ядро как Linux-процесс с санитайзерами |
 | `make debug` | отладочная сборка, QEMU ждёт gdb на `:1234` |
+| `make drivers` | собрать и подписать модули в `build/drivers/` |
 | `make iso`, `make kernel`, `make user`, `make initrd` | отдельные этапы сборки |
 | `make check` | только диагностика nekoc |
 | `make vscode-ext` | расширение VS Code: language server, подсветка `.neko`, сниппеты, «показать C++ для метода» |
@@ -174,7 +201,8 @@ shell, сетевой стек, `/proc`, драйверы клавиатуры �
 
 | Каталог | Что там |
 |---|---|
-| `kernel/` | ядро на C#: shell, сетевой стек (`Net/`), `/proc`, драйвер клавиатуры, системные вызовы, самотесты |
+| `kernel/` | ядро на C#: shell, сетевой стек (`Net/`), `/proc`, системные вызовы, самотесты |
+| `drivers/` | интерфейс модулей, правила сборки, PCI, клавиатура и мышь PS/2, RTC, подключение съёмных носителей |
 | `user/` | программы для ring 3: `sh`, `ls`, `cat`, `grep`, `wc`, `httpd`, `fetch`, `nc`, `primes`…; рабочий стол `nekowm` и его приложения `term`, `files`, `sysmon`, `clock`, `paint`, `about`; `notify` — уведомление из shell |
 | `sdk/` | C# API: `Nekotia.Sdk` для ядра, `Nekotia.User` для программ, `Nekotia.Gui` — рендер, шрифты, оконный протокол |
 | `runtime/` | C++: загрузка, память, планировщик, процессы, драйверы, VFS, FAT32, рантайм программ |

@@ -5,35 +5,36 @@ using Nekotia.User;
 
 namespace KillProgram;
 
-public static unsafe class Program
+public static class Program
 {
-    public static int Main(int argc, byte** argv)
+    public static int Main(string[] args)
     {
-        if (argc < 2)
+        if (args.Length == 0)
         {
             Console.WriteLine("usage: kill [-SIGNAL] PID…   (pids: ps; SIGNAL: number, INT, KILL, USR1, USR2, PIPE, TERM)");
             return 2;
         }
-        int first = 1;
+        int first = 0;
         int sig = Signal.Term;
-        if (argv[1][0] == '-')
+        string firstArg = args[0];
+        if (Str.StartsWith(firstArg, "-"))
         {
-            sig = SignalNumber(argv[1] + 1);
+            sig = SignalNumber(firstArg);
             if (sig <= 0)
             {
                 Console.WriteLine("kill: unknown signal");
                 return 2;
             }
-            first = 2;
+            first = 1;
         }
         int failed = 0;
-        for (int i = first; i < argc; i++)
+        for (int i = first; i < args.Length; i++)
         {
-            long pid = ParsePid(argv[i]);
+            long pid = Tool.ParseNumber(args[i], -1, uint.MaxValue);
             if (pid <= 0 || Signal.Send((uint)pid, sig) != 0)
             {
                 Console.Write("kill: no process ");
-                Console.Write(argv[i]);
+                Console.Write(args[i]);
                 Console.WriteLine();
                 failed++;
             }
@@ -41,30 +42,15 @@ public static unsafe class Program
         return failed == 0 ? 0 : 1;
     }
 
-    static int SignalNumber(byte* s)
+    static int SignalNumber(string s)
     {
-        if (Str.Equals(s, "INT")) return Signal.Int;
-        if (Str.Equals(s, "KILL")) return Signal.Kill;
-        if (Str.Equals(s, "USR1")) return Signal.Usr1;
-        if (Str.Equals(s, "USR2")) return Signal.Usr2;
-        if (Str.Equals(s, "PIPE")) return Signal.Pipe;
-        if (Str.Equals(s, "TERM")) return Signal.Term;
-        long n = ParsePid(s);
+        if (Str.Equals(s, "-INT")) return Signal.Int;
+        if (Str.Equals(s, "-KILL")) return Signal.Kill;
+        if (Str.Equals(s, "-USR1")) return Signal.Usr1;
+        if (Str.Equals(s, "-USR2")) return Signal.Usr2;
+        if (Str.Equals(s, "-PIPE")) return Signal.Pipe;
+        if (Str.Equals(s, "-TERM")) return Signal.Term;
+        long n = Tool.ParseNumber(s, -1, 31, 1);
         return n > 0 && n <= 31 ? (int)n : -1;
-    }
-
-    static long ParsePid(byte* s)
-    {
-        long v = 0;
-        if (*s == 0)
-            return -1;
-        while (*s != 0)
-        {
-            if (*s < '0' || *s > '9' || v > 100000000)
-                return -1;
-            v = v * 10 + (*s - '0');
-            s++;
-        }
-        return v;
     }
 }

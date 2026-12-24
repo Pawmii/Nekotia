@@ -28,7 +28,7 @@
 | `c is >= 'a' and <= 'z'`, `p is null`, `x is not (1 or 2)` | условие (сложный операнд вычисляется один раз) | паттерны: константы, `null`, `_`, `< <= > >=`, `and`/`or`/`not`, скобки, `when` |
 | `case >= 10 when ok:` в `switch`-операторе | `switch (0) { default: if … else if … }` | `break` выходит из switch, `continue` — к циклу, как в C# |
 | `nameof`, `sizeof`, `default`, `new S { F = 1 }` | константа / `sizeof` / `T{}` / IIFE-лямбда | |
-| `string` (только литералы) | `const char*` (UTF-8, NUL в конце) | сравнение — `Str.Equals` |
+| `string` (литералы и строки SDK, включая аргументы команд) | `const char*` (UTF-8, NUL в конце) | сравнение — `Str.Equals` |
 | `Terminal.WriteLine($"{n} ms, {x:X}, {bytes:size}")` | `(Write("…"), WriteDec(n), …)` | без аллокаций; `:X` — 0x…, `:X4` — 4 hex-цифры, `:D2` — с нулями, `:size` — KiB/MiB, `:F2` |
 | `t.WriteLine($"{name,-12}{size,8:size}")` (`Nekotia.Text`) | то же на построителе в вашем буфере | интерполяция в буфер; `{v,8}` / `{v,-8}` — выравнивание; `byte*` в дырах |
 | `Log.Info($"net: {n} packets")` — любой статический метод с перегрузкой `string` | текст собирается в 512-байтовый буфер на стеке и передаётся в эту перегрузку | без аллокаций; длиннее — обрезается |
@@ -40,7 +40,7 @@
 | `volatile` поля | `volatile T` | |
 | `[Irq(n)]` | регистрация в `neko_kernel_init()` | обработчик IRQ |
 | `[Syscall(n)] static long Read(int fd, byte* buf, ulong len)` | адаптер `(uint64_t×6) → int64_t` + регистрация в `neko_kernel_init()` | системный вызов для программ; до 6 аргументов (целые, bool, enum, указатели); номера 40–63 |
-| `static int Main(int argc, byte** argv)` (цель `user`) | `extern "C" int neko_user_main(argc, argv)` | точка входа программы; также `Main()` и `void` |
+| `static int Main(string[] args)` (цель `user`) | `extern "C" int neko_user_main(argc, argv)` | также `Main()`, `Main(int argc, byte** argv)` и возврат `void` |
 
 ### Типы
 
@@ -51,13 +51,45 @@
 (`uint + int` в C# — `long`), ядро собирается с `-fwrapv` (переполнение знаковых — wrap, как в `unchecked` C#) и `-fno-finite-loops`
 (в C# пустой `while (true) { }` законен, а старые clang по правилам C++ до C++26 вправе выбросить его).
 
+### Массивы в user mode
+
+В `Main(string[] args)` первый элемент — первый аргумент после имени программы.
+При запуске без аргументов `args.Length == 0`. В низкоуровневой форме `Main(int argc, byte** argv)`
+имя программы по-прежнему лежит в `argv[0]`.
+
+```csharp
+static long CopyChunk(int source, int destination, byte[] buffer)
+{
+    long n = File.ReadBytes(source, buffer);
+    if (n <= 0)
+        return n;
+    long status = File.WriteAll(destination, buffer, n);
+    return status < 0 ? status : n;
+}
+```
+
+Массив можно создать в локальной переменной (`byte[] buffer = new byte[4096]`,
+`int[] ports = { 80, 443 }`, `var ids = new[] { 1, 2 }`) и передать в метод обычным параметром.
+Изменения элементов видны вызывающему коду. Поддерживаются одномерные массивы чисел,
+`bool`, `char`, `string` и перечислений, свойство `Length`, индексы и `foreach`.
+
+Элементы без инициализатора получают нулевое значение своего типа. Выход за границы вызывает
+`System.IndexOutOfRangeException`, длина вне диапазона от 0 до `int.MaxValue` вызывает
+`System.OverflowException`. При выходе из блока, в том числе по исключению, память массива
+освобождается автоматически. Поэтому нельзя сохранить массив в поле, вернуть его из метода,
+присвоить другой переменной или передать через `ref` или `out`.
+
+`File.ReadBytes`, `File.WriteBytes` и `File.WriteAll` принимают диапазон `(fd, buffer, offset, count)`
+и возвращают `Process.ErrBadArgument`, если он выходит за границы массива. Для текста есть
+`File.WriteText(fd, text)`, `Console.ReadLine(buffer)` и `Console.WriteLine(buffer)`.
+
 ## Чего нет (пока) и чем заменить
 
 | Конструкция | Ошибка | Замена |
 |---|---|---|
 | `class` (не static), `new` ссылочных типов | NEKO0100 | `struct` + `Heap.New<T>()`; ссылочные классы — фаза 3 |
-| массивы `T[]` | NEKO0201 | `Heap.NewArray<T>(n)`, `stackalloc`, `fixed`-буфер |
-| `foreach` | NEKO0300 | `for i in a..b { }` (.neko) или `for` |
+| массивы `T[]` в ядре | NEKO0201 | `Heap.NewArray<T>(n)`, `stackalloc`, `fixed`-буфер |
+| `foreach` вне массивов пользовательских программ | NEKO0300 | `for i in a..b { }` (.neko) или `for` |
 | throw-выражения (`x ?? throw …`), `throw existingObject` | NEKO0300 | `throw new SomeException("...")` отдельным оператором |
 | структура или параметр, изменённые внутри `try` и объявленные снаружи | NEKO0303 | объявить внутри `try` или скопировать в локальную скалярную переменную |
 | `"a" + b` | NEKO0300 | несколько `Write*` подряд, `$"..."` в `Write/WriteLine` или `Text` |
@@ -171,6 +203,11 @@ C#-обёртка в `sdk/Nekotia.Sdk/`.
 код подключает `<neko/user.hpp>` (`runtime/user/`) вместо рантайма ядра, `[KernelEntry]`/`[Irq]`/`[Syscall]` запрещены.
 Язык тот же; `throw` и `Debug.Assert` печатают сообщение и завершают программу (код 134), а не останавливают систему.
 
+Дескрипторы файлов, сокетов, каналов и разделяемой памяти имеют тип `int`.
+Например, результат `int fd = File.Open(path, File.Read)` можно сразу после проверки `fd < 0`
+передать в `File.ReadBytes(fd, buffer)` или `File.Close(fd)`. Отрицательный результат означает
+ошибку. Число прочитанных или записанных байт и позиция в файле имеют тип `long`.
+
 | Класс (`sdk/Nekotia.User`) | Что умеет |
 |---|---|
 | `Nekotia.User.Console` | `Write*`, `WriteLine` (с интерполяцией), `WriteError`, `Read`, `ReadLine`; цвета — `Ansi.*` |
@@ -229,7 +266,7 @@ C#-обёртка в `sdk/Nekotia.Sdk/`.
 | NEKO0100 | неподдерживаемый вид типа (class, interface, record, вложенный, generic) |
 | NEKO0101 | неподдерживаемый член (статический конструктор, индексатор, params…) |
 | NEKO0200 | вызов API .NET |
-| NEKO0201 | неподдерживаемый тип (массивы, decimal, managed) |
+| NEKO0201 | неподдерживаемый тип или место объявления массива |
 | NEKO0300 | неподдерживаемое выражение или оператор |
 | NEKO0301 | неправильный `defer` |
 | NEKO0302 | `asm` не константная строка |

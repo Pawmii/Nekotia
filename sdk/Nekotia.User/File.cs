@@ -43,10 +43,10 @@ public static unsafe class File
 
     /// <summary>Opens <paramref name="path"/>; the file descriptor or a negative error.</summary>
     [Native("::neko::user::open")]
-    public static extern long Open(byte* path, uint flags);
+    public static extern int Open(byte* path, uint flags);
 
     [Native("::neko::user::open")]
-    public static extern long Open(string path, uint flags);
+    public static extern int Open(string path, uint flags);
 
     [Native("::neko::user::close")]
     public static extern long Close(int fd);
@@ -57,6 +57,60 @@ public static unsafe class File
 
     [Native("::neko::user::write")]
     public static extern long WriteBytes(int fd, void* data, ulong length);
+
+    // Keep the range check and the pin together. No address can escape the call.
+    static bool Fits(int length, int offset, long count) =>
+        (uint)offset <= (uint)length && count >= 0 && count <= length - offset;
+
+    public static long ReadBytes(int fd, byte[] buffer) => ReadBytes(fd, buffer, 0, buffer.Length);
+
+    public static long ReadBytes(int fd, byte[] buffer, int offset, long count)
+    {
+        if (!Fits(buffer.Length, offset, count))
+            return Process.ErrBadArgument;
+        fixed (byte* p = buffer) {
+            return ReadBytes(fd, p + offset, (ulong)count);
+        }
+    }
+
+    public static long WriteBytes(int fd, byte[] data) => WriteBytes(fd, data, 0, data.Length);
+
+    public static long WriteBytes(int fd, byte[] data, int offset, long count)
+    {
+        if (!Fits(data.Length, offset, count))
+            return Process.ErrBadArgument;
+        fixed (byte* p = data) {
+            return WriteBytes(fd, p + offset, (ulong)count);
+        }
+    }
+
+    public static long WriteAll(int fd, byte[] data, long count) => WriteAll(fd, data, 0, count);
+
+    public static long WriteAll(int fd, byte[] data, int offset, long count)
+    {
+        if (!Fits(data.Length, offset, count))
+            return Process.ErrBadArgument;
+        fixed (byte* p = data) {
+            return WriteAll(fd, p + offset, count);
+        }
+    }
+
+    /// <summary>Writes all bytes, including on descriptors accepting only part of a write. Returns 0 or an error.</summary>
+    public static long WriteAll(int fd, byte* data, long length)
+    {
+        if (length < 0)
+            return Process.ErrBadArgument;
+        while (length > 0) {
+            long n = WriteBytes(fd, data, (ulong)length);
+            if (n <= 0)
+                return n < 0 ? n : Process.ErrIo;
+            data += n;
+            length -= n;
+        }
+        return 0;
+    }
+
+    public static long WriteText(int fd, string text) => WriteAll(fd, Str.Bytes(text), (long)Str.Length(text));
 
     /// <summary>New offset, from <see cref="SeekSet"/>, <see cref="SeekCurrent"/> or <see cref="SeekEnd"/>.</summary>
     [Native("::neko::user::seek")]
@@ -91,6 +145,8 @@ public static unsafe class File
     [Native("::neko::user::rename")]
     public static extern long Rename(byte* from, byte* to);
 
+    public static long Rename(string from, string to) => Rename(Str.Bytes(from), Str.Bytes(to));
+
     [Native("::neko::user::chdir")]
     public static extern long ChangeDirectory(byte* path);
 
@@ -103,11 +159,11 @@ public static unsafe class File
 
     /// <summary>A second descriptor for the same open file (shared offset).</summary>
     [Native("::neko::user::dup")]
-    public static extern long Duplicate(int fd);
+    public static extern int Duplicate(int fd);
 
     /// <summary>Makes <paramref name="target"/> refer to the file of <paramref name="fd"/> (closing what it was).</summary>
     [Native("::neko::user::dup2")]
-    public static extern long Redirect(int fd, int target);
+    public static extern int Redirect(int fd, int target);
 
     /// <summary>A pipe: <paramref name="readFd"/> gets what is written to <paramref name="writeFd"/> (64 KiB buffer).
     /// Reads return 0 once every write end is closed; a write after every read end is closed ends the program (141).</summary>
@@ -122,6 +178,9 @@ public static unsafe class File
         FileStat st = default;
         return Stat(path, out st) == 0;
     }
+
+    public static bool Exists(string path) => Exists(Str.Bytes(path));
+    public static bool IsDirectory(string path) => IsDirectory(Str.Bytes(path));
 
     public static bool IsDirectory(byte* path)
     {

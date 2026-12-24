@@ -153,7 +153,7 @@ uint64_t g_realtime_base_ms = 0;  // RTC at boot, in ms since 1970 (local time, 
 
 uint64_t realtime_ms() {
     if (!g_realtime_base_ms && proc::detail::g_syscalls[49]) {
-        int64_t now = proc::detail::g_syscalls[49](0, 0, 0, 0, 0, 0);  // kernel/Drivers/Rtc.neko: seconds since 1970
+        int64_t now = proc::detail::g_syscalls[49](0, 0, 0, 0, 0, 0);  // drivers/platform/Rtc.neko: seconds since 1970
         if (now > 0) g_realtime_base_ms = uint64_t(now) * 1000 - time::uptime_ms();
     }
     return g_realtime_base_ms + time::uptime_ms();
