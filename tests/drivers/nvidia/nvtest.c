@@ -326,10 +326,15 @@ cleanup:
 
 // Exact descriptor-generation fixture. The kernel creates only its own
 // harmless /dev/null Files; no descriptor here carries RM/capability authority.
+static int fixture_node_is(int fd,const char *path) {
+    struct stat actual,expected;
+    return fstat(fd,&actual)==0 && stat(path,&expected)==0 &&
+           S_ISCHR(actual.st_mode) && S_ISCHR(expected.st_mode) &&
+           actual.st_dev==expected.st_dev && actual.st_ino==expected.st_ino;
+}
 static int normal_null_fd(int fd,int flags) {
-    struct stat st;
     char byte=0;
-    return fcntl(fd,F_GETFD)==flags && fstat(fd,&st)==0 && S_ISCHR(st.st_mode) &&
+    return fcntl(fd,F_GETFD)==flags && fixture_node_is(fd,"/dev/null") &&
            (fcntl(fd,F_GETFL)&O_ACCMODE)==O_RDONLY && read(fd,&byte,1)==0;
 }
 static int closed_fd(int fd) {
@@ -357,7 +362,10 @@ static int fd_fixture_after_exec(char **argv) {
     // must not hide whether the real CLOEXEC slot disappeared.
     int control=parse_fixture_fd(argv[2]),normal=parse_fixture_fd(argv[3]),clo=parse_fixture_fd(argv[4]);
     CHECK(control>=0 && normal>=0 && clo>=0 && normal!=clo && control!=normal && control!=clo);
-    CHECK(fcntl(control,F_GETFD)==0 && normal_null_fd(normal,0) && closed_fd(clo));
+    // Even a malformed direct invocation may not send a diagnostic ioctl
+    // or perform a read on an arbitrary supplied descriptor.
+    CHECK(fcntl(control,F_GETFD)==0 && fixture_node_is(control,"/dev/drivers/nvidia") &&
+          normal_null_fd(normal,0) && closed_fd(clo));
     CHECK(ioctl(control,0xd048,3UL)==1); // kernel checks new image, stale exact refs, and closes only its own survivor
     CHECK(closed_fd(normal) && closed_fd(clo) && fcntl(control,F_GETFD)==0);
     puts("nvtest: native FD fixture retained same subject across exec; CLOEXEC retired and stale identity denied");
