@@ -164,6 +164,7 @@ enum class State : uint8_t { Running = 0, Exited = 1 };
 // Complete Shared mapping: exactly one checked VFS mapping lease and File
 // ref for all these PTEs. Sorted disjoint page-aligned spans; kernel-only.
 struct SharedMapping { uint64_t start, size; vfs::File* file; };
+struct FdReservationFixture; // integration boot only; never inherited
 
 struct Process {
     uint32_t pid;
@@ -189,6 +190,7 @@ struct Process {
     // one actual, unpublished File reference until exact commit/abort.
     // Both arrays and the shared generation/metadata are covered by lock.
     vfs::File* fd_pending[kMaxFiles];
+    FdReservationFixture* fd_reservation_fixture; // private harmless test, protected by lock
     // All three identities are kernel-only. Subject is never reused across
     // Process lifetimes, image changes only on successful exec, and every
     // slot publication (including same-file replacement) gets a fresh tag.
@@ -309,6 +311,9 @@ int64_t fd_dup_cloexec(const FdRef& source, FdRef& out);
 // user pointer, authority, or generation; never an NVIDIA capability grant.
 int64_t fd_diagnostic_check(uint64_t arg);
 int64_t fd_diagnostic_step(uint64_t operation);
+// Integration-only actual ordinary /dev/null reservation fixture. No user
+// File/descriptor input or authority and no persistence beyond this Process.
+int64_t fd_reservation_diagnostic(uint64_t operation);
 
 // File descriptors of the calling process, for system calls written in C#.
 int64_t install_file(vfs::File* f);  // the new fd (closes f when the table is full)

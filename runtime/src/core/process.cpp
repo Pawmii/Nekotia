@@ -27,6 +27,12 @@ extern "C" uint64_t neko_user_copy(void* dst, const void* src, uint64_t length);
 
 namespace neko::proc {
 namespace { struct FdFixture; void retire_fd_fixture(uint64_t subject, const FdFixture* expected = nullptr); }
+struct FdReservationFixture {
+    FdReservation reservation;
+    uint64_t subject, image;
+    int32_t fds[2];
+    bool busy;
+};
 namespace detail {
 
 // ---------------------------------------------------------------- process table
@@ -514,6 +520,13 @@ void close_files(Process* p) {
             f = p->fd_pending[i] ? cancel_pending_slot(p, i) : clear_slot(p, i);
         }
         vfs::close(f);
+    }
+    // Every actual pending File has already been canceled above. The
+    // test-only token has no File/Process pointer and no surviving owner.
+    if (auto* fixture = p->fd_reservation_fixture) {
+        p->fd_reservation_fixture = nullptr;
+        fixture->~FdReservationFixture();
+        heap::free(fixture);
     }
     vfs::node_release(p->cwd);
     p->cwd = nullptr;
@@ -1720,6 +1733,98 @@ int64_t fd_diagnostic_step(uint64_t operation) {
     if (retire) retire_fd_fixture(normal.subject, fixture);
     drop_fd_fixture(fixture);
     return ok ? 1 : kErrIo;
+}
+
+int64_t fd_reservation_diagnostic(uint64_t operation) {
+    if (!sysinfo::integration_test_requested()) return kErrNotSupported;
+    if (operation > 5) return kErrBadArgument;
+    Process* p = fd_current();
+    if (!p) return kErrBadFd;
+    if (operation == 4) {
+        // Fork/spawn allocate a fresh Process and copy only LIVE slots;
+        // the guest also verifies reuse of the precise ordinary numbers.
+        sync::ScopedLock guard(p->lock);
+        return !p->fd_reservation_fixture ? 1 : kErrIo;
+    }
+    if (!operation) {
+        {
+            sync::ScopedLock guard(p->lock);
+            if (p->fd_reservation_fixture) return kErrBusy;
+        }
+        void* storage = heap::alloc(sizeof(FdReservationFixture));
+        if (!storage) return kErrNoMemory;
+        auto* fresh = new (storage) FdReservationFixture{};
+        vfs::File* files[2]{};
+        int64_t result = vfs::open("/dev/null", vfs::kRead, files[0]);
+        if (result >= 0) result = vfs::open("/dev/null", vfs::kRead, files[1]);
+        if (result < 0) { vfs::close(files[0]); vfs::close(files[1]); }
+        else result = fresh->reservation.reserve(files, 2, sys::kFdCloexec);
+        if (result >= 0) {
+            fresh->fds[0] = fresh->reservation.fd(0);
+            fresh->fds[1] = fresh->reservation.fd(1);
+            sync::ScopedLock guard(p->lock);
+            if (!p->fd_reservation_fixture) {
+                fresh->subject = p->fd_subject;
+                fresh->image = p->fd_image;
+                p->fd_reservation_fixture = fresh;
+                // Only ordinary reserved numbers; still invisible to every
+                // live fd lookup. No generation, pointer or authority leaks.
+                return fresh->fds[0] | (fresh->fds[1] << 8);
+            }
+            result = kErrBusy;
+        }
+        fresh->~FdReservationFixture(); // exact cancellation of only this failed fixture
+        heap::free(fresh);
+        return result;
+    }
+
+    FdReservationFixture* fixture;
+    bool same_image;
+    {
+        sync::ScopedLock guard(p->lock);
+        fixture = p->fd_reservation_fixture;
+        if (!fixture || fixture->subject != p->fd_subject) return kErrNotFound;
+        if (fixture->busy) return kErrBusy;
+        fixture->busy = true;
+        same_image = fixture->image == p->fd_image;
+    }
+    bool retire = false;
+    int64_t result = kErrBadArgument;
+    if (operation == 1 && same_image) {
+        // Check actual slot state under lock, not an invented status flag.
+        sync::ScopedLock guard(p->lock);
+        bool ok = fixture->reservation.size() == 2;
+        for (uint32_t i = 0; i < 2 && ok; ++i) {
+            int32_t fd = fixture->fds[i];
+            ok = fd >= 0 && uint32_t(fd) < kMaxFiles && p->fd_pending[fd] && !p->files[fd] &&
+                 p->fd_generation[fd] && p->fd_flags[fd] == sys::kFdCloexec;
+        }
+        result = ok ? 1 : kErrIo;
+    } else if (operation == 2 && same_image) {
+        // Prior test operation returned both harmless output numbers;
+        // this explicitly commits the ordinary batch for guest fd checks.
+        result = fixture->reservation.commit();
+        if (!result) { result = 1; retire = true; }
+    } else if (operation == 3 && same_image) {
+        fixture->reservation.abort();
+        retire = true;
+        result = 1;
+    } else if (operation == 5 && !same_image) {
+        // A real exec canceled the old pending refs. A stale token must
+        // fail even if the new image has already reused those numbers.
+        bool denied = fixture->reservation.commit() == kErrBadFd;
+        fixture->reservation.abort();
+        retire = true;
+        result = denied ? 1 : kErrIo;
+    }
+    {
+        sync::ScopedLock guard(p->lock);
+        if (p->fd_reservation_fixture != fixture || !fixture->busy) panic("proc: reservation fixture lifetime");
+        if (retire) p->fd_reservation_fixture = nullptr;
+        else fixture->busy = false;
+    }
+    if (retire) { fixture->~FdReservationFixture(); heap::free(fixture); }
+    return result;
 }
 
 namespace sys {
