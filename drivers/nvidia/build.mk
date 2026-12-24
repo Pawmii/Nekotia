@@ -72,7 +72,9 @@ $(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o &: $(NV_ROOT)/.ready drivers/nvidia/rm.m
         drivers/nvidia/bridge.c drivers/nvidia/bridge.h drivers/nvidia/port.c drivers/nvidia/port.h \
         drivers/nvidia/gsp.c drivers/nvidia/pages.c drivers/nvidia/pages.h \
         drivers/nvidia/rm_start.c drivers/nvidia/rm_start.h drivers/nvidia/pci.c drivers/nvidia/pci.h drivers/nvidia/gsp_stage.h \
-        drivers/nvidia/mmio.c drivers/nvidia/mmio.h drivers/nvidia/bindata.h
+        drivers/nvidia/mmio.c drivers/nvidia/mmio.h drivers/nvidia/bindata.h \
+        drivers/nvidia/log.h drivers/nvidia/log_format.c drivers/nvidia/log_sink.c drivers/nvidia/log_boot.c \
+        drivers/nvidia/registry_boot.c drivers/nvidia/registry_boot.h
 	@mkdir -p $(@D)
 	$(MAKE) -C $(NV_RM) -f Makefile -f $(NV_LOCAL)/rm.mk NV_BUILD_HOST=nekotia \
 		NEKO_NV=$(NV_LOCAL) OUTPUTDIR=_out/neko _out/neko/probe.o _out/neko/neko-runtime.o
@@ -99,7 +101,7 @@ $(MOD)/nvidia.mmio.o: drivers/nvidia/mmio.cpp drivers/nvidia/mmio.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
-$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h
+$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 

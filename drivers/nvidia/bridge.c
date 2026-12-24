@@ -76,14 +76,6 @@ void NV_API_CALL os_get_current_process_name(char *dst, NvU32 size)
     neko_nv_process_name(dst, size);
 }
 
-// Emit the diagnostic template only. Variadic strings can contain client data.
-int NV_API_CALL nv_printf(NvU32 level, const char *fmt, ...)
-{
-    (void)level;
-    neko_nv_log(fmt);
-    return 0;
-}
-
 // RM owns the returned handle until nv_put_firmware. The data is the same
 // private snapshot whose digest was checked by the Nekotia VFS adapter.
 const void *NV_API_CALL nv_get_firmware(nv_state_t *nv, nv_firmware_type_t type,

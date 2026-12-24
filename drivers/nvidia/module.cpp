@@ -10,6 +10,8 @@
 #include "gsp_stage.h"
 #include "mmio.h"
 #include "bindata.h"
+#include "log.h"
+#include "registry_boot.h"
 
 using namespace neko;
 
@@ -45,6 +47,34 @@ int64_t control(void*, uint32_t, uint64_t request, uint64_t arg) {
     return match ? 0 : proc::kErrBadArgument;
 }
 const vfs::DeviceOps ops{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, control};
+
+bool stop_prerequisites() {
+    bool ok = neko_nv_log_stop();
+    ok &= neko_nv_registry_stop();
+    neko_nv_thread_state_stop();
+    return ok;
+}
+
+bool start_prerequisites() {
+    if (!neko_nv_thread_state_start()) return false;
+    term::write("[nvidia] upstream RM thread-state database and TLS allocated (full RM not initialized)\n");
+    if (!neko_nv_registry_start()) {
+        neko_nv_thread_state_stop();
+        return false;
+    }
+    if (!neko_nv_log_start()) {
+        neko_nv_registry_stop();
+        neko_nv_thread_state_stop();
+        return false;
+    }
+    neko_nv_log_apply_registry();
+    term::write("[nvidia] upstream RM registry, NVLog and debug initialized (full RM not initialized)\n");
+    return true;
+}
+
+bool check_prerequisites() {
+    return neko_nv_thread_state_check() && neko_nv_registry_check() && neko_nv_log_check();
+}
 
 void probe(Adapter& adapter, const pci::Device& d) {
     term::write("[nvidia] PCI 10de:");
@@ -84,30 +114,25 @@ int64_t driver_load() {
     term::write(" (probe and native startup prerequisites only)\n");
     if (!neko_nv_port_start()) return proc::kErrNoMemory;
     term::write("[nvidia] NVPort and RM control event lock initialized\n");
-    if (!neko_nv_thread_state_start()) {
+    if (!start_prerequisites()) {
         neko_nv_port_stop();
         return proc::kErrNoMemory;
     }
-    term::write("[nvidia] upstream RM thread-state database and TLS allocated (full RM not initialized)\n");
-    // The test ISO uses an exact "test" boot argument. Exercise destruction
-    // and recreation only before publication, when no RM callback can run.
+    // Test the pinned upstream lifecycles before publication only. Registry,
+    // thread-state and NvLog must be independently destroyed and recreated.
     if (sysinfo::integration_test_requested()) {
-        if (!neko_nv_thread_state_check()) {
-            neko_nv_thread_state_stop();
+        bool checked = check_prerequisites();
+        bool stopped = stop_prerequisites();
+        if (!checked || !stopped || !start_prerequisites()) {
             neko_nv_port_stop();
             return proc::kErrIo;
         }
-        neko_nv_thread_state_stop();
-        if (!neko_nv_thread_state_start()) {
-            neko_nv_port_stop();
-            return proc::kErrNoMemory;
-        }
-        if (!neko_nv_thread_state_check()) {
-            neko_nv_thread_state_stop();
+        if (!check_prerequisites()) {
+            stop_prerequisites();
             neko_nv_port_stop();
             return proc::kErrIo;
         }
-        term::write("[nvidia] upstream thread-state/TLS shutdown and restart passed\n");
+        term::write("[nvidia] upstream thread-state/TLS shutdown and restart passed (registry and NvLog included)\n");
     }
     for (uint32_t i = 0; i < pci::count(); ++i) {
         const auto* d = pci::get(i);
@@ -123,7 +148,7 @@ int64_t driver_load() {
     // Clients can negotiate the ABI even when no GPU is installed.
     auto result = vfs::create_device("/dev/nvidiactl", &ops, nullptr);
     if (result < 0) {
-        neko_nv_thread_state_stop();
+        stop_prerequisites();
         neko_nv_port_stop();
     }
     return result;
@@ -159,6 +184,8 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             int result = neko_nv_bindata_stage_check();
             return result < 0 ? proc::kErrIo : result;
         }
+        case 0xd02b: return neko_nv_registry_check() ? 1 : proc::kErrIo;
+        case 0xd02c: return neko_nv_log_check() ? 1 : proc::kErrIo;
         default: return proc::kErrNotSupported;
     }
 }
