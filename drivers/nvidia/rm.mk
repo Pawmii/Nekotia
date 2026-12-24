@@ -93,6 +93,8 @@ $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/sys_platform.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/rng_os.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/memory_stats_os.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/acpi_namespace_os.c))
+$(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/desktop_services_os.c))
+$(OUTPUTDIR)/desktop_services_os.o: $(NEKO_NV)/desktop_services_os.h
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/optional_platform_os.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/trace_os.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/cache_os.c))
@@ -107,7 +109,7 @@ $(OUTPUTDIR)/user-pages-diag.o: $(NEKO_NV)/user_pages_os.h
 include $(NEKO_NV)/mbedtls.mk
 # coreInitializeRm -> sysConstruct -> threadStateGlobalAlloc. Retain only this
 # real prerequisite, not unresolved GPU/OBJSYS or full RM startup entry points.
-RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread-state-native.o tls-native.o map.o os_init.o system.o log_boot.o nvlog-printf-native.o nvlog-native.o os-stubs-native.o mcfg_os.o registry_boot.o registry.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o process_os.o rm_start_hal.o runtime.o g_object_nvoc.o g_hal_mgr_nvoc.o g_hal_nvoc.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o optional_platform_os.o trace_os.o cache_os.o device_facts_os.o temp_file_os.o user-pages-diag.o)
+RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread-state-native.o tls-native.o map.o os_init.o system.o log_boot.o nvlog-printf-native.o nvlog-native.o os-stubs-native.o mcfg_os.o registry_boot.o registry.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o process_os.o rm_start_hal.o runtime.o g_object_nvoc.o g_hal_mgr_nvoc.o g_hal_nvoc.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o desktop_services_os.o optional_platform_os.o trace_os.o cache_os.o device_facts_os.o temp_file_os.o user-pages-diag.o)
 PORT_OBJS := $(call BUILD_OBJECT_LIST,$(filter src/libraries/nvport/%.c,$(SRCS)))
 $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/gsp.o $(OUTPUTDIR)/kernel-gsp-native.o $(OUTPUTDIR)/nvassert-early.o $(OUTPUTDIR)/nvstatus.o $(OUTPUTDIR)/osapi-native.o $(OUTPUTDIR)/pci.o $(OUTPUTDIR)/mmio.o $(RM_THREAD_OBJS) $(PORT_OBJS) $(NEKO_SPDM_OBJS) $(NEKO_NV)/rm.mk
 	$(LD) -r --gc-sections $(NV_PROBE_ROOTS) -u neko_nv_port_start -u neko_nv_port_stop -u neko_nv_port_check \
@@ -152,6 +154,9 @@ $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)
 		-u os_nv_cap_init -u os_nv_cap_create_dir_entry -u os_nv_cap_create_file_entry -u os_nv_cap_destroy_entry \
 		-u neko_nv_sys_platform_check -u os_is_nvswitch_present -u nv_platform_supports_s0ix -u nv_is_chassis_notebook \
 		-u nv_acpi_is_battery_present -u nv_acpi_ddc_method -u nv_acpi_dod_method -u nv_acpi_dsm_method -u nv_acpi_mux_method -u nv_acpi_rom_method \
+		-u nv_acpi_methods_init -u nv_acpi_methods_uninit -u nv_acpi_get_powersource -u nv_acpi_d3cold_dsm_for_upstream_port \
+		-u nv_dynamic_power_available -u nv_allow_runtime_suspend -u nv_disallow_runtime_suspend -u os_supports_kernel_suspend_notifiers \
+		-u nv_i2c_add_adapter -u nv_i2c_del_adapter -u neko_nv_desktop_services_check \
 		-u neko_nv_acpi_namespace_check -u neko_nv_acpi_static_config_ready -u neko_nv_acpi_static_config_check -u osInitSystemStaticConfig \
 		-u osInitGetAcpiTable -u osGetAcpiTable -u neko_nv_mcfg_check \
 		-u neko_nv_optional_platform_check -u os_cgroup_implementation -u os_cgroup_for_pid -u os_cgroup_get_from_fd -u os_cgroup_parent -u os_dmem_cgroup_state_evict_valuable \

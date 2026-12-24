@@ -38,6 +38,7 @@
 #include "temp_file_os.h"
 #include "user_pages_os.h"
 #include "mcfg_os.h"
+#include "desktop_services_os.h"
 
 using namespace neko;
 
@@ -580,6 +581,13 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             const int result = neko_nv_mcfg_check();
             return result < 0 ? proc::kErrIo : result;
         }
+        case 0xd056:
+            if (arg) return proc::kErrBadArgument;
+            if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
+            // Truthful absence of specific native services, not hardware
+            // absence, an I2C transfer, or successful power management.
+            return neko_nv_acpi_namespace_check() && neko_nv_desktop_services_check()
+                ? 1 : proc::kErrIo;
         default: return proc::kErrNotSupported;
     }
 }
