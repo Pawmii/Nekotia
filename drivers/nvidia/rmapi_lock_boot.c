@@ -58,20 +58,73 @@ int neko_nv_rmapi_lock_boot_clean(void)
            neko_nv_rmapi_lock_native_idle();
 }
 
-#if !PORT_IS_FUNC_SUPPORTED(portMemExTrackingGetActiveStats)
-#error "native RM API lock fixture requires actual NVPort active allocator statistics"
+#if !PORT_IS_FUNC_SUPPORTED(portMemExTrackingGetActiveStats) || \
+    !PORT_IS_FUNC_SUPPORTED(portMemExTrackingGetTotalStats)
+#error "native RM API lock fixture requires actual NVPort active and cumulative allocator statistics"
 #endif
 static int allocation_snapshot(PORT_MEM_TRACK_ALLOCATOR_STATS *out)
 {
     return portMemExTrackingGetActiveStats(NULL, out) == NV_OK;
 }
 
+static int total_snapshot(PORT_MEM_TRACK_ALLOCATOR_STATS *out)
+{
+    return portMemExTrackingGetTotalStats(NULL, out) == NV_OK;
+}
+
+static int equal_stats(const PORT_MEM_TRACK_ALLOCATOR_STATS *a,
+                       const PORT_MEM_TRACK_ALLOCATOR_STATS *b)
+{
+    return a->numAllocations == b->numAllocations &&
+           a->allocatedSize == b->allocatedSize && a->usefulSize == b->usefulSize &&
+           a->metaSize == b->metaSize;
+}
+
 static int same_allocations(const PORT_MEM_TRACK_ALLOCATOR_STATS *before)
 {
     PORT_MEM_TRACK_ALLOCATOR_STATS now;
-    return allocation_snapshot(&now) && now.numAllocations == before->numAllocations &&
-           now.allocatedSize == before->allocatedSize && now.usefulSize == before->usefulSize &&
-           now.metaSize == before->metaSize;
+    return allocation_snapshot(&now) && equal_stats(&now, before);
+}
+
+static int same_total(const PORT_MEM_TRACK_ALLOCATOR_STATS *before)
+{
+    PORT_MEM_TRACK_ALLOCATOR_STATS now;
+    return total_snapshot(&now) && equal_stats(&now, before);
+}
+
+// Release profile tracks active count without a block-size header. Its
+// active usefulSize is therefore zero, not an allocation failure.
+// Cumulative requested bytes remain tracked unconditionally.
+static int active_growth(const PORT_MEM_TRACK_ALLOCATOR_STATS *before,
+                         const PORT_MEM_TRACK_ALLOCATOR_STATS *live)
+{
+    if (live->numAllocations <= before->numAllocations)
+        return 0;
+#if PORT_MEM_TRACK_ALLOC_SIZE
+    return live->allocatedSize > before->allocatedSize && live->usefulSize > before->usefulSize;
+#else
+    return !before->usefulSize && !live->usefulSize &&
+           before->metaSize == (NvLength)before->numAllocations * PORT_MEM_STAGING_SIZE &&
+           live->metaSize == (NvLength)live->numAllocations * PORT_MEM_STAGING_SIZE &&
+           before->allocatedSize == before->metaSize && live->allocatedSize == live->metaSize;
+#endif
+}
+
+static int total_rw_growth(const PORT_MEM_TRACK_ALLOCATOR_STATS *before,
+                          const PORT_MEM_TRACK_ALLOCATOR_STATS *after)
+{
+    return portSyncRwLockSize && after->numAllocations > before->numAllocations &&
+           after->usefulSize >= before->usefulSize &&
+           after->usefulSize - before->usefulSize >= portSyncRwLockSize &&
+           after->allocatedSize > before->allocatedSize;
+}
+
+static int fail_stage(const char *stage)
+{
+    neko_nv_log("[nvidia] RM API lock fixture failed: ");
+    neko_nv_log(stage);
+    neko_nv_log("\n");
+    return 0;
 }
 
 // Exact global RM registry, not NBSI, with a sentinel proving that an
@@ -97,7 +150,7 @@ static int lock_keys_absent(void)
 
 static int registry_absent(void)
 {
-    return !neko_nv_registry_check() && key_absent("ResmanDebugLevel") &&
+    return neko_nv_registry_boot_clean() && key_absent("ResmanDebugLevel") &&
            lock_keys_absent();
 }
 
@@ -110,29 +163,64 @@ static int real_cycle(const PORT_MEM_TRACK_ALLOCATOR_STATS *baseline,
                       NvU32 aging, int unlocked, uint64_t *previous)
 {
     uint64_t id = 0;
-    if (!cold(baseline) || neko_nv_rmapi_lock_fixture_init() != NV_OK)
+    PORT_MEM_TRACK_ALLOCATOR_STATS total_before;
+    if (!cold(baseline) || !total_snapshot(&total_before) || !portSyncRwLockSize)
+        return fail_stage("cold/cumulative baseline or native RW size");
+    NV_STATUS status = neko_nv_rmapi_lock_fixture_init();
+    if (status != NV_OK) {
+        neko_nv_log("[nvidia] RM API lock fixture constructor status ");
+        neko_nv_log_number(status);
+        neko_nv_log("\n");
         return 0;
-    // Verify the actual allocated, unused lock and its real TLS slot.
-    // A private probe acquires/releases the empty TLS entry only, never
-    // marks the current thread as holding the RM API lock.
-    int ok = neko_nv_rmapi_lock_fixture_probe(aging, unlocked, &id) &&
-             id == *previous + 1;  // no other dynamic consumer in this private TLS lifetime
-    PORT_MEM_TRACK_ALLOCATOR_STATS live;
-    ok = ok && allocation_snapshot(&live) &&
-         live.numAllocations > baseline->numAllocations &&
-         live.allocatedSize > baseline->allocatedSize &&
-         live.usefulSize > baseline->usefulSize;
+    }
+    // Measure actual constructor BEFORE any lazy per-thread TLS probe.
+    // This proves the live RW wrapper itself, not transient probe entries.
+    PORT_MEM_TRACK_ALLOCATOR_STATS live, total_live;
+    int measured = allocation_snapshot(&live) && total_snapshot(&total_live);
+    int ok = measured && active_growth(baseline, &live) &&
+             total_rw_growth(&total_before, &total_live);
+    if (!ok) {
+        fail_stage("live active/cumulative allocation evidence");
+        if (measured) {
+            neko_nv_log("[nvidia] RM API lock fixture active allocation count before/after ");
+            neko_nv_log_number(baseline->numAllocations);
+            neko_nv_log("/");
+            neko_nv_log_number(live.numAllocations);
+            neko_nv_log("; cumulative count before/after ");
+            neko_nv_log_number(total_before.numAllocations);
+            neko_nv_log("/");
+            neko_nv_log_number(total_live.numAllocations);
+            neko_nv_log("; active-byte tracking ");
+            neko_nv_log_number(PORT_MEM_TRACK_ALLOC_SIZE ? 1 : 0);
+            neko_nv_log("\n");
+        }
+    }
+    // Verify the real unused lock/slot and actual contiguous logical ID.
+    // A private probe acquires/releases the TLS entry only, never marks
+    // the current thread as holding the RM API lock.
+    if (ok) {
+        ok = neko_nv_rmapi_lock_fixture_probe(aging, unlocked, &id) &&
+             id == *previous + 1 && same_allocations(&live);
+        if (!ok) fail_stage("actual empty TLS slot/policy/contiguous ID");
+    }
     if (ok) {
         uint64_t same_id = 0;
-        // Duplicate init cannot consume an ID, replace the actual owner,
-        // change the global registry-derived policy or allocate again.
-        ok = neko_nv_rmapi_lock_fixture_init() == NV_ERR_STATE_IN_USE &&
+        PORT_MEM_TRACK_ALLOCATOR_STATS total_before_duplicate;
+        // Duplicate init cannot consume an ID, replace the real owner,
+        // change policy or consume even a cumulative allocation. Keep the
+        // transient second TLS probe outside that counter comparison.
+        ok = total_snapshot(&total_before_duplicate) &&
+             neko_nv_rmapi_lock_fixture_init() == NV_ERR_STATE_IN_USE &&
+             same_total(&total_before_duplicate) &&
              neko_nv_rmapi_lock_fixture_probe(aging, unlocked, &same_id) &&
              same_id == id && same_allocations(&live);
+        if (!ok) fail_stage("duplicate construction or slot identity");
     }
     // Actual destructor is admitted only for a known unused owner.
-    if (!neko_nv_rmapi_lock_fixture_free() || !cold(baseline)) return 0;
-    if (!neko_nv_rmapi_lock_fixture_free() || !cold(baseline)) return 0;
+    if (!neko_nv_rmapi_lock_fixture_free() || !cold(baseline))
+        return fail_stage("destructor did not restore active baseline");
+    if (!neko_nv_rmapi_lock_fixture_free() || !cold(baseline))
+        return fail_stage("duplicate destruction did not preserve baseline");
     if (ok) *previous = id;
     return ok;
 }
@@ -140,17 +228,36 @@ static int real_cycle(const PORT_MEM_TRACK_ALLOCATOR_STATS *baseline,
 static int failure_cycle(NvU32 site, const PORT_MEM_TRACK_ALLOCATOR_STATS *baseline,
                          uint64_t *previous)
 {
-    if (!cold(baseline) || !arm_fault(site)) return 0;
+    PORT_MEM_TRACK_ALLOCATOR_STATS total_before, total_after;
+    if (!cold(baseline) || !total_snapshot(&total_before) || !arm_fault(site))
+        return fail_stage("cold fault admission/baseline");
     NV_STATUS status = neko_nv_rmapi_lock_fixture_init();
     int hit = disarm_fault();
-    // The TLS fault is the documented logical ID-exhaustion result at
-    // this site, after an actual RW lock allocation. It is NOT simulated
-    // heap allocation and does not change the actual TLS counter.
-    if (status != NV_ERR_INSUFFICIENT_RESOURCES || !hit || !cold(baseline)) {
+    int is_cold = cold(baseline);
+    int measured = total_snapshot(&total_after);
+    // The TLS fault is documented logical ID exhaustion at this site.
+    // It does not exhaust/reset the real TLS namespace; cumulative
+    // statistics prove the actual prior RW lock allocation and rollback.
+    int totals_ok = measured &&
+        (site == NEKO_NV_RMAPI_LOCK_RW_ALLOC ? equal_stats(&total_before, &total_after) :
+         total_rw_growth(&total_before, &total_after));
+    if (status != NV_ERR_INSUFFICIENT_RESOURCES || !hit || !is_cold || !totals_ok) {
+        neko_nv_log("[nvidia] RM API lock fixture fault site/status/hit/cold/cumulative ");
+        neko_nv_log_number(site);
+        neko_nv_log("/");
+        neko_nv_log_number(status);
+        neko_nv_log("/");
+        neko_nv_log_number(hit != 0);
+        neko_nv_log("/");
+        neko_nv_log_number(is_cold != 0);
+        neko_nv_log("/");
+        neko_nv_log_number(totals_ok != 0);
+        neko_nv_log("\n");
         (void)neko_nv_rmapi_lock_fixture_free();
         return 0;
     }
-    if (!neko_nv_rmapi_lock_fixture_free() || !cold(baseline)) return 0;
+    if (!neko_nv_rmapi_lock_fixture_free() || !cold(baseline) || !same_total(&total_after))
+        return fail_stage("cold destruction after exact failure");
     return real_cycle(baseline, 0, 1, previous);
 }
 
@@ -162,16 +269,17 @@ int neko_nv_rmapi_lock_boot_check(void)
         !neko_nv_thread_native_idle() || !neko_nv_port_base_check() ||
         !neko_nv_log_sink_check() || !neko_nv_log_vendor_absent() ||
         !neko_nv_control_events_absent() || !registry_absent())
-        return 0;
+        return fail_stage("initial private root-only prerequisites");
 
     PORT_MEM_TRACK_ALLOCATOR_STATS outer, baseline;
     uint64_t previous = TLS_ENTRY_ID_DYNAMIC;
-    if (!allocation_snapshot(&outer)) return 0;
+    if (!allocation_snapshot(&outer)) return fail_stage("outer active allocation baseline");
     fixture_unverified = NV_TRUE;
     int registry_owned = neko_nv_registry_start();
+    uint64_t registry_generation = registry_owned ? neko_nv_registry_native_generation() : 0;
     int tls_owned = 0;
     int ok = 0;
-    if (!registry_owned || !neko_nv_registry_check() || !lock_keys_absent() ||
+    if (!registry_owned || !registry_generation || !neko_nv_registry_check() || !lock_keys_absent() ||
         !allocation_snapshot(&baseline))
         goto cleanup;
 
@@ -223,13 +331,15 @@ cleanup:
     }
     if (!neko_nv_tls_native_idle() || !neko_nv_thread_native_idle())
         return 0;
-    if (registry_owned && !neko_nv_registry_stop())
-        return 0;
+    if (registry_owned &&
+        (!registry_generation || neko_nv_registry_native_generation() != registry_generation ||
+         !neko_nv_registry_stop()))
+        return 0;  // never adopt/destroy a different actual registry owner
     if (!registry_absent() || !same_allocations(&outer))
         return 0;
     fixture_unverified = NV_FALSE;
     if (!ok || !neko_nv_init_fixture_allowed() || !neko_nv_early_assertions_clear())
-        return 0;
+        return fail_stage("cycle result or final private prerequisites");
     neko_nv_log("[nvidia] actual pinned RM API lock registry, RW allocation rollback, simulated TLS ID exhaustion and monotonic restart passed; no RM API lock acquired or OBJSYS\n");
     return 1;
 }

@@ -32,8 +32,8 @@ def derive(source):
 
     replace('#include "rmapi/rmapi.h"\n',
             '#include "rmapi/rmapi.h"\n#include "rmapi_lock_boot.h"\n'
-            '#include "native_init_patch.h"\n#include "port.h"\n',
-            "native private lock lifecycle and real TLS/port declarations")
+            '#include "native_init_patch.h"\n#include "port.h"\n#include "registry_boot.h"\n',
+            "native private lock lifecycle and real TLS/port/registry declarations")
     replace("static RMAPI_LOCK g_RmApiLock;",
             """static RMAPI_LOCK g_RmApiLock;
 /* Only the serialized global RM lifecycle owns this stage. */
@@ -113,6 +113,7 @@ _rmapiLockAlloc(void)
         return NV_ERR_STATE_IN_USE;
     NV_ASSERT_OR_RETURN(neko_nv_rmapi_lock_native_idle(), NV_ERR_INVALID_STATE);
     if (!portIsInitialized() || !neko_nv_tls_native_ready() ||
+        !neko_nv_registry_native_generation() ||
         !neko_nv_can_sleep() || g_bResServInit || g_resServ.bConstructed)
         return NV_ERR_INVALID_STATE;
 
