@@ -683,6 +683,8 @@ int main(int argc, char **argv) {
         CHECK(ioctl(fd,0xd04e,1UL)==-1 && errno==EINVAL);
         CHECK(ioctl(fd,0xd053,0UL)==1); // actual pinned NvLog/DBG allocation-failure teardown/retry; no OBJSYS
         CHECK(ioctl(fd,0xd053,1UL)==-1 && errno==EINVAL);
+        CHECK(ioctl(fd,0xd052,0UL)==1); // actual file-open lifecycle and protected current node identity
+        CHECK(ioctl(fd,0xd052,1UL)==-1 && errno==EINVAL);
     }
     CHECK(ioctl(fd,0xd03f,0UL)==1); // honest optional-service absence: no enterprise/FD/peer grants
     CHECK(ioctl(fd,0xd03f,1UL)==-1 && errno==EINVAL);
