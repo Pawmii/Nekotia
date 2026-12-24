@@ -1,0 +1,16 @@
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(std430,set=0,binding=0) readonly buffer Snapshot { uint words[]; };
+layout(rgba8,set=0,binding=1) writeonly uniform image2D result;
+void main() {
+    uvec2 p=gl_GlobalInvocationID.xy;
+    if (p.x>=words[2] || p.y>=words[3]) return;
+    uint rgb=0x19283au;
+    for (uint layer=0;layer<words[4];++layer) {
+        uint d=8u+5u*layer;
+        uint x=words[d], y=words[d+1], w=words[d+2], h=words[d+3];
+        if (p.x>=x && p.y>=y && p.x-x<w && p.y-y<h)
+            rgb=words[words[d+4]+(p.y-y)*w+(p.x-x)];
+    }
+    imageStore(result,ivec2(p),vec4(float((rgb>>16)&255u),float((rgb>>8)&255u),float(rgb&255u),255.0)/255.0);
+}

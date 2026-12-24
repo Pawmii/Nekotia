@@ -165,6 +165,9 @@ $(BUILD)/kernel/gen.o: $(GEN_CPP)
 # with its own repository only has to be cloned into user/NAME.
 
 USER_PROGRAMS := $(sort $(patsubst user/%/nekotia.json,%,$(wildcard user/*/nekotia.json)))
+ifneq ($(NV_COMPOSE_IPC_SMOKE),1)
+USER_PROGRAMS := $(filter-out vkcompfixture,$(USER_PROGRAMS))
+endif
 USER_SDK      := $(shell find sdk/Nekotia.User sdk/Nekotia.Gui -name '*.cs') $(wildcard sdk/Nekotia.Sdk/*.cs)
 USER_RT_SRCS  := runtime/user/src/user.cpp runtime/src/core/math.cpp runtime/src/freestanding/libc.cpp runtime/user/src/crt0.S \
                  runtime/src/common/exceptions.cpp runtime/src/common/jump.S
@@ -203,6 +206,9 @@ $(BUILD)/user/bin/$(1): $(BUILD)/user/$(1)/gen.o $(USER_RT_OBJS) runtime/user/li
 	$(LD) $(USER_LDFLAGS) $(USER_RT_OBJS) $(BUILD)/user/$(1)/gen.o -o $$@
 endef
 $(foreach p,$(USER_PROGRAMS),$(eval $(call user-program,$(p))))
+ifeq ($(NV_COMPOSE_IPC_SMOKE),1)
+build/user/vkcompfixture/gen/nekotia.gen.cpp: user/nekowm/GpuOffscreen.cs
+endif
 
 # ---------------------------------------------------------------- Linux programs
 #
@@ -296,6 +302,32 @@ endif
 nvidia-private-gl-overlay:
 	python3 -I scripts/nvidia-userspace.py --with-gl
 $(BUILD)/initrd.tar: nvidia-private-gl-overlay
+endif
+
+# Native App/WindowServer -> inherited shm -> Linux helper, explicitly no GPU API.
+.PHONY: test-vkcompose-transport
+test-vkcompose-transport:
+	$(MAKE) NVIDIA=0 BUILD=build/vkcompose-transport NV_COMPOSE_IPC_SMOKE=1 test
+	@for mode in bios uefi; do log=build/vkcompose-transport/test-$$mode.log; \
+	    grep -aFq 'vkcompose: IPC-only verified native surfaces layers=2 overlap=192 pixels=4096' "$$log" && \
+	    grep -aFq 'vkcompfixture: real App/WindowServer surfaces and IPC-only helper passed' "$$log" || exit 1; done
+ifeq ($(NV_COMPOSE_IPC_SMOKE),1)
+ifneq ($(NVIDIA):$(BUILD):$(MAKECMDGOALS),0:build/vkcompose-transport:test)
+$(error native compositor transport requires its isolated, non-NVIDIA integration test)
+endif
+ifeq ($(strip $(OVMF)),)
+$(error native compositor transport requires both BIOS and UEFI)
+endif
+ifneq ($(filter 1,$(NV_PRIVATE_STACK) $(NV_PRIVATE_GL_STACK) $(NV_DMAR_SMOKE) $(NV_HEADLESS_SMOKE) $(NV_LOADER_SMOKE)),)
+$(error compositor transport cannot load other special/private stacks)
+endif
+ifneq ($(strip $(DEADLINE_PROFILE) $(NV_FW_REJECTION)),)
+$(error compositor transport cannot combine with other diagnostic profiles)
+endif
+.PHONY: vkcompose-oss-overlay
+vkcompose-oss-overlay:
+	bash tests/drivers/nvidia/vkcompose-oss.sh --guest-overlay
+$(BUILD)/initrd.tar: vkcompose-oss-overlay
 endif
 
 # Real, unmodified open glibc/loader; no vendor ICD. Independent of all regular ISO targets.
@@ -474,6 +506,7 @@ $(BUILD)/initrd.tar: $(DRIVER_FILES) $(DRIVER_LICENSES) $(NV_FIRMWARE) $(USER_BI
 	$(if $(filter 1,$(NV_PRIVATE_STACK)),tar --concatenate --file=$@ build/nvidia-userspace-overlay.tar)
 	$(if $(filter 1,$(NV_PRIVATE_GL_STACK)),tar --concatenate --file=$@ build/nvidia-gl-userspace-overlay.tar)
 	$(if $(filter 1,$(NV_LOADER_SMOKE)),tar --concatenate --file=$@ build/vkprobe-oss/guest-overlay.tar)
+	$(if $(filter 1,$(NV_COMPOSE_IPC_SMOKE)),tar --concatenate --file=$@ build/vkcompose-oss/guest-overlay.tar)
 	@echo "initrd: $@ ($$(du -h $@ | cut -f1), $$(tar -tf $@ | wc -l) entries)"
 
 $(BUILD)/limine.conf: boot/limine.conf

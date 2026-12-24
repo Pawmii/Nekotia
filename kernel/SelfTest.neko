@@ -92,6 +92,10 @@ public static unsafe class SelfTest
         Networking();
         UserMode();
         Nvidia();
+        if (Kernel.IntegrationTests && !Kernel.Info->Hosted && Vfs.Exists("/etc/vkcompose-transport-test")) {
+            long status = RunAndWait("vkcompfixture", "--ipc-only");
+            Check(status == 0, "compositor: genuine native windows through inherited shm (IPC-only, no GPU)");
+        }
         if (Kernel.IntegrationTests && !Kernel.Info->Hosted && Vfs.Exists("/etc/vkprobe-loader-test"))
         {
             long status = RunAndWait("vkprobe", "--loader-only");

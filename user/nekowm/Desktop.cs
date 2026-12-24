@@ -76,11 +76,21 @@ public static unsafe class Desktop
 
     static InputDevice _input;
     static bool _stats;    // nekowm -v: frame timings on stdout every 2 s
+    static bool _gpuCheck;
+    static uint _gpuChild;
+    static ulong _gpuSince;
+    static bool _gpuTimedOut;
+
     static ulong _mhz;
 
     public static int Main(string[] args)
     {
-        _stats = args.Length > 0 && Str.Equals(args[0], "-v");
+        for (int i = 0; i < args.Length; i++) {
+            if (Str.Equals(args[i], "-v")) _stats = true;
+            if (Str.Equals(args[i], "--gpu-offscreen-check")) _gpuCheck = true;
+        }
+        if (_gpuCheck)
+            Console.WriteLine("nekowm: explicit offscreen GPU check; waiting for overlapping double-buffered windows");
         _mhz = CpuMhz();
         Output = Memory.New<Screen>();
         long r = Screen.Open(0, out *Output);
@@ -122,9 +132,53 @@ public static unsafe class Desktop
         DamageAll();
         Run();
 
+        if (_gpuChild != 0) {
+            Process.Kill(_gpuChild);
+            Process.Wait(_gpuChild);
+        }
         _input.Close();
         Output->Close();
         return 0;
+    }
+
+    public static void TryGpuOffscreen()
+    {
+        if (!_gpuCheck)
+            return;
+        long pid = GpuOffscreen.Start(Width, Height, Stack, StackCount, false);
+        if (pid == Process.ErrNotFound)
+            return;
+        _gpuCheck = false; // at most one child, even on error
+        if (pid <= 0) {
+            Console.WriteLine("nekowm: offscreen GPU helper unavailable");
+            return;
+        }
+        _gpuChild = (uint)pid;
+        _gpuSince = Time.UptimeMs();
+        Console.WriteLine("nekowm: private offscreen composition helper started; CPU present unchanged");
+    }
+
+    static void ReapGpuOffscreen()
+    {
+        if (_gpuChild == 0)
+            return;
+        ProcessInfo info = default;
+        for (uint i = 0; Process.GetInfo(i, out info); i++) {
+            if (info.Pid != _gpuChild)
+                continue;
+            if (info.State == 1) {
+                long status = Process.Wait(_gpuChild);
+                _gpuChild = 0;
+                Console.WriteLine($"nekowm: offscreen helper exit {status}; CPU presentation unchanged");
+                return;
+            }
+            break;
+        }
+        if (!_gpuTimedOut && Time.UptimeMs() - _gpuSince > 30000) {
+            _gpuTimedOut = true;
+            Process.Kill(_gpuChild);
+            Console.WriteLine("nekowm: offscreen helper timed out; CPU presentation unchanged");
+        }
     }
 
     // ---------------------------------------------------------------- main loop
@@ -169,6 +223,7 @@ public static unsafe class Desktop
                 WindowServer.SendFrames();
                 nextFrame = Output->NextVblankMs();
             }
+            ReapGpuOffscreen();
             if (_stats && Time.UptimeMs() - lastReport >= 2000) {
                 Render.Report(_mhz, Time.UptimeMs() - lastReport);
                 lastReport = Time.UptimeMs();

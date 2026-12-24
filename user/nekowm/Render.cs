@@ -95,6 +95,7 @@ public static unsafe class Render
             Pixels += (ulong)r.Area;
             ComposeRect(b, r);
         }
+        Desktop.TryGpuOffscreen(); // optional immutable content snapshot, never replaces CPU Back
         ulong t = Time.Cycles();
         fixed (Damage* d = &Desktop.Dirty) {
             Desktop.Output->PresentFrame(d);   // flip to the new frame, or copy it to the screen
