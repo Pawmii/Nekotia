@@ -130,8 +130,19 @@ ClaimResult claim_fixture(OwnerLease& lease, uint32_t& observed_command) {
         }
     }
     pci::FixtureBarFact fact{};
-    if (fixture >= pci::count() || !pci::fixture_bar_fact(fixture, fact))
+    if (fixture >= pci::count() || !pci::fixture_bar_fact(fixture, fact)) {
+        if (const auto* d = pci::get(fixture)) {
+            term::write("[owned-mmio] emulated identity class/subclass/prog/revision/pin/BAR0 flags/bytes: ");
+            term::write_udec(d->class_code); term::write("/");
+            term::write_udec(d->subclass); term::write("/");
+            term::write_udec(d->prog_if); term::write("/");
+            term::write_udec(d->revision); term::write("/");
+            term::write_udec(d->irq_pin); term::write("/");
+            term::write_udec(d->bar_flags[0]); term::write("/");
+            term::write_udec(d->bar_size[0]); term::write("\n");
+        }
         return claim_denied("live emulated BAR identity/resource");
+    }
     if (!physical_unclaimed(fact.base, fact.bytes)) return claim_denied("boot memory range");
     term::write("[owned-mmio] live PCI command "); term::write_udec(fact.command); term::write("\n");
 

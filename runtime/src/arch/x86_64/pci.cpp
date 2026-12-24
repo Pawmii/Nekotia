@@ -749,13 +749,16 @@ bool fixture_bar_fact(uint32_t index, FixtureBarFact& out) {
     // This is a factual lookup, not a mapping or reservation capability.
     sync::ScopedLock guard(g_reservation_lock);
     const auto* d = dev_at(index);
+    // QEMU v11.1.3 pci-testdev sets PCI_CLASS_OTHERS (0x00ff) via
+    // pci_config_set_class(), a little-endian 16-bit class/subclass field.
+    // Keep this exact emulated identity: base class 0x00, subclass 0xff.
     if (!d || d->segment != 0 || d->header_type != 0 ||
         d->vendor_id != 0x1b36 || d->device_id != 0x0005 ||
-        d->class_code != 0xff || d->subclass != 0 || d->prog_if != 0 || d->revision != 0 ||
+        d->class_code != 0 || d->subclass != 0xff || d->prog_if != 0 || d->revision != 0 ||
         d->irq_pin || d->bar_flags[0] || d->bar_size[0] != pmm::kPageSize ||
         !d->bar_address[0] || (d->bar_address[0] & (pmm::kPageSize - 1))) return false;
     uint32_t cls, header, command;
-    if (config_read(index, 8, 4, cls) != ConfigResult::Ok || cls != 0xff000000u ||
+    if (config_read(index, 8, 4, cls) != ConfigResult::Ok || cls != 0x00ff0000u ||
         config_read(index, 0xc, 4, header) != ConfigResult::Ok || ((header >> 16) & 0x7f) != 0 ||
         config_read(index, 4, 2, command) != ConfigResult::Ok) return false;
     display::ApertureSpan spans[6]{};
