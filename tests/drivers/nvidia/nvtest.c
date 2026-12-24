@@ -47,6 +47,8 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, 0xd002, (unsigned long)count) == -1 && errno == EINVAL);
     CHECK(ioctl(fd, 0xd020, (unsigned long)count) == -1 && errno == EINVAL);
     CHECK(ioctl(fd, 0xd02d, (unsigned long)count) == -1 && errno == EINVAL);
+    CHECK(ioctl(fd, 0xd02d, ~0UL) == 1); // pure conversion fixture: never a live adapter/owner
+    CHECK(ioctl(fd, 0xd02e, 0UL) == 1);  // public fixed-vector interoperability only
     CHECK(ioctl(fd, 0xd021, 0UL) == EXPECT_FW_MASK);
     CHECK(ioctl(fd, 0xd024, 0UL) == 1);
     CHECK(ioctl(fd, 0xd026, 0UL) == !!(EXPECT_FW_MASK & 1));
