@@ -48,6 +48,7 @@
 #include "rmapi_cache_os.h"
 #include "server_boot.h"
 #include "oplog_boot.h"
+#include "sys_export_cache_boot.h"
 #include "native_init_patch.h"
 
 using namespace neko;
@@ -296,6 +297,16 @@ bool check_base_resource_handoff() {
               neko_nv_control_events_absent();
     }
     if (ok) {
+        // Actual typed cache storage from the one pinned system unit. No
+        // export entries, client or OBJSYS object ever exists here.
+        ok = neko_nv_sys_export_cache_boot_check();
+        if (!neko_nv_sys_export_cache_boot_clean())
+            panic("nvidia: private system export-cache fixture left unverified native owner");
+        ok &= neko_nv_port_base_check() && neko_nv_caps_root_check() &&
+              neko_nv_log_sink_check() && neko_nv_log_vendor_absent() &&
+              neko_nv_control_events_absent();
+    }
+    if (ok) {
         // Actual NvLog/TLS reference and DBG lock, before any global
         // thread-state database. Check actual nested reference and lock
         // identity, and distinct native sink + root ownership.
@@ -330,6 +341,8 @@ bool check_base_resource_handoff() {
         panic("nvidia: private resource-server storage still live before base rollback");
     if (!neko_nv_oplog_boot_clean())
         panic("nvidia: operational-event-log still live before base rollback");
+    if (!neko_nv_sys_export_cache_boot_clean())
+        panic("nvidia: private system export-cache still live before base rollback");
     if (vendor && !neko_nv_log_vendor_stop()) return false;
     // This private owner has exactly one base reference left. A status
     // mismatch may be an ordinary fixture failure, but a real unresolved
@@ -541,6 +554,8 @@ int64_t driver_load() {
             panic("nvidia: private resource-server storage still owned at failed module load");
         if (!neko_nv_oplog_boot_clean())
             panic("nvidia: operational-event-log still owned at failed module load");
+        if (!neko_nv_sys_export_cache_boot_clean())
+            panic("nvidia: private system export-cache still owned at failed module load");
         // The base's true zero-ref/child-owner predicate also covers early
         // failures (including unsuccessful vendor or TLS stop) that could
         // otherwise return with actual module-owned state still live.

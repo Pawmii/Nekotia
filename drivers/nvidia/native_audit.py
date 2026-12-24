@@ -240,6 +240,10 @@ COMPILED_REPLACEMENTS = {
                        ("threadStateGlobalAlloc", "threadStateGlobalFree", "neko_nv_thread_native_idle")),
     "os_stubs.o": ("os-stubs-native.o", "os_stubs.c",
                    ("osInitGetAcpiTable", "osGetAcpiTable")),
+    "system.o": ("system-export-native.o", "system.c",
+                 ("coreInitializeRm", "coreShutdownRm", "RmInitRm", "RmDestroyRm",
+                  "sysConstruct_IMPL", "sysDestruct_IMPL", "neko_nv_sys_export_cache_fixture_init",
+                  "neko_nv_sys_export_cache_fixture_cold", "neko_nv_sys_export_cache_fixture_free")),
     "op_event_log.o": ("oplog-native.o", "op_event_log.c",
                        ("opEventLogConstruct", "opEventLogDestruct", "opEventLogAppend",
                         "opevtlogRegisterBind", "neko_nv_oplog_native_idle",
@@ -383,6 +387,54 @@ def oplog_boot_provenance(manifest, source_dir, raw_by_name):
                 "neko_nv_oplog_boot_clean", "neko_nv_oplog_alloc_fault"))):
         raise RuntimeError("unverified exact native operational-event-log fixture/derivative")
     return {obj.name: row}
+
+
+# One exact system source lineage: the existing genuine g_pSys and original
+# checked OS registry status boundary, plus the private typed cache storage.
+SYSTEM_EXPORT_SOURCE = "src/kernel/core/system.c"
+SYSTEM_EXPORT_SHA = "418f7bef6ca255f5a9e6a9e3cff2f011adfe6968b7f07d5ff5772c8ff5f41b29"
+SYSTEM_EXPORT_EVIDENCE = {
+    "generated/g_system_nvoc.h": "37d1deed2d3154df4b45785154991c77f7aa272b94d9c247d07124141182be77",
+    "generated/g_system_nvoc.c": "d1880d86731f0df26e9d9736a2961a922e6adb32e59da6b74b4b9c8104f99a52",
+    "src/libraries/containers/multimap.c": "76a1b6b323b7c1a183d3860cb3930dadb688ce545f8700e55ce58047f72827e7",
+    "src/libraries/containers/map.c": "40c3f3906053a4f13dd43bd9d03a079428d8c5346fabd7f399c9402dd9d2d77c",
+    "src/kernel/mem_mgr/mem_export.c": "5e65d8a8d3965e5d2fe998ebbc9e1b9bc91d30b81a4d5a2c338d63fdf386b21c",
+}
+SYSTEM_EXPORT_CALLER = "    status = osRmInitRm();\n    if (status != NV_OK)\n        goto failed;"
+
+
+def system_export_provenance(manifest, source_dir, raw_by_name):
+    obj = raw_by_name.get("system-export-native.o")
+    helper = raw_by_name.get("sys_export_cache_boot.o")
+    if not obj and not helper:
+        if manifest:
+            raise RuntimeError("system cache manifest without actual derivative providers")
+        return {}
+    if not obj or not helper or not manifest:
+        raise RuntimeError("actual typed system cache derivative, fixture and provenance required")
+    data = json.loads(manifest.read_text())
+    rows = data.get("units", [])
+    if (data.get("vendor_version") != "620.73.04" or len(rows) != 1 or
+            data.get("generator_sha256") != hashlib.sha256(
+                (source_dir / "system_export_patch.py").read_bytes()).hexdigest() or
+            data.get("evidence_inputs") != SYSTEM_EXPORT_EVIDENCE):
+        raise RuntimeError("unverified pinned system cache generator/evidence provenance")
+    row = rows[0]
+    generated = manifest.parent / "system.c"
+    if (manifest.resolve().parent.parent != obj.resolve().parent or
+            helper.resolve().parent != obj.resolve().parent or
+            row.get("generated") != "system.c" or row.get("original") != SYSTEM_EXPORT_SOURCE or
+            row.get("original_sha256") != SYSTEM_EXPORT_SHA or row.get("generated_sha256") != hashlib.sha256(
+                generated.read_bytes()).hexdigest() or not row.get("changes") or
+            row.get("preserved_os_registry_status_caller") is not True or
+            generated.read_text().count(SYSTEM_EXPORT_CALLER) != 1 or
+            nm(obj).get("g_pSys") != "B" or
+            not source_identity(helper, "sys_export_cache_boot.c") or
+            not all(nm(helper).get(n) == "T" for n in ("neko_nv_sys_export_cache_boot_check",
+                "neko_nv_sys_export_cache_boot_clean", "neko_nv_sys_export_cache_alloc_fault",
+                "neko_nv_sys_export_cache_fixture_allowed"))):
+        raise RuntimeError("unverified exact native typed system cache fixture/derivative")
+    return {obj.name: {**row, "pinned_evidence_inputs": data["evidence_inputs"]}}
 
 
 # Actual private resource-server storage is retained in the signed adapter;
@@ -686,7 +738,8 @@ def annotate_raw_link(raw_link, kernel):
 
 def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=None,
                gpu_lock_manifest=None, rmapi_cache_manifest=None, rmapi_lock_manifest=None,
-               osinit_registry_manifest=None, server_boot_manifest=None, oplog_boot_manifest=None):
+               osinit_registry_manifest=None, server_boot_manifest=None, oplog_boot_manifest=None,
+               system_export_manifest=None):
     raw_by_name = {p.name: p for p in raw}
     raw_names = set(raw_by_name)
     provenance = native_init_provenance(native_init_manifest, source_dir, raw_by_name)
@@ -696,6 +749,16 @@ def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=No
     provenance.update(osinit_registry_provenance(osinit_registry_manifest, source_dir, raw_by_name))
     provenance.update(server_boot_provenance(server_boot_manifest, source_dir, raw_by_name))
     provenance.update(oplog_boot_provenance(oplog_boot_manifest, source_dir, raw_by_name))
+    provenance.update(system_export_provenance(system_export_manifest, source_dir, raw_by_name))
+    if "system-export-native.o" in raw_names:
+        originals = [p for p in vendor_units if p.name == "system.o"]
+        if (len(originals) != 1 or not source_identity(originals[0], "system.c") or
+                nm(originals[0]).get("g_pSys") != "B" or
+                not all(nm(originals[0]).get(n) == "T" for n in
+                        ("coreInitializeRm", "coreShutdownRm", "RmInitRm", "RmDestroyRm",
+                         "sysConstruct_IMPL", "sysDestruct_IMPL")) or
+                "neko_nv_sys_export_cache_fixture_init" in nm(originals[0])):
+            raise RuntimeError("expected exactly one actual original pinned system.c unit")
     if "port-core-native.o" in raw_names:
         originals = [p for p in vendor_units if p.name == "core.o"]
         if (len(originals) != 1 or not source_identity(originals[0], "core.c") or
@@ -904,6 +967,7 @@ def main():
     ap.add_argument("--osinit-registry-manifest", type=Path)
     ap.add_argument("--server-boot-manifest", type=Path)
     ap.add_argument("--oplog-boot-manifest", type=Path)
+    ap.add_argument("--system-export-manifest", type=Path)
     ap.add_argument("providers", type=Path, nargs="*")
     a = ap.parse_args()
     if a.self_test:
@@ -1022,6 +1086,28 @@ def main():
             "retained_private_lifecycle_symbols": retained,
             "raw_replacement_source": "src/libraries/nvport/core/core.c",
             "limitation": "read-only actual private Port init count, actual native log startup status and private existing owner rollback; no refcount writes beyond original vendor initialization/shutdown, no full coreInitializeRm"})
+    if any(p.name == "system-export-native.o" for p in a.raw_provider):
+        system_cache_roots = {"g_pSys", "neko_nv_sys_export_cache_boot_check",
+            "neko_nv_sys_export_cache_boot_clean", "neko_nv_sys_export_cache_fixture_allowed",
+            "neko_nv_sys_export_cache_fixture_cold", "neko_nv_sys_export_cache_fixture_live",
+            "neko_nv_sys_export_cache_fixture_init", "neko_nv_sys_export_cache_fixture_duplicate",
+            "neko_nv_sys_export_cache_fixture_lock_check", "neko_nv_sys_export_cache_fixture_free",
+            "neko_nv_sys_export_cache_alloc_fault"}
+        retained = sorted(system_cache_roots & set(prelink) & set(final))
+        if (set(retained) != system_cache_roots or prelink.get("g_pSys") != "B" or final.get("g_pSys") != "B"):
+            raise RuntimeError("actual signed private typed system cache storage/real g_pSys incomplete")
+        full_system = {"coreInitializeRm", "coreShutdownRm", "RmInitRm", "RmDestroyRm",
+                       "sysConstruct_IMPL", "sysDestruct_IMPL", "rmapiInitialize", "rmapiShutdown",
+                       "osRmInitRm", "RmShutdownRm", "memoryexportConstruct_IMPL", "memoryexportControl_IMPL",
+                       "memoryexportCtrlExportMem_IMPL", "memoryexportCtrlImportMem_IMPL", "serverAllocClient"}
+        if full_system & (set(prelink) | set(final)):
+            raise RuntimeError("full system/client/memory export operations retained in signed probe")
+        report["native_foundations"].append({
+            "facility": "pinned-private-typed-system-memory-export-cache-storage",
+            "retained_private_lifecycle_symbols": retained,
+            "raw_replacement_source": SYSTEM_EXPORT_SOURCE,
+            "preserved_OS_registry_status_caller": True,
+            "limitation": "actual private typed empty storage with RW lock rollback/retirement, existing genuine g_pSys; no OBJSYS, export entries, clients or permission, full system initialization not executed"})
     if any(p.name == "oplog-native.o" for p in a.raw_provider):
         oplog_roots = {"opEventLogConstruct", "opEventLogDestruct",
                        "neko_nv_oplog_native_idle", "neko_nv_oplog_native_empty",
@@ -1145,7 +1231,8 @@ def main():
         raw_inputs, replacements, raw_aliases, release_only = select_raw(
             vendor_units, a.raw_provider + raw_only, providers, a.source_dir, a.native_init_manifest,
             a.gpu_lock_manifest, a.rmapi_cache_manifest, a.rmapi_lock_manifest,
-            a.osinit_registry_manifest, a.server_boot_manifest, a.oplog_boot_manifest)
+            a.osinit_registry_manifest, a.server_boot_manifest, a.oplog_boot_manifest,
+            a.system_export_manifest)
         report["raw_combined_link"] = link_attempt(a.ld, a.out, raw_inputs, "raw-combined")
         report["raw_combined_link"]["vendor_unit_count"] = len(vendor_units)
         report["raw_combined_link"]["input_object_count"] = len(raw_inputs)
