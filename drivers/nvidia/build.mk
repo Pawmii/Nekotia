@@ -86,7 +86,7 @@ $(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o &: $(NV_ROOT)/.ready drivers/nvidia/rm.m
         drivers/nvidia/mmio.c drivers/nvidia/mmio.h drivers/nvidia/bindata.h \
         drivers/nvidia/log.h drivers/nvidia/log_format.c drivers/nvidia/log_sink.c drivers/nvidia/log_boot.c \
         drivers/nvidia/registry_boot.c drivers/nvidia/registry_boot.h \
-        drivers/nvidia/adapter_state.c drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h \
+        drivers/nvidia/adapter_state.c drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h drivers/nvidia/dma_topology.h \
         drivers/nvidia/nvlink_os.c drivers/nvidia/nvlink_os_bridge.h \
         drivers/nvidia/spdm_os.c drivers/nvidia/spdm_os.h drivers/nvidia/spdm_os_config.h drivers/nvidia/mbedtls.mk drivers/nvidia/file_state.h
 	@mkdir -p $(@D)
@@ -119,7 +119,11 @@ $(MOD)/nvidia.file_state.o: drivers/nvidia/file_state.cpp drivers/nvidia/file_st
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
-$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h drivers/nvidia/spdm_os.h
+$(MOD)/nvidia.dma_topology.o: drivers/nvidia/dma_topology.cpp drivers/nvidia/dma_topology.h
+	@mkdir -p $(@D)
+	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
+
+$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h drivers/nvidia/spdm_os.h drivers/nvidia/dma_topology.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
@@ -127,7 +131,7 @@ $(MOD)/nvidia.fw.o: drivers/nvidia/firmware.cpp drivers/nvidia/bridge.h drivers/
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -I$(MONO) -c $< -o $@
 
-NV_DRIVER_OBJECTS := $(addprefix $(MOD)/,nvidia.o nvidia.fw.o nvidia.rm.o nvidia.port.o nvidia.os.o nvidia.pages.o nvidia.pci.o nvidia.irq.o nvidia.mmio.o nvidia.file_state.o)
+NV_DRIVER_OBJECTS := $(addprefix $(MOD)/,nvidia.o nvidia.fw.o nvidia.rm.o nvidia.port.o nvidia.os.o nvidia.pages.o nvidia.pci.o nvidia.irq.o nvidia.mmio.o nvidia.file_state.o nvidia.dma_topology.o)
 $(MOD)/nvidia.prelink $(MOD)/nvidia.drv: $(NV_DRIVER_OBJECTS)
 
 # Build an intentionally non-shippable full vendor closure, with the same

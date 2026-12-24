@@ -17,6 +17,7 @@
 #include "nvlink_os_bridge.h"
 #include "file_state.h"
 #include "spdm_os.h"
+#include "dma_topology.h"
 
 using namespace neko;
 
@@ -206,6 +207,9 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             return neko_nv_adapter_state_check(adapters[arg].state) ? 1 : proc::kErrIo;
         case 0xd02e: return neko_nv_spdm_check() ? 1 : proc::kErrIo;
         case 0xd02f: return neko_nv_ctl_checks(static_cast<int64_t>(arg));
+        case 0xd030:
+            if (arg > 2) return proc::kErrBadArgument;
+            return neko_nv_dma_topology_check(static_cast<int>(arg)) ? 1 : proc::kErrIo;
         default: return proc::kErrNotSupported;
     }
 }
