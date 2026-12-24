@@ -30,7 +30,9 @@ NEKO_SPDM_EXPORTS := neko_nv_spdm_check \
 	libspdm_x509_get_serial_number libspdm_x509_get_signature_algorithm libspdm_x509_get_extension_data \
 	libspdm_x509_get_key_usage libspdm_x509_get_extended_key_usage libspdm_x509_get_extended_basic_constraints \
 	libspdm_x509_get_validity libspdm_x509_set_date_time libspdm_x509_compare_date_time \
-	libspdm_x509_get_cert_from_cert_chain
+	libspdm_x509_get_cert_from_cert_chain \
+	neko_nv_spdm_public_verify_check libspdm_ec_get_public_key_from_x509 libspdm_ec_free libspdm_ecdsa_verify \
+	libspdm_rsa_get_public_key_from_x509 libspdm_rsa_free libspdm_rsa_pss_verify
 NEKO_SPDM_ROOTS := $(foreach fn,$(NEKO_SPDM_EXPORTS),-u $(fn))
 
 $(NEKO_MBEDTLS_READY): $(NEKO_MBEDTLS_ARCHIVE) $(NEKO_NV)/mbedtls.mk
@@ -58,7 +60,7 @@ $(OUTPUTDIR)/spdm_os.o: $(NEKO_NV)/spdm_os.c $(NEKO_NV)/spdm_os.h $(NEKO_MBEDTLS
 		$(addprefix -I,$(LIBSPDM_INCLUDES)) $(addprefix -D,$(LIBSPDM_DEFINES)) \
 		-Wall -Werror -c $< -o $@
 
-$(OUTPUTDIR)/spdm_x509_os.o: $(NEKO_NV)/spdm_x509_os.c $(NEKO_NV)/spdm_x509_os.h $(NEKO_NV)/spdm_x509_public_test.h $(NEKO_MBEDTLS_CONFIG) $(NEKO_MBEDTLS_READY)
+$(OUTPUTDIR)/spdm_x509_os.o: $(NEKO_NV)/spdm_x509_os.c $(NEKO_NV)/spdm_x509_os.h $(NEKO_NV)/spdm_x509_public_test.h $(NEKO_NV)/spdm_public_verify_test.h $(NEKO_MBEDTLS_CONFIG) $(NEKO_MBEDTLS_READY)
 	$(CC) $(CFLAGS) $(NEKO_MBEDTLS_CCFLAGS) $(NEKO_MBEDTLS_FLAGS) \
 		$(addprefix -I,$(LIBSPDM_INCLUDES)) $(addprefix -D,$(LIBSPDM_DEFINES)) \
 		-Wall -Werror -c $< -o $@

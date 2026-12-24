@@ -10,6 +10,9 @@
 #include "mbedtls/asn1.h"
 #include "mbedtls/oid.h"
 #include "mbedtls/x509_crt.h"
+#include "mbedtls/ecp.h"
+#include "mbedtls/ecdsa.h"
+#include "mbedtls/rsa.h"
 #include "mbedtls/platform_util.h"
 // Exact declarations from 3.6.2 library/x509_internal.h for two official
 // syntax helpers. Keep the adapter on public certificate fields; importing
@@ -20,6 +23,7 @@ extern int mbedtls_x509_get_time(unsigned char **p, const unsigned char *end, mb
 extern int mbedtls_x509_get_key_usage(unsigned char **p, const unsigned char *end, unsigned int *key_usage);
 #include "spdm_x509_os.h"
 #include "spdm_x509_public_test.h"
+#include "spdm_public_verify_test.h"
 
 #define MAX_CERT_BYTES LIBSPDM_MAX_CERT_CHAIN_SIZE
 #define MAX_EXTENSIONS 64u
@@ -403,8 +407,149 @@ bool libspdm_x509_get_cert_from_cert_chain(const uint8_t *chain, size_t size, co
     return true;
 }
 
-// No libspdm_x509_verify_cert(_chain), public/private-key operation, device
-// trust acceptance or libspdm_check_crypto_backend provider in this subset.
+// Public keys are owned separately from the parsed certificate and are not
+// trusted merely because extraction succeeds. Contexts are opaque to the
+// caller; the libspdm owner serializes use and releases its successful
+// extraction exactly once. No private-key import or signing context exists.
+_Static_assert(LIBSPDM_ECDSA_P384_SUPPORT && !LIBSPDM_ECDSA_P256_SUPPORT && !LIBSPDM_ECDSA_P521_SUPPORT &&
+               LIBSPDM_RSA_PSS_3072_SUPPORT && !LIBSPDM_RSA_PSS_2048_SUPPORT && !LIBSPDM_RSA_PSS_4096_SUPPORT &&
+               LIBSPDM_SHA256_SUPPORT && LIBSPDM_SHA384_SUPPORT && !LIBSPDM_SHA512_SUPPORT,
+               "review pinned public verification capability policy");
+typedef enum { PublicEc = 1, PublicRsa = 2 } PublicKind;
+typedef struct {
+    mbedtls_pk_context pk;
+    PublicKind kind;
+} PublicKey;
+
+static PublicKey *public_key_new(PublicKind kind)
+{
+    PublicKey *key = neko_spdm_calloc(1, sizeof(*key));
+    if (key) {
+        mbedtls_pk_init(&key->pk);
+        key->kind = kind;
+    }
+    return key;
+}
+static void public_key_destroy(PublicKey *key)
+{
+    if (!key) return;
+    mbedtls_pk_free(&key->pk);
+    mbedtls_platform_zeroize(key, sizeof(*key));
+    neko_spdm_free(key);
+}
+static bool public_key_matches(const PublicKey *key, PublicKind kind)
+{
+    if (!key || key->kind != kind) return false;
+    mbedtls_pk_type_t type = mbedtls_pk_get_type(&key->pk);
+    if (kind == PublicRsa) return type == MBEDTLS_PK_RSA;
+    return kind == PublicEc && (type == MBEDTLS_PK_ECKEY || type == MBEDTLS_PK_ECDSA);
+}
+static bool supported_ec(PublicKey *key)
+{
+    if (!public_key_matches(key, PublicEc)) return false;
+    mbedtls_ecp_keypair *ec = mbedtls_pk_ec(key->pk);
+    // This exact pinned protocol configuration enables only ECDSA P-384.
+    return ec && mbedtls_ecp_keypair_get_group_id(ec) == MBEDTLS_ECP_DP_SECP384R1 &&
+           mbedtls_pk_get_bitlen(&key->pk) == 384;
+}
+static bool valid_rsa_public(PublicKey *key)
+{
+    if (!public_key_matches(key, PublicRsa)) return false;
+    mbedtls_rsa_context *rsa = mbedtls_pk_rsa(key->pk);
+    if (!rsa || mbedtls_rsa_check_pubkey(rsa) != 0) return false;
+    size_t bits = mbedtls_rsa_get_bitlen(rsa);
+    // Extraction itself creates only public metadata. The actual PSS
+    // verifier below enforces the narrower pinned RSA3072 protocol policy.
+    return bits == 2048 || bits == 3072 || bits == 4096;
+}
+static bool public_from_cert(const uint8_t *cert, size_t size, void **out, PublicKind kind)
+{
+    if (!out || overlaps(out, sizeof(*out), cert, size)) return false;
+    mbedtls_x509_crt *crt = cert_parse(cert, size);
+    if (!crt) return false;
+    PublicKey *key = NULL;
+    bool ok = false;
+    // Parse an exact public SubjectPublicKeyInfo copy with the documented PK
+    // API. No struct-private field access or transfer of parser internals.
+    if (crt->pk_raw.len && in_cert(crt, crt->pk_raw.p, crt->pk_raw.len)) {
+        key = public_key_new(kind);
+        if (key && mbedtls_pk_parse_public_key(&key->pk, crt->pk_raw.p, crt->pk_raw.len) == 0)
+            ok = kind == PublicEc ? supported_ec(key) : valid_rsa_public(key);
+    }
+    cert_free(crt); // extracted public components have independent lifetime
+    if (!ok) { public_key_destroy(key); return false; }
+    *out = key; // publish only after a fully validated public import
+    return true;
+}
+
+bool libspdm_ec_get_public_key_from_x509(const uint8_t *cert, size_t size, void **context)
+{ return public_from_cert(cert, size, context, PublicEc); }
+void libspdm_ec_free(void *context)
+{
+    PublicKey *key = context;
+    if (public_key_matches(key, PublicEc)) public_key_destroy(key);
+}
+bool libspdm_rsa_get_public_key_from_x509(const uint8_t *cert, size_t size, void **context)
+{ return public_from_cert(cert, size, context, PublicRsa); }
+void libspdm_rsa_free(void *context)
+{
+    PublicKey *key = context;
+    if (public_key_matches(key, PublicRsa)) public_key_destroy(key);
+}
+
+// Exact negotiated hash NIDs and lengths (no legacy/other digest fallback).
+static mbedtls_md_type_t public_verify_hash(size_t nid, size_t length)
+{
+    if (nid == LIBSPDM_CRYPTO_NID_SHA256 && length == 32) return MBEDTLS_MD_SHA256;
+    if (nid == LIBSPDM_CRYPTO_NID_SHA384 && length == 48) return MBEDTLS_MD_SHA384;
+    return MBEDTLS_MD_NONE;
+}
+bool libspdm_ecdsa_verify(void *context, size_t hash_nid,
+                         const uint8_t *hash, size_t hash_size,
+                         const uint8_t *signature, size_t sig_size)
+{
+    PublicKey *key = context;
+    if (public_verify_hash(hash_nid, hash_size) == MBEDTLS_MD_NONE || !buffer_ok(hash, hash_size) ||
+        sig_size != 96 || !buffer_ok(signature, sig_size) || !supported_ec(key)) return false;
+    mbedtls_ecp_group group;
+    mbedtls_ecp_point public_point;
+    mbedtls_mpi r, s;
+    mbedtls_ecp_group_init(&group);
+    mbedtls_ecp_point_init(&public_point);
+    mbedtls_mpi_init(&r);
+    mbedtls_mpi_init(&s);
+    // Exact libspdm raw P-384 R||S encoding. Official export receives NULL
+    // for the private scalar: only public group/point enter verification.
+    int result = mbedtls_ecp_export(mbedtls_pk_ec(key->pk), &group, NULL, &public_point);
+    if (!result) result = mbedtls_ecp_check_pubkey(&group, &public_point);
+    if (!result) result = mbedtls_mpi_read_binary(&r, signature, 48);
+    if (!result) result = mbedtls_mpi_read_binary(&s, signature + 48, 48);
+    if (!result) result = mbedtls_ecdsa_verify(&group, hash, hash_size, &public_point, &r, &s);
+    mbedtls_mpi_free(&s);
+    mbedtls_mpi_free(&r);
+    mbedtls_ecp_point_free(&public_point);
+    mbedtls_ecp_group_free(&group);
+    return result == 0;
+}
+bool libspdm_rsa_pss_verify(void *context, size_t hash_nid,
+                           const uint8_t *hash, size_t hash_size,
+                           const uint8_t *signature, size_t sig_size)
+{
+    PublicKey *key = context;
+    mbedtls_md_type_t md = public_verify_hash(hash_nid, hash_size);
+    if (md == MBEDTLS_MD_NONE || !buffer_ok(hash, hash_size) || sig_size != 384 ||
+        !buffer_ok(signature, sig_size) || !valid_rsa_public(key)) return false;
+    mbedtls_rsa_context *rsa = mbedtls_pk_rsa(key->pk);
+    if (mbedtls_rsa_get_bitlen(rsa) != 3072 || mbedtls_rsa_get_len(rsa) != sig_size) return false;
+    // libspdm's PSS contract uses MGF1 with the same digest and salt length
+    // exactly equal to the digest length. Never accept ANY-salt or degrade
+    // to PKCS#1 v1.5. This checks signature mathematics, NOT certificate trust.
+    return mbedtls_rsa_rsassa_pss_verify_ext(rsa, md, (unsigned int)hash_size, hash,
+                                            md, (int)hash_size, signature) == 0;
+}
+
+// No libspdm_x509_verify_cert(_chain), rsa_new/set_key, EC key generation,
+// ECDHE, signing, private key import, device trust or backend-ready provider.
 
 // Public fixture tests: metadata and syntactic rejection only. The fixture
 // certificates can be expired, unrelated or untrusted; none is an anchor.
@@ -572,4 +717,138 @@ int neko_nv_spdm_x509_check_vectors(void)
 int neko_nv_spdm_x509_check(void)
 {
     return check_public_fields(true) && check_dates(true) && check_chain(true) && check_bad_extensions();
+}
+
+// Fixed public mathematical signature fixtures. This is deliberately not
+// x509_verify_cert or certificate-chain/attestation validation.
+static bool check_public_ec(bool negative)
+{
+    void *issuer = NULL;
+    if (!libspdm_ec_get_public_key_from_x509(verify_public_ca_ec384, sizeof(verify_public_ca_ec384), &issuer)) return false;
+    // Both existing public signatures verified independently before storing
+    // the fixed raw R||S test values: SHA256 self-signature and SHA384 child
+    // signature. Their validity dates and issuing trust are not evaluated.
+    bool ok = libspdm_ecdsa_verify(issuer, LIBSPDM_CRYPTO_NID_SHA256, ec384_sha256_hash, sizeof(ec384_sha256_hash),
+                                   ec384_sha256_sig, sizeof(ec384_sha256_sig)) &&
+              libspdm_ecdsa_verify(issuer, LIBSPDM_CRYPTO_NID_SHA384, ec384_sha384_hash, sizeof(ec384_sha384_hash),
+                                   ec384_sha384_sig, sizeof(ec384_sha384_sig));
+    if (ok && negative) {
+        uint8_t altered[96];
+        memcpy(altered, ec384_sha384_sig, sizeof(altered));
+        altered[sizeof(altered) - 1] ^= 1;
+        ok = !libspdm_ecdsa_verify(issuer, LIBSPDM_CRYPTO_NID_SHA384, ec384_sha384_hash, sizeof(ec384_sha384_hash),
+                                  altered, sizeof(altered)) &&
+             !libspdm_ecdsa_verify(issuer, LIBSPDM_CRYPTO_NID_SHA384, ec384_sha384_hash, sizeof(ec384_sha384_hash),
+                                  ec384_sha384_sig, 95) &&
+             !libspdm_ecdsa_verify(issuer, LIBSPDM_CRYPTO_NID_SHA256, ec384_sha384_hash, sizeof(ec384_sha384_hash),
+                                  ec384_sha384_sig, sizeof(ec384_sha384_sig)) &&
+             !libspdm_ecdsa_verify(issuer, LIBSPDM_CRYPTO_NID_SHA512, ec384_sha384_hash, sizeof(ec384_sha384_hash),
+                                  ec384_sha384_sig, sizeof(ec384_sha384_sig));
+        uint8_t wrong_hash[48];
+        memcpy(wrong_hash, ec384_sha384_hash, sizeof(wrong_hash)); wrong_hash[0] ^= 1;
+        ok = ok && !libspdm_ecdsa_verify(issuer, LIBSPDM_CRYPTO_NID_SHA384, wrong_hash, sizeof(wrong_hash),
+                                        ec384_sha384_sig, sizeof(ec384_sha384_sig));
+        // This other public certificate uses the same curve, but has its
+        // own public key. It cannot verify the issuer's signature.
+        void *leaf = NULL;
+        if (!libspdm_ec_get_public_key_from_x509(public_ec384, sizeof(public_ec384), &leaf)) ok = false;
+        else {
+            ok = ok && !libspdm_ecdsa_verify(leaf, LIBSPDM_CRYPTO_NID_SHA384, ec384_sha384_hash, sizeof(ec384_sha384_hash),
+                                            ec384_sha384_sig, sizeof(ec384_sha384_sig));
+            libspdm_ec_free(leaf);
+        }
+        void *out = NULL;
+        // The actual configured curve is P-384, not the public P-256 fixture.
+        ok = ok && !libspdm_ec_get_public_key_from_x509(public_ec_eku, sizeof(public_ec_eku), &out) && !out;
+        if (out) libspdm_ec_free(out);
+        out = NULL;
+        ok = ok && !libspdm_ec_get_public_key_from_x509(verify_public_ca_ec384, sizeof(verify_public_ca_ec384) - 1, &out) && !out;
+        if (out) libspdm_ec_free(out);
+    }
+    libspdm_ec_free(issuer);
+    return ok;
+}
+
+// Private *test helper* for the one immutable public N/E verification
+// vector. No ABI for caller-provided raw key components, no P/Q/D import.
+static PublicKey *public_rsa3072_fixture(void)
+{
+    PublicKey *key = public_key_new(PublicRsa);
+    if (!key) return NULL;
+    bool ok = mbedtls_pk_setup(&key->pk, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA)) == 0;
+    if (ok) {
+        mbedtls_rsa_context *rsa = mbedtls_pk_rsa(key->pk);
+        ok = mbedtls_rsa_import_raw(rsa, verify_rsa3072_n, sizeof(verify_rsa3072_n),
+                                    NULL, 0, NULL, 0, NULL, 0,
+                                    verify_rsa3072_e, sizeof(verify_rsa3072_e)) == 0 &&
+             mbedtls_rsa_complete(rsa) == 0 && valid_rsa_public(key) && mbedtls_rsa_get_bitlen(rsa) == 3072;
+    }
+    if (!ok) { public_key_destroy(key); return NULL; }
+    return key;
+}
+
+static bool check_public_rsa(bool negative)
+{
+    // Actual official public RSA-2048 certificate extraction/free exercises
+    // the real ABI; it is NOT accepted under the pinned RSA3072 PSS policy.
+    void *metadata = NULL;
+    if (!libspdm_rsa_get_public_key_from_x509(public_rsa_usage, sizeof(public_rsa_usage), &metadata)) return false;
+    bool ok = valid_rsa_public(metadata) &&
+              !libspdm_rsa_pss_verify(metadata, LIBSPDM_CRYPTO_NID_SHA256, verify_rsa3072_hash, sizeof(verify_rsa3072_hash),
+                                      verify_rsa3072_sig, sizeof(verify_rsa3072_sig));
+    PublicKey *key = public_rsa3072_fixture();
+    if (!key) ok = false;
+    else {
+        // Official C2SP Wycheproof public RSA3072/SHA256/MGF1 salt32 tcId1.
+        ok = ok && libspdm_rsa_pss_verify(key, LIBSPDM_CRYPTO_NID_SHA256, verify_rsa3072_hash, sizeof(verify_rsa3072_hash),
+                                         verify_rsa3072_sig, sizeof(verify_rsa3072_sig));
+        if (ok && negative) {
+            uint8_t altered[384];
+            memcpy(altered, verify_rsa3072_sig, sizeof(altered)); altered[sizeof(altered) - 1] ^= 1;
+            ok = !libspdm_rsa_pss_verify(key, LIBSPDM_CRYPTO_NID_SHA256, verify_rsa3072_hash, sizeof(verify_rsa3072_hash),
+                                         altered, sizeof(altered)) &&
+                 !libspdm_rsa_pss_verify(key, LIBSPDM_CRYPTO_NID_SHA256, verify_rsa3072_hash, sizeof(verify_rsa3072_hash),
+                                         verify_rsa3072_sig, sizeof(verify_rsa3072_sig) - 1) &&
+                 !libspdm_rsa_pss_verify(key, LIBSPDM_CRYPTO_NID_SHA384, verify_rsa3072_hash, sizeof(verify_rsa3072_hash),
+                                         verify_rsa3072_sig, sizeof(verify_rsa3072_sig));
+            uint8_t wrong_hash[32];
+            memcpy(wrong_hash, verify_rsa3072_hash, sizeof(wrong_hash)); wrong_hash[0] ^= 1;
+            ok = ok && !libspdm_rsa_pss_verify(key, LIBSPDM_CRYPTO_NID_SHA256, wrong_hash, sizeof(wrong_hash),
+                                              verify_rsa3072_sig, sizeof(verify_rsa3072_sig));
+            // A real valid public salt32 signature must be rejected if the
+            // official strict verifier is asked for salt31. The production
+            // wrapper always requests the exact digest length (never ANY).
+            ok = ok && mbedtls_rsa_rsassa_pss_verify_ext(mbedtls_pk_rsa(key->pk), MBEDTLS_MD_SHA256, 32,
+                            verify_rsa3072_hash, MBEDTLS_MD_SHA256, 31, verify_rsa3072_sig) != 0;
+            ok = ok && !libspdm_ecdsa_verify(key, LIBSPDM_CRYPTO_NID_SHA384, ec384_sha384_hash, sizeof(ec384_sha384_hash),
+                                            ec384_sha384_sig, sizeof(ec384_sha384_sig));
+        }
+        libspdm_rsa_free(key);
+    }
+    if (negative) {
+        void *other = NULL;
+        ok = ok && !libspdm_ec_get_public_key_from_x509(public_rsa_usage, sizeof(public_rsa_usage), &other) && !other;
+        if (other) libspdm_ec_free(other);
+        other = NULL;
+        ok = ok && !libspdm_rsa_get_public_key_from_x509(public_ec384, sizeof(public_ec384), &other) && !other;
+        if (other) libspdm_rsa_free(other);
+        other = NULL;
+        if (!libspdm_ec_get_public_key_from_x509(verify_public_ca_ec384, sizeof(verify_public_ca_ec384), &other)) ok = false;
+        else {
+            ok = ok && !libspdm_rsa_pss_verify(other, LIBSPDM_CRYPTO_NID_SHA256, verify_rsa3072_hash, sizeof(verify_rsa3072_hash),
+                                              verify_rsa3072_sig, sizeof(verify_rsa3072_sig));
+            libspdm_ec_free(other);
+        }
+    }
+    libspdm_rsa_free(metadata);
+    return ok;
+}
+
+int neko_nv_spdm_public_verify_check_vectors(void)
+{
+    return check_public_ec(false) && check_public_rsa(false);
+}
+int neko_nv_spdm_public_verify_check(void)
+{
+    return check_public_ec(true) && check_public_rsa(true);
 }
