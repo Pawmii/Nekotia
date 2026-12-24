@@ -703,11 +703,13 @@ int64_t fork_current(const SyscallFrame* f, uint64_t stack, bool vfork) {
         p->user_pages = parent->user_pages;
         mem::copy(p->holes, parent->holes, sizeof(p->holes));
         p->hole_count = parent->hole_count;
-        for (uint32_t i = 0; i < parent->map_count; ++i) {
+        for (uint32_t i = 0; inherited && i < parent->map_count; ++i) {
+            vfs::File* held = vfs::try_dup(parent->maps[i].file);
+            if (!held) { inherited = false; break; }
             p->maps[i] = parent->maps[i];
-            p->maps[i].file = vfs::dup(parent->maps[i].file);
+            p->maps[i].file = held;
+            ++p->map_count;
         }
-        p->map_count = parent->map_count;
     }
     if (!inherited) {
         release(p);
@@ -1322,8 +1324,16 @@ void FdRef::take_from(FdRef& source) {
     source.fd = 0;
 }
 
+// A hard interrupt may interrupt any process. Its bookkeeping Thread
+// is not an authenticated current-process caller. IF-off thread context
+// is distinct and remains valid for these bounded slot transactions.
+Process* fd_current() {
+    if (!sched::running() || exc::state()->irq_depth) return nullptr;
+    return current();
+}
+
 bool fd_acquire(uint64_t fd, FdRef& out) {
-    Process* p = current();
+    Process* p = fd_current();
     if (!p || fd >= kMaxFiles || out.file) return false;
     sync::ScopedLock guard(p->lock);
     if (!p->fd_subject || !p->fd_image || !p->fd_generation[fd]) return false;
@@ -1334,14 +1344,14 @@ bool fd_acquire(uint64_t fd, FdRef& out) {
 }
 
 bool fd_matches_current(const FdRef& ref) {
-    Process* p = current();
+    Process* p = fd_current();
     if (!p) return false;
     sync::ScopedLock guard(p->lock);
     return ref_matches_locked(p, ref);
 }
 
 int64_t fd_close_exact(const FdRef& ref) {
-    Process* p = current();
+    Process* p = fd_current();
     if (!p) return kErrBadFd;
     vfs::File* old;
     {
@@ -1354,7 +1364,7 @@ int64_t fd_close_exact(const FdRef& ref) {
 }
 
 int64_t fd_dup_cloexec(const FdRef& source, FdRef& out) {
-    Process* p = current();
+    Process* p = fd_current();
     if (!p || out.file) return kErrBadArgument;
     sync::ScopedLock guard(p->lock);
     if (!ref_matches_locked(p, source)) return kErrBadFd;
@@ -1384,7 +1394,7 @@ namespace sys {
 // ---- file descriptors
 
 vfs::File* take(uint64_t fd) {
-    Process* p = current();
+    Process* p = fd_current();
     if (!p || fd >= kMaxFiles) return nullptr;
     sync::ScopedLock guard(p->lock);
     return vfs::try_dup(p->files[fd]);
@@ -1393,7 +1403,7 @@ vfs::File* take(uint64_t fd) {
 int64_t install(vfs::File* f, uint32_t from, uint8_t flags,
                 Process::LinuxSocket socket, FdRef* capture) {
     if (!f) return kErrBadFd;
-    Process* p = current();
+    Process* p = fd_current();
     int64_t e = kErrNoSyscall;
     if (p && (!capture || !capture->file)) {
         sync::ScopedLock guard(p->lock);
@@ -1414,7 +1424,7 @@ int64_t install(vfs::File* f, uint32_t from, uint8_t flags,
 
 int64_t install_pair(vfs::File* first, vfs::File* second, uint8_t flags,
                      FdRef& first_ref, FdRef& second_ref) {
-    Process* p = current();
+    Process* p = fd_current();
     int64_t e = kErrBadArgument;
     if (p && first && second && !first_ref.file && !second_ref.file && &first_ref != &second_ref) {
         sync::ScopedLock guard(p->lock);
@@ -1447,7 +1457,7 @@ int64_t install_pair(vfs::File* first, vfs::File* second, uint8_t flags,
 }
 
 int64_t duplicate(uint64_t from_fd, uint32_t min_fd, uint8_t flags) {
-    Process* p = current();
+    Process* p = fd_current();
     if (!p || from_fd >= kMaxFiles) return kErrBadFd;
     sync::ScopedLock guard(p->lock);
     if (!p->files[from_fd]) return kErrBadFd;
@@ -1463,7 +1473,7 @@ int64_t duplicate(uint64_t from_fd, uint32_t min_fd, uint8_t flags) {
 }
 
 int64_t duplicate_to(uint64_t from_fd, uint64_t target, uint8_t flags) {
-    Process* p = current();
+    Process* p = fd_current();
     if (!p || from_fd >= kMaxFiles || target >= kMaxFiles) return kErrBadFd;
     vfs::File* old;
     {
@@ -1481,7 +1491,7 @@ int64_t duplicate_to(uint64_t from_fd, uint64_t target, uint8_t flags) {
 }
 
 bool fd_snapshot(const FdRef& ref, uint8_t* flags, uint32_t* dir, Process::LinuxSocket* socket) {
-    Process* p = current();
+    Process* p = fd_current();
     if (!p) return false;
     sync::ScopedLock guard(p->lock);
     if (!ref_matches_locked(p, ref)) return false;
@@ -1492,7 +1502,7 @@ bool fd_snapshot(const FdRef& ref, uint8_t* flags, uint32_t* dir, Process::Linux
 }
 
 bool fd_update_flags(const FdRef& ref, uint8_t mask, uint8_t value) {
-    Process* p = current();
+    Process* p = fd_current();
     if (!p) return false;
     sync::ScopedLock guard(p->lock);
     if (!ref_matches_locked(p, ref)) return false;
@@ -1501,7 +1511,7 @@ bool fd_update_flags(const FdRef& ref, uint8_t mask, uint8_t value) {
 }
 
 bool fd_advance_dir(const FdRef& ref, uint32_t expected) {
-    Process* p = current();
+    Process* p = fd_current();
     if (!p || expected == UINT32_MAX) return false;
     sync::ScopedLock guard(p->lock);
     if (!ref_matches_locked(p, ref) || p->dir_index[ref.fd] != expected) return false;
@@ -1510,7 +1520,7 @@ bool fd_advance_dir(const FdRef& ref, uint32_t expected) {
 }
 
 bool fd_update_socket(const FdRef& ref, const Process::LinuxSocket& socket) {
-    Process* p = current();
+    Process* p = fd_current();
     if (!p) return false;
     sync::ScopedLock guard(p->lock);
     if (!ref_matches_locked(p, ref)) return false;
@@ -1695,6 +1705,8 @@ int64_t sys_pipe(uint64_t out, uint8_t flags) {
     if (e < 0) return e;
     int32_t fds[2] = {int32_t(read_ref.fd), int32_t(write_ref.fd)};
     if (!copy_to_user(reinterpret_cast<void*>(out), fds, sizeof(fds))) {
+        // Ordinary descriptors are published before copyout. Exact rollback
+        // will not retract independently acquired aliases or close a reused slot.
         fd_close_exact(read_ref);
         fd_close_exact(write_ref);
         return kErrBadAddress;
@@ -1970,22 +1982,30 @@ int64_t sys_ipc_send(uint64_t fd, uint64_t data, uint64_t length, uint64_t attac
 int64_t sys_ipc_recv(uint64_t fd, uint64_t out, uint64_t capacity, uint64_t fd_out) {
     if (capacity > ipc::kMaxMessage) capacity = ipc::kMaxMessage;
     if (capacity && !check_write(reinterpret_cast<void*>(out), capacity)) return kErrBadAddress;
+    if (fd_out && !check_write(reinterpret_cast<void*>(fd_out), sizeof(int32_t))) return kErrBadAddress;
     vfs::File* f = take(fd);
     if (!f) return kErrBadFd;
     uint8_t buffer[ipc::kMaxMessage];
     vfs::File* attached = nullptr;
     int64_t r = ipc::recv(f, buffer, capacity, attached);
     vfs::close(f);
+    if (r > 0 && !copy_to_user(reinterpret_cast<void*>(out), buffer, uint64_t(r))) r = kErrBadAddress;
     int32_t new_fd = -1;
     FdRef received;
     if (attached) {
-        int64_t e = install(attached, 0, 0, {}, &received);  // closes it when the table is full
-        if (e < 0) return e;
-        new_fd = int32_t(e);
+        if (r < 0 || !fd_out) vfs::close(attached); // no result requested or valid; never publish
+        else {
+            int64_t e = install(attached, 0, 0, {}, &received);
+            if (e < 0) return e;
+            new_fd = int32_t(e);
+        }
     }
-    if (r > 0 && !copy_to_user(reinterpret_cast<void*>(out), buffer, uint64_t(r))) r = kErrBadAddress;
     if (fd_out && !copy_to_user(reinterpret_cast<void*>(fd_out), &new_fd, sizeof(new_fd))) r = kErrBadAddress;
-    if (received.file && (r < 0 || !fd_out)) fd_close_exact(received);
+    // These ordinary File installs publish before final copyout. A peer
+    // thread may have acquired its own ref. Rollback only the exact slot we
+    // published, never another descriptor; this is not an unpublished
+    // reservation transaction and must not be used to issue authority.
+    if (received.file && r < 0) fd_close_exact(received);
     return r;
 }
 
@@ -2016,7 +2036,7 @@ int64_t install_socket_file(vfs::File* f, uint8_t kind, uint32_t ip, uint16_t po
     if (!req->replace)
         return sys::install(f, 0, req->flags, socket, req->installed);
 
-    Process* p = current();
+    Process* p = fd_current();
     int64_t result = kErrBadFd;
     vfs::File* old = nullptr;
     if (p) {
@@ -2042,19 +2062,32 @@ int64_t install_socket_file(vfs::File* f, uint8_t kind, uint32_t ip, uint16_t po
     return result;
 }
 
-void* socket_of(int64_t fd) {
-    if (fd < 0 || !current()) return nullptr;
+vfs::File* acquire_socket_file(int64_t fd, void** context) {
+    if (!context) return nullptr;
+    *context = nullptr;
+    if (fd < 0 || !fd_current()) return nullptr;
     sched::Thread* t = sched::current();
     SocketInstallRequest* req = t ? t->socket_install : nullptr;
+    vfs::File* held = nullptr;
     if (req && req->input) {
-        // Actual held listening File through blocking accept, never a
-        // different descriptor that appeared while the backend was called.
         if (uint64_t(fd) != req->input->fd || !fd_matches_current(*req->input)) return nullptr;
-        return vfs::socket_context(req->input->file);
+        held = vfs::try_dup(req->input->file);
+    } else held = take(uint64_t(fd));
+    void* socket = vfs::socket_context(held);
+    if (!socket) {
+        vfs::close(held);
+        return nullptr;
     }
-    vfs::File* f = take(uint64_t(fd));
-    void* context = vfs::socket_context(f);
-    vfs::close(f);
+    *context = socket;
+    return held;
+}
+
+void* socket_of(int64_t fd) {
+    // Legacy non-owning introspection only. Native socket operations now
+    // use acquire_socket_file and retain the actual File through I/O.
+    void* context;
+    vfs::File* held = acquire_socket_file(fd, &context);
+    vfs::close(held);
     return context;
 }
 

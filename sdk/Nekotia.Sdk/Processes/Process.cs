@@ -153,7 +153,11 @@ public static unsafe class UserFiles
     [Native("::neko::proc::install_socket_file")]
     public static extern long InstallSocket(Nekotia.IO.OpenFile* file, byte kind, uint ip, ushort port, bool connected);
 
-    /// <summary>The socket context behind descriptor <paramref name="fd"/>, null if it is not a socket.</summary>
+    /// <summary>Retains the actual socket File for a native operation; close with Vfs.Close when finished. Context is usable only while the File is held.</summary>
+    [Native("::neko::proc::acquire_socket_file")]
+    public static extern Nekotia.IO.OpenFile* AcquireSocket(long fd, void** context);
+
+    /// <summary>Legacy non-owning socket context peek; never use as an operation lease. The socket context behind descriptor <paramref name="fd"/>, null if it is not a socket.</summary>
     [Native("::neko::proc::socket_of")]
     public static extern void* SocketOf(long fd);
 }

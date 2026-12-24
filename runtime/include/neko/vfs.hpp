@@ -115,7 +115,7 @@ int64_t truncate(File* f, uint64_t size);
 int64_t fstat(File* f, Stat& out);
 // Entry number `index` of an open directory: 1, 0 past the end, or an Error.
 int64_t readdir(File* f, uint32_t index, DirEntry& out);
-File* dup(File* f);  // one more reference to the same open file (shared offset)
+File* dup(File* f);  // checked extra ref to same open file; nullptr if invalid/saturated
 // Caller must already hold a live reference, e.g. through the locked FD
 // table. Never resurrect a dead File or wrap its reference count.
 File* try_dup(File* f);

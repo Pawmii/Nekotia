@@ -95,12 +95,18 @@ public static unsafe class Sockets
         return UserFiles.InstallSocket(f, (byte)(kind == KindTcp ? 3 : 4), ip, port, connected);
     }
 
-    static int Handle(long fd, int kind)
+    static OpenFile* Acquire(long fd, int kind, out int handle)
     {
-        void* context = UserFiles.SocketOf(fd);
-        if (context == null || KindOf(context) != kind)
-            return -1;
-        return HandleOf(context);
+        void* context = null;
+        OpenFile* file = UserFiles.AcquireSocket(fd, &context);
+        if (file == null || KindOf(context) != kind) {
+            if (file != null)
+                Vfs.Close(file);
+            handle = -1;
+            return null;
+        }
+        handle = HandleOf(context);
+        return file;
     }
 
     // ---------------------------------------------------------------- system calls
@@ -125,9 +131,11 @@ public static unsafe class Sockets
     @syscall(42)
     static long TcpAccept(long fd, uint* peer)
     {
-        int listener = Handle(fd, KindTcp);
-        if (listener < 0)
+        int listener;
+        OpenFile* held = Acquire(fd, KindTcp, out listener);
+        if (held == null)
             return Process.ErrBadFd;
+        defer Vfs.Close(held);
         int h = Tcp.Accept(listener);
         if (h < 0)
             return h;
@@ -152,9 +160,11 @@ public static unsafe class Sockets
     @syscall(44)
     static long UdpSendTo(long fd, ulong ip, ulong port, byte* buffer, ulong length)
     {
-        int h = Handle(fd, KindUdp);
-        if (h < 0)
+        int h;
+        OpenFile* held = Acquire(fd, KindUdp, out h);
+        if (held == null)
             return Process.ErrBadFd;
+        defer Vfs.Close(held);
         if (length > Udp.MaxData)
             return Process.ErrBadArgument;
         byte* data = stackalloc byte[Udp.MaxData];
@@ -167,9 +177,11 @@ public static unsafe class Sockets
     @syscall(45)
     static long UdpReceiveFrom(long fd, byte* buffer, ulong length, uint* from, ulong timeoutMs)
     {
-        int h = Handle(fd, KindUdp);
-        if (h < 0)
+        int h;
+        OpenFile* held = Acquire(fd, KindUdp, out h);
+        if (held == null)
             return Process.ErrBadFd;
+        defer Vfs.Close(held);
         byte* data = stackalloc byte[Udp.MaxData];
         uint ip = 0;
         ushort port = 0;
@@ -218,9 +230,11 @@ public static unsafe class Sockets
     @syscall(48)
     static long TcpShutdown(long fd)
     {
-        int h = Handle(fd, KindTcp);
-        if (h < 0)
+        int h;
+        OpenFile* held = Acquire(fd, KindTcp, out h);
+        if (held == null)
             return Process.ErrBadFd;
+        defer Vfs.Close(held);
         Tcp.Shutdown(h);
         return 0;
     }

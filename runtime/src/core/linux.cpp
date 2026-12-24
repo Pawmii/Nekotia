@@ -511,7 +511,10 @@ int64_t do_ioctl(uint64_t fd, uint32_t request, uint64_t arg) {
 
 int64_t do_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg) {
     if (cmd == 0 || cmd == 1030) { // F_DUPFD / F_DUPFD_CLOEXEC
-        if (arg >= kMaxFiles) return -EINVAL;
+        if (arg >= kMaxFiles) {
+            FdRef ref;
+            return fd_acquire(fd, ref) ? -EINVAL : -EBADF;
+        }
         return ret(sys::duplicate(fd, uint32_t(arg), cmd == 1030 ? kCloexec : 0));
     }
     FdRef ref;
@@ -796,6 +799,17 @@ int64_t net_install(uint32_t number, uint64_t a, uint64_t b, SocketView* replace
     return result;
 }
 
+int64_t net_with_input(const SocketView& socket, uint32_t number, uint64_t a = 0,
+                       uint64_t b = 0, uint64_t c = 0, uint64_t d = 0) {
+    sched::Thread* t = sched::current();
+    if (!t || t->socket_install) return kErrBusy;
+    SocketInstallRequest request{nullptr, &socket.ref, nullptr, 0, false};
+    t->socket_install = &request;
+    int64_t result = net_call(number, socket.ref.fd, a, b, c, d);
+    t->socket_install = nullptr;
+    return result;
+}
+
 int64_t replace_socket(SocketView& socket, uint32_t number, uint64_t a, uint64_t b = 0) {
     FdRef installed;
     int64_t made = net_install(number, a, b, &socket, nullptr, 0, installed);
@@ -961,6 +975,9 @@ int64_t unix_message(uint64_t fd, uint64_t msg, uint64_t flags, bool sending) {
             if (r >= 0 && (!put(msg + 40, control_used) || !put(msg + 48, no_flags) ||
                 (m.name && !put(msg + 8, uint32_t(2))))) r = -EFAULT;
         }
+        // Ordinary descriptors are published before final control copyout;
+        // a sibling's independently acquired alias is not revoked. Never
+        // use this path for authority issuance; rollback exact own slots only.
         if (r < 0)
             for (uint32_t i = 0; i < nfds; ++i) fd_close_exact(received[i]);
     }
@@ -1083,7 +1100,7 @@ int64_t do_sendto(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t addr, 
     uint16_t port = s->port;
     if (addr && !read_address(addr, addr_length, ip, port)) return -EAFNOSUPPORT;
     if (!addr && !s->connected) return -ENOTCONN;
-    return ret(net_call(44, fd, ip, port, buffer, length));
+    return ret(net_with_input(s, 44, ip, port, buffer, length));
 }
 
 int64_t do_recvfrom(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t addr, uint64_t length_ptr) {
@@ -1113,7 +1130,7 @@ int64_t do_recvfrom(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t flag
     uint32_t capacity = 0;
     if (addr && length_ptr) get(length_ptr, capacity);
     bool want_from = addr && capacity >= 8;
-    int64_t n = net_call(45, fd, buffer, length, want_from ? addr : 0, 0);
+    int64_t n = net_with_input(s, 45, buffer, length, want_from ? addr : 0, 0);
     if (n < 0) return ret(n);
     if (want_from) {
         uint32_t raw[2];
@@ -1732,7 +1749,7 @@ uint64_t dispatch(SyscallFrame* f) {
                 break;
             }
             SocketView s(a);
-            r = !s ? -ENOTSOCK : s->kind != kTcp ? 0 : (b >= 1 ? ret(net_call(48, a)) : 0);
+            r = !s ? -ENOTSOCK : s->kind != kTcp ? 0 : (b >= 1 ? ret(net_with_input(s, 48)) : 0);
             break;
         }
         case 49: r = do_bind(a, b, c); break;

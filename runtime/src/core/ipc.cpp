@@ -163,7 +163,11 @@ int64_t send_end(End* e, const void* data, uint64_t length, vfs::File* attach) {
     m->next = nullptr;
     m->length = uint32_t(length);
     mem::copy(m->data, data, length);
-    m->attached = vfs::dup(attach);
+    m->attached = vfs::try_dup(attach);
+    if (attach && !m->attached) {
+        heap::free(m);
+        return kErrLimit; // no message or attachment queued on saturation
+    }
     Channel* c = e->channel;
     c->lock.lock();
     End& to = peer(e);

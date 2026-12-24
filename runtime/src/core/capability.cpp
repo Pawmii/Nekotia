@@ -177,7 +177,7 @@ vfs::File* retain(const Identity& expected, vfs::File* file) {
     if (!object_locked(expected)) return nullptr;
     // Atomic File ref increment while the registry identity is live.
     // Revocation denies future matching even for held File references.
-    return vfs::dup(file);
+    return vfs::try_dup(file);
 }
 
 bool fixture_check(vfs::File* metadata, vfs::File* untrusted) {

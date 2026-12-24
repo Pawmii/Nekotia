@@ -287,6 +287,7 @@ struct FdRef {
     uint64_t subject = 0, image = 0, generation = 0;
     uint32_t fd = 0;
 };
+Process* fd_current(); // valid actual non-ISR current-process context, not credentials
 bool fd_acquire(uint64_t fd, FdRef& out);
 bool fd_matches_current(const FdRef& ref);
 int64_t fd_close_exact(const FdRef& ref);
@@ -298,7 +299,10 @@ int64_t install_file(vfs::File* f);  // the new fd (closes f when the table is f
 // native Linux request may supply exact replacement or initial fd flags.
 // Native C# syscall installs otherwise retain their previous ordinary behavior.
 int64_t install_socket_file(vfs::File* f, uint8_t kind, uint32_t ip, uint16_t port, bool connected);
-void* socket_of(int64_t fd);         // vfs::socket_context of that fd, nullptr if it is not a socket
+// Real held File for an operation, plus the actual socket context. Drop with
+// vfs::close after the operation. Never call through the legacy peek below.
+vfs::File* acquire_socket_file(int64_t fd, void** context);
+void* socket_of(int64_t fd);  // legacy non-owning context peek, not an operation lease
 
 // Register state saved by the syscall entry (syscall.S): the same order as crash::CpuState
 // without vector / error code.

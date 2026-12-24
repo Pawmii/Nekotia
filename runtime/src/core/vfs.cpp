@@ -874,10 +874,7 @@ int64_t readdir(File* f, uint32_t index, DirEntry& out) {
     return 1;
 }
 
-File* dup(File* f) {
-    if (f) __atomic_add_fetch(&f->refs, 1, __ATOMIC_ACQ_REL);
-    return f;
-}
+File* dup(File* f) { return try_dup(f); }
 
 File* try_dup(File* f) {
     if (!f) return nullptr;
@@ -981,7 +978,7 @@ int64_t acquire_current_per_open(int64_t fd, const PerOpenDeviceOps* ops, uint32
     f = nullptr;
     context = nullptr;
     if (!ops || (required & ~(kRead | kWrite))) return kErrBadArgument;
-    auto* p = proc::current();
+    auto* p = proc::fd_current();
     if (!p || fd < 0 || uint64_t(fd) >= proc::kMaxFiles) return kErrBadFd;
     // As in proc::sys::take(), the slot owns a reference for as long as this
     // lock protects it. Pin it before dropping the lock or looking at a
@@ -991,7 +988,8 @@ int64_t acquire_current_per_open(int64_t fd, const PerOpenDeviceOps* ops, uint32
     void* state = per_open_context(candidate, ops);
     if (!state) return kErrBadFd;
     if ((candidate->flags & required) != required) return kErrAccess;
-    f = dup(candidate);
+    f = try_dup(candidate);
+    if (!f) return kErrLimit;
     context = state;
     return 0;
 }
@@ -1407,14 +1405,14 @@ int64_t create_owned_metadata(const char* path, const void* bytes, uint64_t size
 }
 
 int64_t check_owned_metadata_fd(uint64_t fd, const void* owner) {
-    auto* p = proc::current();
+    auto* p = proc::fd_current();
     if (!p || !owner || fd >= proc::kMaxFiles) return kErrBadFd;
     File* file;
     {
         // Acquire an actual open file reference while its current-process
         // fd slot is locked. The slot may be closed/reused after this.
         sync::ScopedLock guard(p->lock);
-        file = dup(p->files[fd]);
+        file = try_dup(p->files[fd]);
     }
     if (!file) return kErrBadFd;
     bool valid = owned_metadata_matches(file, owner);
