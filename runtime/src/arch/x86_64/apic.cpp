@@ -40,10 +40,17 @@ irq::Handler g_handlers[16];
 
 // MSI vectors 0x40…0xEF.
 constexpr uint8_t kMsiFirst = 0x40, kMsiEnd = 0xF0;
+enum class MsiKind : uint8_t { Unused, Permanent, Owned };
+enum class MsiState : uint8_t { Active, Closing, Retired };
 struct MsiSlot {
+    MsiKind kind;           // published once, never changes
+    MsiState state;         // protected by g_msi_lock
+    uint64_t source;
+    const void* owner;
+    uint32_t in_flight;
     irq::MsiHandler handler;
     void* context;
-    const char* name;
+    char name[32];          // stable for callers of msi_info after a module unloads
     uint64_t count;
 };
 MsiSlot g_msi[kMsiEnd - kMsiFirst];
@@ -193,8 +200,28 @@ void irq_dispatch(uint8_t vector) {
             if (g_handlers[line]) g_handlers[line]();
         } else if (vector >= kMsiFirst && vector < kMsiEnd) {
             MsiSlot& slot = g_msi[vector - kMsiFirst];
-            slot.count = slot.count + 1;
-            if (slot.handler) slot.handler(slot.context);
+            MsiKind kind;
+            __atomic_load(&slot.kind, &kind, __ATOMIC_ACQUIRE);
+            if (kind != MsiKind::Unused) __atomic_add_fetch(&slot.count, 1, __ATOMIC_RELAXED);
+            if (kind == MsiKind::Permanent) {
+                // Legacy devices never detach; keep their hot path free of a global lock.
+                slot.handler(slot.context);
+            } else if (kind == MsiKind::Owned) {
+                irq::MsiHandler handler = nullptr;
+                void* context = nullptr;
+                {
+                    sync::ScopedLock guard(g_msi_lock);
+                    if (slot.state == MsiState::Active) {
+                        __atomic_add_fetch(&slot.in_flight, 1, __ATOMIC_RELAXED);
+                        handler = slot.handler;
+                        context = slot.context;
+                    }
+                }
+                if (handler) {
+                    handler(context);
+                    __atomic_sub_fetch(&slot.in_flight, 1, __ATOMIC_RELEASE);
+                }
+            }
         }
         lapic_write(kLapicEoi, 0);
     }
@@ -232,17 +259,67 @@ bool register_handler(uint8_t line, Handler handler) {
 
 uint64_t count(uint8_t line) { return line < 16 ? arch::g_irq_counts[line] : 0; }
 
-uint8_t allocate_msi(MsiHandler handler, void* context, const char* name) {
+namespace {
+uint8_t allocate(uint64_t source, const void* owner, MsiHandler handler, void* context, const char* name) {
     using namespace neko::arch;
     if (!g_apic_ready || !handler) return 0;
     sync::ScopedLock guard(g_msi_lock);
     if (g_msi_used >= uint32_t(kMsiEnd - kMsiFirst)) return 0;
+    if (owner) {
+        for (uint32_t i = 0; i < g_msi_used; ++i) {
+            const auto& old = g_msi[i];
+            if (old.owner && old.source == source) return 0; // includes a claim still draining
+        }
+    }
     MsiSlot& slot = g_msi[g_msi_used];
+    slot.source = source;
+    slot.owner = owner;
     slot.context = context;
-    slot.name = name ? name : "msi";
-    slot.count = 0;
-    __atomic_store_n(&slot.handler, handler, __ATOMIC_RELEASE);
+    slot.handler = handler;
+    str::copy(slot.name, name ? name : "msi", sizeof(slot.name));
+    auto kind = owner ? MsiKind::Owned : MsiKind::Permanent;
+    __atomic_store(&slot.kind, &kind, __ATOMIC_RELEASE);
     return uint8_t(kMsiFirst + g_msi_used++);
+}
+
+bool irqs_enabled() {
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0" : "=r"(flags) : : "memory");
+    return (flags & (1u << 9)) != 0;
+}
+}  // namespace
+
+uint8_t allocate_msi(MsiHandler handler, void* context, const char* name) {
+    return allocate(0, nullptr, handler, context, name);
+}
+
+uint8_t allocate_owned_msi(uint64_t source, const void* owner, MsiHandler handler, void* context, const char* name) {
+    return owner ? allocate(source, owner, handler, context, name) : 0;
+}
+
+MsiRetire retire_msi(uint8_t vector, uint64_t source, const void* owner) {
+    using namespace neko::arch;
+    if (!owner || vector < kMsiFirst || vector >= kMsiEnd) return MsiRetire::Invalid;
+    if (!irqs_enabled()) return MsiRetire::Busy; // includes the ISR itself
+    MsiSlot& slot = g_msi[vector - kMsiFirst];
+    {
+        sync::ScopedLock guard(g_msi_lock);
+        if (slot.owner != owner || slot.source != source) return MsiRetire::Invalid;
+        slot.state = MsiState::Closing; // no further callback admissions
+    }
+    // Bounded even when the source CPU is hung. No lock is held while the ISR returns.
+    uint64_t start = cpu::read_tsc();
+    while (__atomic_load_n(&slot.in_flight, __ATOMIC_ACQUIRE)) {
+        if (cpu::read_tsc() - start >= g_tsc_per_ms * 20) return MsiRetire::Busy;
+        cpu::pause();
+    }
+    sync::ScopedLock guard(g_msi_lock);
+    if (slot.owner != owner || slot.source != source) return MsiRetire::Invalid;
+    slot.handler = nullptr;
+    slot.context = nullptr;
+    slot.owner = nullptr;
+    slot.state = MsiState::Retired;
+    return MsiRetire::Retired;
 }
 
 uint64_t msi_address() { return 0xFEE00000ull | (uint64_t(arch::g_bsp_apic_id) << 12); }
@@ -250,11 +327,78 @@ uint32_t msi_data(uint8_t vector) { return vector; }
 
 bool msi_info(uint32_t index, uint8_t& vector, const char*& name, uint64_t& count) {
     using namespace neko::arch;
+    sync::ScopedLock guard(g_msi_lock);
     if (index >= g_msi_used) return false;
     vector = uint8_t(kMsiFirst + index);
-    name = g_msi[index].name;
-    count = g_msi[index].count;
+    name = g_msi[index].state == MsiState::Retired ? "retired" : g_msi[index].name;
+    count = __atomic_load_n(&g_msi[index].count, __ATOMIC_RELAXED);
     return true;
+}
+
+namespace {
+// Synthetic source is outside the PCI index/message range. Nothing arms MSI in a device.
+// Static storage stays valid even if a real IPI arrives after a failed/timed-out test.
+constexpr uint64_t kTestSource = ~uint64_t(0);
+struct MsiTestState {
+    uint8_t vector;
+    uint32_t completed;
+    bool self_retire_rejected;
+} test_old, test_new;
+
+void selftest_handler(void* ctx) {
+    auto& s = *static_cast<MsiTestState*>(ctx);
+    s.self_retire_rejected = retire_msi(s.vector, kTestSource, &s) == MsiRetire::Busy;
+    __atomic_add_fetch(&s.completed, 1, __ATOMIC_RELEASE);
+}
+
+// Exercise real IDT entry and EOI, not irq_dispatch() as a function call.
+bool deliver_self(uint8_t vector, MsiTestState* expected = nullptr) {
+    using namespace neko::arch;
+    if (!irqs_enabled()) return false;
+    MsiSlot& slot = g_msi[vector - kMsiFirst];
+    uint64_t before = __atomic_load_n(&slot.count, __ATOMIC_RELAXED);
+    {
+        cpu::InterruptGuard guard; // ICR is per CPU; keep this write off of migration/IRQ paths
+        wait_icr();
+        if (lapic_read(kLapicIcrLow) & (1u << 12)) return false;
+        lapic_write(kLapicIcrLow, (1u << 18) | vector); // shorthand: self, fixed delivery
+    }
+    uint64_t start = cpu::read_tsc();
+    while (__atomic_load_n(&slot.count, __ATOMIC_RELAXED) == before ||
+           (expected && !__atomic_load_n(&expected->completed, __ATOMIC_ACQUIRE))) {
+        if (cpu::read_tsc() - start >= g_tsc_per_ms * 100) return false;
+        cpu::pause();
+    }
+    return true;
+}
+}  // namespace
+
+// x86 integration selftest only: no device node, ioctl or public IPI injection API.
+bool selftest_msi_lifetime() {
+    if (!arch::g_apic_ready || !irqs_enabled()) return false;
+    auto& a = test_old;
+    auto& b = test_new;
+    a.completed = b.completed = 0;
+    a.self_retire_rejected = b.self_retire_rejected = false;
+    if (allocate_owned_msi(kTestSource, nullptr, selftest_handler, &a, nullptr) ||
+        allocate_owned_msi(kTestSource, &a, nullptr, &a, nullptr)) return false;
+    a.vector = allocate_owned_msi(kTestSource, &a, selftest_handler, &a, "test-msi-old");
+    if (!a.vector) return false;
+    bool ok = !allocate_owned_msi(kTestSource, &b, selftest_handler, &b, nullptr) &&
+              retire_msi(0, kTestSource, &a) == MsiRetire::Invalid &&
+              retire_msi(a.vector, kTestSource, &b) == MsiRetire::Invalid &&
+              retire_msi(a.vector, kTestSource - 1, &a) == MsiRetire::Invalid &&
+              deliver_self(a.vector, &a);
+    if (retire_msi(a.vector, kTestSource, &a) != MsiRetire::Retired) return false;
+    if (!ok || __atomic_load_n(&a.completed, __ATOMIC_ACQUIRE) != 1 || !a.self_retire_rejected ||
+        retire_msi(a.vector, kTestSource, &a) != MsiRetire::Invalid) return false;
+
+    b.vector = allocate_owned_msi(kTestSource, &b, selftest_handler, &b, "test-msi-new");
+    if (!b.vector) return false;
+    ok = a.vector != b.vector && deliver_self(a.vector) && deliver_self(b.vector, &b);
+    if (retire_msi(b.vector, kTestSource, &b) != MsiRetire::Retired) return false;
+    return ok && __atomic_load_n(&a.completed, __ATOMIC_ACQUIRE) == 1 &&
+           __atomic_load_n(&b.completed, __ATOMIC_ACQUIRE) == 1 && b.self_retire_rejected;
 }
 
 }  // namespace neko::irq

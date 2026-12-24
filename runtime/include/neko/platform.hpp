@@ -24,6 +24,17 @@ uint64_t count(uint8_t line);  // how many times the line fired
 // The device is programmed with msi_address() / msi_data(vector). Returns the vector, 0 when none is left.
 using MsiHandler = void (*)(void* context);
 uint8_t allocate_msi(MsiHandler handler, void* context, const char* name);
+// Opt-in lifetime for removable drivers; the old allocate_msi is permanent. source
+// identifies one message (PCI catalog index << 16 | MSI/MSI-X entry); owner is a
+// stable, non-null instance identity. Context may be null. No PCI registers are touched.
+uint8_t allocate_owned_msi(uint64_t source, const void* owner, MsiHandler handler, void* context, const char* name);
+enum class MsiRetire { Retired, Busy, Invalid };
+// First mask/disable the device's interrupt source and flush that write. Invoke in thread
+// context with interrupts enabled, holding no lock the ISR needs. Callbacks admitted before
+// closing are drained. Busy: keep code/context/owner alive and retry; Invalid: not the
+// matching live claim. After Retired the slot stays quarantined, so late messages cannot
+// reach a new owner. No vector reuse; registration can fail on exhaustion.
+MsiRetire retire_msi(uint8_t vector, uint64_t source, const void* owner);
 uint64_t msi_address();          // the boot CPU's local APIC
 uint32_t msi_data(uint8_t vector);  // edge-triggered, fixed delivery
 // Statistics of the allocated vectors, for `irq`: false past the end.

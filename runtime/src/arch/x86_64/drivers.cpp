@@ -5,6 +5,8 @@
 
 extern "C" const uint8_t __symbols_start[];
 
+namespace neko::irq { bool selftest_msi_lifetime(); } // x86 integration tests only
+
 namespace neko::drivers {
 namespace {
 using namespace proc;
@@ -201,6 +203,11 @@ int64_t dispatch(const uint8_t* action, const uint8_t* name, uint64_t request, u
 }
 
 bool selftest() {
+    // Only called by the guest integration suite; never arm a PCI source or expose a user-facing trigger.
+    bool msi_ok = irq::selftest_msi_lifetime();
+    term::write(msi_ok ? "[irq] MSI self-IPI, owner checks and late IRQ quarantine passed\n"
+                       : "[irq] MSI callback lifetime FAILED\n");
+    if (!msi_ok) return false;
     sync::MutexGuard guard(lock);
     for (size_t i = 0; i < kCount; ++i) {
         auto& m = modules[i];
