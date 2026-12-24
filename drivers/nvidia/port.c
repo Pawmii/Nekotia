@@ -75,6 +75,62 @@ NV_STATUS NV_API_CALL os_release_semaphore(void *sem)
     return NV_OK;
 }
 
+void *NV_API_CALL os_alloc_rwlock(void) { return neko_nv_create_rwlock(); }
+void NV_API_CALL os_free_rwlock(void *p) { neko_nv_free(p); }
+
+static NV_STATUS rw_acquire(void *p, int write, int wait)
+{
+    if (!p) return NV_ERR_INVALID_POINTER;
+    if (wait && !neko_nv_can_sleep()) return NV_ERR_INVALID_REQUEST;
+    return neko_nv_lock_rw(p, write, wait) ? NV_OK : NV_ERR_TIMEOUT_RETRY;
+}
+NV_STATUS NV_API_CALL os_acquire_rwlock_read(void *p) { return rw_acquire(p, 0, 1); }
+NV_STATUS NV_API_CALL os_acquire_rwlock_write(void *p) { return rw_acquire(p, 1, 1); }
+NV_STATUS NV_API_CALL os_cond_acquire_rwlock_read(void *p) { return rw_acquire(p, 0, 0); }
+NV_STATUS NV_API_CALL os_cond_acquire_rwlock_write(void *p) { return rw_acquire(p, 1, 0); }
+void NV_API_CALL os_release_rwlock_read(void *p) { neko_nv_unlock_rw(p, 0); }
+void NV_API_CALL os_release_rwlock_write(void *p) { neko_nv_unlock_rw(p, 1); }
+
+NV_STATUS NV_API_CALL os_alloc_wait_queue(os_wait_queue **q)
+{
+    if (!q) return NV_ERR_INVALID_POINTER;
+    *q = neko_nv_create_completion();
+    return *q ? NV_OK : NV_ERR_NO_MEMORY;
+}
+void NV_API_CALL os_free_wait_queue(os_wait_queue *q) { neko_nv_free(q); }
+void NV_API_CALL os_wake_up(os_wait_queue *q) { neko_nv_complete(q); }
+void NV_API_CALL os_wait_uninterruptible(os_wait_queue *q) { neko_nv_wait_completion(q, 0); }
+void NV_API_CALL os_wait_interruptible(os_wait_queue *q) { neko_nv_wait_completion(q, 1); }
+
+NV_STATUS NV_API_CALL os_delay_us(NvU32 us)
+{
+    // Nekotia currently does not distinguish hard IRQ from other IF-clear
+    // contexts. Enforce upstream's IRQ bound conservatively for both.
+    if (!neko_nv_can_sleep() && us > NV_MAX_ISR_DELAY_US) return NV_ERR_GENERIC;
+    return neko_nv_delay_us(us) ? NV_OK : NV_ERR_INVALID_STATE;
+}
+NV_STATUS NV_API_CALL os_delay(NvU32 ms)
+{
+    if (!neko_nv_can_sleep() && ms > NV_MAX_ISR_DELAY_MS) return NV_ERR_GENERIC;
+    return neko_nv_delay_ms(ms) ? NV_OK : NV_ERR_GENERIC;
+}
+NV_STATUS NV_API_CALL os_schedule(void)
+{
+    if (!neko_nv_can_sleep()) return NV_ERR_ILLEGAL_ACTION;
+    neko_nv_schedule();
+    return NV_OK;
+}
+NV_STATUS NV_API_CALL os_get_system_time(NvU32 *seconds, NvU32 *useconds)
+{
+    uint64_t ms;
+    if (!seconds || !useconds) return NV_ERR_INVALID_POINTER;
+    *seconds = *useconds = 0; // NVPort time getters don't inspect the status
+    if (!neko_nv_realtime_ms(&ms) || ms / 1000 > 0xffffffffu) return NV_ERR_NOT_SUPPORTED;
+    *seconds = ms / 1000;
+    *useconds = (ms % 1000) * 1000;
+    return NV_OK;
+}
+
 void NV_API_CALL out_string(const char *message) { neko_nv_log(message); }
 void NV_API_CALL os_dbg_breakpoint(void) { neko_nv_log("[nvidia] NVPort debug breakpoint\n"); }
 
@@ -97,6 +153,58 @@ void neko_nv_port_stop(void)
     rm_destroy_event_locks(NULL, &control);
     control.event_spinlock = NULL;
     portShutdown();
+}
+
+static int check_sync_time(PORT_MEM_ALLOCATOR *alloc)
+{
+    PORT_RWLOCK *rw = portSyncRwLockCreate(alloc);
+    os_wait_queue *q = NULL;
+    int ok = 0;
+    NvU32 sec = 0, us = 0;
+    if (!rw || os_alloc_wait_queue(&q) != NV_OK) goto out;
+
+    portSyncRwLockAcquireRead(rw);
+    int two_readers = portSyncRwLockAcquireReadConditional(rw);
+    int illegal_writer = portSyncRwLockAcquireWriteConditional(rw);
+    if (illegal_writer) portSyncRwLockReleaseWrite(rw);
+    if (two_readers) portSyncRwLockReleaseRead(rw);
+    portSyncRwLockReleaseRead(rw);
+    if (!two_readers || illegal_writer) goto out;
+
+    portSyncRwLockAcquireWrite(rw);
+    int illegal_reader = portSyncRwLockAcquireReadConditional(rw);
+    if (illegal_reader) portSyncRwLockReleaseRead(rw);
+    portSyncRwLockReleaseWrite(rw);
+    if (illegal_reader) goto out;
+
+    // Verify sticky completion, including wait-after-wake and repeated wake.
+    os_wake_up(q);
+    os_wait_interruptible(q);
+    os_wait_uninterruptible(q);
+    os_wake_up(q);
+    portSyncSpinlockAcquire(control.event_spinlock);
+    int atomic_ok = os_schedule() == NV_ERR_ILLEGAL_ACTION &&
+                    os_delay_us(NV_MAX_ISR_DELAY_US + 1) == NV_ERR_GENERIC &&
+                    os_delay(NV_MAX_ISR_DELAY_MS + 1) == NV_ERR_GENERIC &&
+                    os_delay_us(10) == NV_OK &&
+                    portSyncRwLockAcquireWriteConditional(rw);
+    if (atomic_ok) portSyncRwLockReleaseWrite(rw);
+    portSyncSpinlockRelease(control.event_spinlock);
+    if (!atomic_ok || os_acquire_rwlock_read(NULL) != NV_ERR_INVALID_POINTER) goto out;
+
+    NvU64 before = os_get_monotonic_time_ns();
+    if (os_delay(2) != NV_OK || os_get_monotonic_time_ns() - before < 2000000 ||
+        os_schedule() != NV_OK || os_get_system_time(NULL, &us) != NV_ERR_INVALID_POINTER) goto out;
+    NV_STATUS clock_status = os_get_system_time(&sec, &us);
+    // An actual RTC supplies wall time. A machine with none must return an
+    // explicit unavailable result with initialized outputs, never uptime.
+    if (clock_status == NV_OK ? (!sec || us >= 1000000 || !portTimeGetSeconds()) :
+        (clock_status != NV_ERR_NOT_SUPPORTED || sec || us)) goto out;
+    ok = neko_nv_contention_check();
+out:
+    if (q) os_free_wait_queue(q);
+    if (rw) portSyncRwLockDestroy(rw);
+    return ok;
 }
 
 // Run in a thread, outside of interrupt context. Use the actual NVPort APIs,
@@ -128,7 +236,7 @@ int neko_nv_port_check(void)
     portSyncSemaphoreAcquire(sem);
     ok = !portSyncSemaphoreAcquireConditional(sem) &&
          portThreadGetCurrentThreadId() == neko_nv_thread() &&
-         portTimeGetUptimeResolution() == 1000000;
+         portTimeGetUptimeResolution() == 1000000 && check_sync_time(alloc);
 done:
     if (p) portMemFree(p);
     if (sem) portSyncSemaphoreDestroy(sem);

@@ -26,6 +26,18 @@ void *neko_nv_create_sem(uint32_t count);
 int neko_nv_wait_sem(void *sem, int wait);
 void neko_nv_signal_sem(void *sem);
 
+void *neko_nv_create_rwlock(void);
+int neko_nv_lock_rw(void *lock, int write, int wait);
+void neko_nv_unlock_rw(void *lock, int write);
+void *neko_nv_create_completion(void);
+void neko_nv_complete(void *q);
+void neko_nv_wait_completion(void *q, int interruptible);
+int neko_nv_delay_us(uint32_t us);
+int neko_nv_delay_ms(uint32_t ms);
+void neko_nv_schedule(void);
+int neko_nv_realtime_ms(uint64_t *out);
+int neko_nv_contention_check(void);
+
 #ifdef __cplusplus
 }
 #endif
