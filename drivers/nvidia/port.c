@@ -1,6 +1,9 @@
 // Build these definitions with NVIDIA's prototypes, calling conventions and status codes.
 #include <nv.h>
 #include <os-interface.h>
+#include "core/system.h"
+#include "core/thread_state.h"
+#include "log.h"
 #include "port.h"
 #include "bridge.h"
 
@@ -187,24 +190,119 @@ void NV_API_CALL out_string(const char *message) { neko_nv_log(message); }
 void NV_API_CALL os_dbg_breakpoint(void) { neko_nv_log("[nvidia] NVPort debug breakpoint\n"); }
 
 static nv_state_t control;
+static NvBool base_owned, control_owned;
+extern THREAD_STATE_DB threadStateDatabase;
 nv_state_t *NV_API_CALL nv_get_ctl_state(void) { return &control; }
+
+int neko_nv_control_events_absent(void)
+{
+    return !control_owned && !control.event_spinlock && !(control.flags & NV_FLAG_CONTROL);
+}
+
+static int native_base_dependents(void)
+{
+    // Actual known owners must have retired before dropping the base
+    // reference. The loader additionally orders registry/HAL/temporary
+    // files and real vendor lifecycle; this does not claim global RM exists.
+    return !neko_nv_control_events_absent() || nvidia_caps_root ||
+           neko_nv_log_resources_live() || threadStateDatabase.spinlock ||
+           SYS_GET_INSTANCE();
+}
+
+int neko_nv_port_base_idle(void)
+{
+    return !base_owned && !portIsInitialized() && !native_base_dependents();
+}
+
+int neko_nv_port_base_start(void)
+{
+    if (!neko_nv_can_sleep() || !neko_nv_port_base_idle()) return 0;
+    if (portInitialize() != NV_OK) return 0;
+    base_owned = NV_TRUE;
+    return portIsInitialized();
+}
+
+int neko_nv_port_base_check(void)
+{
+    return base_owned && portIsInitialized();
+}
+
+int neko_nv_port_base_stop(void)
+{
+    if (!neko_nv_can_sleep() || !neko_nv_port_base_check() || native_base_dependents())
+        return 0;
+    // Release our actual one reference, not someone's nested vendor
+    // reference. An unexpected remaining reference is a failed lifecycle,
+    // not permission to loop portShutdown or fake a cold start.
+    portShutdown();
+    base_owned = NV_FALSE;
+    return neko_nv_port_base_idle();
+}
+
+int neko_nv_port_base_ref_check(void)
+{
+    if (!neko_nv_can_sleep() || !neko_nv_port_base_check() || SYS_GET_INSTANCE())
+        return 0;
+    // Take and release one genuine additional ref, then ensure the owning
+    // base keeps NVPort live. Final base_stop must observe actual cold state.
+    if (portInitialize() != NV_OK) return 0;
+    int ok = portIsInitialized();
+    portShutdown();
+    return ok && neko_nv_port_base_check();
+}
+
+int neko_nv_control_events_start(void)
+{
+    if (!neko_nv_can_sleep() || !neko_nv_port_base_check() ||
+        !neko_nv_control_events_absent())
+        return 0;
+    control.flags |= NV_FLAG_CONTROL;
+    if (!rm_init_event_locks(NULL, &control)) {
+        control.flags &= ~NV_FLAG_CONTROL;
+        return 0;
+    }
+    if (!control.event_spinlock) return 0;
+    control_owned = NV_TRUE;
+    return 1;
+}
+
+int neko_nv_control_events_stop(void)
+{
+    if (!neko_nv_can_sleep() || !neko_nv_port_base_check() ||
+        !control_owned || !control.event_spinlock || !(control.flags & NV_FLAG_CONTROL))
+        return 0;
+    // Vendor destroy releases the actual lock but does not clear its field.
+    // Exactly this native owner clears the stale pointer after real destroy.
+    rm_destroy_event_locks(NULL, &control);
+    control.event_spinlock = NULL;
+    control.flags &= ~NV_FLAG_CONTROL;
+    control_owned = NV_FALSE;
+    return neko_nv_control_events_absent() && neko_nv_port_base_check();
+}
+
+int neko_nv_control_events_check(void)
+{
+    if (!neko_nv_can_sleep() || !neko_nv_port_base_check() ||
+        !control_owned || !control.event_spinlock || !(control.flags & NV_FLAG_CONTROL))
+        return 0;
+    portSyncSpinlockAcquire(control.event_spinlock);
+    int held = !os_semaphore_may_sleep();
+    portSyncSpinlockRelease(control.event_spinlock);
+    return held && os_semaphore_may_sleep();
+}
 
 int neko_nv_port_start(void)
 {
-    if (portIsInitialized() || portInitialize() != NV_OK) return 0;
-    control.flags = NV_FLAG_CONTROL;
-    if (!rm_init_event_locks(NULL, &control)) {
-        portShutdown();
-        return 0;
-    }
-    return 1;
+    if (!neko_nv_port_base_start()) return 0;
+    if (neko_nv_control_events_start()) return 1;
+    (void)neko_nv_port_base_stop();
+    return 0;
 }
 
 void neko_nv_port_stop(void)
 {
-    rm_destroy_event_locks(NULL, &control);
-    control.event_spinlock = NULL;
-    portShutdown();
+    if (!neko_nv_control_events_stop() || !neko_nv_port_base_stop())
+        neko_nv_log("[nvidia] control/NVPort base lifecycle mismatch\n");
 }
 
 static int check_sync_time(PORT_MEM_ALLOCATOR *alloc)
@@ -263,7 +361,7 @@ out:
 // including their allocator callbacks and the control device's RM event lock.
 int neko_nv_port_check(void)
 {
-    if (!portIsInitialized() || !os_semaphore_may_sleep() || !control.event_spinlock)
+    if (!neko_nv_control_events_check())
         return 0;
     PORT_MEM_ALLOCATOR *alloc = portMemAllocatorGetGlobalNonPaged();
     PORT_MUTEX *mutex = portSyncMutexCreate(alloc);

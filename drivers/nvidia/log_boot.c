@@ -14,6 +14,12 @@
 // Original pinned nvlog_printf.c is compiled once with only these two
 // entry names changed, so the native early wrapper can sanitize its inputs.
 extern void neko_nv_vendor_dbg_printf(const char *, int, const char *, int, const char *, ...);
+// Actual pinned private vendor lock, made observable only inside our module
+// from the generated native object. Never assign to it or expose its address.
+extern PORT_SPINLOCK *neko_nv_vendor_debug_lock;
+#if !NV_PRINTF_STRINGS_ALLOWED
+#error "native RM lifecycle requires the actual vendor debug lock"
+#endif
 
 static NvBool log_started;
 static PORT_SPINLOCK *record_lock;
@@ -108,9 +114,42 @@ void NV_API_CALL os_dbg_init(void)
 }
 void neko_nv_log_apply_registry(void) { os_dbg_init(); }
 
-int neko_nv_log_start(void)
+int neko_nv_log_vendor_absent(void)
 {
-    if (log_started || !portIsInitialized() || nvlogInitCount || record_lock)
+    return !log_started && !nvlogInitCount && !neko_nv_vendor_debug_lock &&
+           !NvLogLogger.mainLock && !NvLogLogger.buffersLock && !NvLogLogger.flushCbsLock;
+}
+
+int neko_nv_log_resources_live(void)
+{
+    return record_lock || check_lock || !neko_nv_log_vendor_absent();
+}
+
+static int vendor_live(void)
+{
+    return log_started && nvlogInitCount == 1 && neko_nv_vendor_debug_lock &&
+           NvLogLogger.mainLock && NvLogLogger.buffersLock && NvLogLogger.flushCbsLock;
+}
+
+int neko_nv_log_sink_check(void)
+{
+    if (!record_lock || !check_lock || !portIsInitialized() || !os_semaphore_may_sleep())
+        return 0;
+    portSyncSpinlockAcquire(record_lock);
+    int ok = !record_fault;
+    portSyncSpinlockRelease(record_lock);
+    return ok;
+}
+
+int neko_nv_log_vendor_state_check(void)
+{
+    return neko_nv_log_sink_check() && vendor_live();
+}
+
+int neko_nv_log_sink_start(void)
+{
+    if (neko_nv_log_resources_live() || SYS_GET_INSTANCE() || !portIsInitialized() ||
+        !os_semaphore_may_sleep())
         return 0;
     record_fault = NV_FALSE;
     record_count = 0;
@@ -124,53 +163,112 @@ int neko_nv_log_start(void)
         record_lock = NULL;
         return 0;
     }
+    // Sink alone performs no vendor NvLog or DBG initialization.
+    return neko_nv_log_vendor_absent() && neko_nv_log_sink_check();
+}
 
-    // NVLOG_INIT increments this refcount and discards nvlogInit's result.
-    // Match that ownership while propagating allocation errors. Thread-state
-    // bootstrap already holds a verified TLS reference, so nested init is safe.
+int neko_nv_log_sink_stop(void)
+{
+    if (!neko_nv_log_sink_check() || SYS_GET_INSTANCE() || !neko_nv_log_vendor_absent())
+        return 0;
+    portSyncSpinlockAcquire(record_lock);
+    int clean = !record_count && !record_fault;
+    portSyncSpinlockRelease(record_lock);
+    if (!clean) return 0;
+    // No vendor lifetime or registered record survives the native sink.
+    portSyncMutexDestroy(check_lock);
+    check_lock = NULL;
+    portSyncSpinlockDestroy(record_lock);
+    record_lock = NULL;
+    return !neko_nv_log_resources_live();
+}
+
+int neko_nv_log_vendor_start(void)
+{
+    if (!neko_nv_log_sink_check() || SYS_GET_INSTANCE() || !neko_nv_log_vendor_absent())
+        return 0;
+
+    // Take a separately checked upstream TLS *reference*, not a second
+    // thread-state database. This also works with no private thread-state
+    // DB. nvlogInit itself discards nested tlsInitialize's status.
+    if (tlsInitialize() != NV_OK) return 0;
     portAtomicIncrementU32(&nvlogInitCount);
     NV_STATUS status = nvlogInit(NULL);
     if (status != NV_OK)
     {
-        // Pinned nvlogInit returns before taking its TLS reference on each
-        // allocation failure; nvlogDestroy unconditionally releases one.
-        // Take the matching reference so genuine destroy can unwind the locks.
-        tlsInitialize();
-        NVLOG_DESTROY();
-        goto failed;
+        // Pinned nvlogInit's error exits all precede its TLS acquisition;
+        // real nvlogDestroy unconditionally releases TLS. The already
+        // checked live guard makes this balancing acquisition genuine.
+        if (tlsInitialize() == NV_OK)
+            NVLOG_DESTROY();
+        tlsShutdown();
+        return 0;
     }
     if (!DBG_INIT())
     {
-        // The pinned DBG_INIT takes a port reference before allocating its
-        // spinlock; DBG_DESTROY cannot undo that reference when the lock is null.
-        portShutdown();
+        // Pinned DBG_INIT acquired a real port ref before failing lock
+        // allocation. No DBG owner was published; destroy cannot release
+        // that ref when the observed private lock is NULL.
+        if (!neko_nv_vendor_debug_lock) portShutdown();
         NVLOG_DESTROY();
-        goto failed;
+        tlsShutdown();
+        return 0;
     }
     log_started = NV_TRUE;
-    return 1;
-failed:
-    portSyncMutexDestroy(check_lock);
-    check_lock = NULL;
-    portSyncSpinlockDestroy(record_lock);
-    record_lock = NULL;
-    return 0;
+    // NvLog now owns its own TLS reference; release the independent guard.
+    tlsShutdown();
+    return vendor_live();
 }
-int neko_nv_log_stop(void)
+
+int neko_nv_log_vendor_stop(void)
 {
-    if (!log_started) return 0;
+    if (!neko_nv_log_sink_check() || SYS_GET_INSTANCE() || !vendor_live())
+        return 0;
+    // DBG_INIT is not reference-counted: a single native owner calls the
+    // genuine destroy once. NVLOG_DESTROY releases the real NvLog ref.
     DBG_DESTROY();
     NVLOG_DESTROY();
     log_started = NV_FALSE;
-    int ok = !record_count && !record_fault && !nvlogInitCount &&
-             !NvLogLogger.mainLock && !NvLogLogger.buffersLock && !NvLogLogger.flushCbsLock;
+    int ok = neko_nv_log_vendor_absent();
+    portSyncSpinlockAcquire(record_lock);
+    ok &= !record_count && !record_fault;
+    portSyncSpinlockRelease(record_lock);
     if (!ok)
-        neko_nv_log("[nvidia] NvLog lifecycle or crash-record mismatch\n");
-    portSyncMutexDestroy(check_lock);
-    check_lock = NULL;
-    portSyncSpinlockDestroy(record_lock);
-    record_lock = NULL;
+        neko_nv_log("[nvidia] NvLog lifecycle, debug lock or crash-record mismatch\n");
     return ok;
+}
+
+int neko_nv_log_vendor_ref_check(void)
+{
+    if (!neko_nv_log_sink_check() || SYS_GET_INSTANCE() || !vendor_live())
+        return 0;
+    // Actual pointer identity, checked only inside native prepublication
+    // lifecycle. NvLog is refcounted; the debug lock is strictly idempotent
+    // init, not a second owned lock or reference. Never expose any address.
+    PORT_SPINLOCK *main = NvLogLogger.mainLock, *debug = neko_nv_vendor_debug_lock;
+    PORT_MUTEX *buffers = NvLogLogger.buffersLock;
+    PORT_RWLOCK *flush = NvLogLogger.flushCbsLock;
+    NVLOG_INIT(NULL);
+    int ok = nvlogInitCount == 2 && NvLogLogger.mainLock == main &&
+             NvLogLogger.buffersLock == buffers && NvLogLogger.flushCbsLock == flush &&
+             DBG_INIT() && neko_nv_vendor_debug_lock == debug;
+    NVLOG_DESTROY();
+    return ok && vendor_live() && NvLogLogger.mainLock == main &&
+           NvLogLogger.buffersLock == buffers && NvLogLogger.flushCbsLock == flush &&
+           neko_nv_vendor_debug_lock == debug;
+}
+
+int neko_nv_log_start(void)
+{
+    if (!neko_nv_log_sink_start()) return 0;
+    if (neko_nv_log_vendor_start()) return 1;
+    (void)neko_nv_log_sink_stop();
+    return 0;
+}
+
+int neko_nv_log_stop(void)
+{
+    return neko_nv_log_vendor_stop() && neko_nv_log_sink_stop();
 }
 static NvU32 record_snapshot(NvBool *fault)
 {
@@ -189,8 +287,7 @@ static NvU32 free_snapshot(void)
 }
 int neko_nv_log_check(void)
 {
-    if (!log_started || !record_lock || !check_lock || !os_semaphore_may_sleep() || !NvLogLogger.mainLock ||
-        !NvLogLogger.buffersLock || !NvLogLogger.flushCbsLock || nvlogInitCount != 1)
+    if (!neko_nv_log_sink_check() || !vendor_live())
         return 0;
     // Exercise both the native and the vendor formatter without logging user
     // data, and use the real NvLog ring storage with full locking and OCA.

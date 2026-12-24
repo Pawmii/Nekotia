@@ -61,61 +61,167 @@ uint32_t count, verified_firmware;
 enum class PublishedStage : uint32_t { NotPublished = 0, ProbeControlOnly = 1 };
 PublishedStage published_stage = PublishedStage::NotPublished;
 
+// Serialized, native probe-only owner state. These are successful acquisitions,
+// not substitutes for the vendor's actual state or for full RM initialization.
+struct ProbeResources {
+    bool base, sink, thread_state, registry, vendor_log, hal, caps, temporary, control;
+};
+ProbeResources resources{};
+bool base_fixture_passed;
+
 bool stop_prerequisites() {
-    // Before control publication only: stop temporary-file admission and
-    // insist that the actual native owners have drained every handle.
-    if (!neko_nv_temp_files_stop()) return false;
-    bool ok = neko_nv_caps_stop();
-    ok &= neko_nv_hal_stop();
-    ok &= neko_nv_log_stop();
-    ok &= neko_nv_registry_stop();
-    neko_nv_thread_state_stop();
-    return ok;
+    // Reverse ownership, before publication only. Never tear down the
+    // parent of an owner that failed to release; don't hide an incomplete
+    // unwind by continuing into the allocator's last-reference shutdown.
+    if (published_stage != PublishedStage::NotPublished) return false;
+    if (resources.control) {
+        if (!neko_nv_control_events_stop()) return false;
+        resources.control = false;
+    }
+    if (resources.temporary) {
+        if (!neko_nv_temp_files_stop()) return false;
+        resources.temporary = false;
+    }
+    if (resources.caps) {
+        if (!neko_nv_caps_stop()) return false;
+        resources.caps = false;
+    }
+    if (resources.hal) {
+        if (!neko_nv_hal_stop()) return false;
+        resources.hal = false;
+    }
+    if (resources.vendor_log) {
+        if (!neko_nv_log_vendor_stop()) return false;
+        resources.vendor_log = false;
+    }
+    if (resources.registry) {
+        if (!neko_nv_registry_stop()) return false;
+        resources.registry = false;
+    }
+    if (resources.thread_state) {
+        neko_nv_thread_state_stop();
+        resources.thread_state = false;
+    }
+    if (resources.sink) {
+        if (!neko_nv_log_sink_stop()) return false;
+        resources.sink = false;
+    }
+    if (resources.base) {
+        if (!neko_nv_port_base_stop()) return false;
+        resources.base = false;
+    }
+    return neko_nv_port_base_idle();
 }
 
 bool start_prerequisites() {
-    if (!neko_nv_thread_state_start()) return false;
+    if (published_stage != PublishedStage::NotPublished ||
+        !neko_nv_port_base_idle()) return false;
+    resources.base = neko_nv_port_base_start();
+    if (!resources.base) goto failed;
+    resources.sink = neko_nv_log_sink_start();
+    if (!resources.sink) goto failed;
+    resources.thread_state = neko_nv_thread_state_start();
+    if (!resources.thread_state) goto failed;
     term::write("[nvidia] upstream RM thread-state database and TLS allocated (full RM not initialized)\n");
-    if (!neko_nv_registry_start()) {
-        neko_nv_thread_state_stop();
-        return false;
-    }
-    if (!neko_nv_log_start()) {
-        neko_nv_registry_stop();
-        neko_nv_thread_state_stop();
-        return false;
-    }
+    resources.registry = neko_nv_registry_start();
+    if (!resources.registry) goto failed;
+    resources.vendor_log = neko_nv_log_vendor_start();
+    if (!resources.vendor_log) goto failed;
     neko_nv_log_apply_registry();
     term::write("[nvidia] upstream RM registry, NVLog and debug initialized (full RM not initialized)\n");
-    if (!neko_nv_hal_start()) {
-        neko_nv_log_stop();
-        neko_nv_registry_stop();
-        neko_nv_thread_state_stop();
-        return false;
-    }
+    resources.hal = neko_nv_hal_start();
+    if (!resources.hal) goto failed;
     term::write("[nvidia] upstream private NVOC GA106 HAL identification catalog allocated (no registered engine HAL)\n");
-    if (!neko_nv_caps_start()) {
+    resources.caps = neko_nv_caps_start();
+    if (!resources.caps) {
         term::write("[nvidia] system capability metadata registration unavailable; RM startup remains blocked\n");
-        neko_nv_hal_stop();
-        neko_nv_log_stop();
-        neko_nv_registry_stop();
-        neko_nv_thread_state_stop();
-        return false;
+        goto failed;
     }
     term::write("[nvidia] upstream RM system read-only capability metadata registered; no capability FD or native credential grant\n");
-    if (!neko_nv_temp_files_start()) {
-        neko_nv_caps_stop();
-        neko_nv_hal_stop();
-        neko_nv_log_stop();
-        neko_nv_registry_stop();
-        neko_nv_thread_state_stop();
-        return false;
-    }
+    resources.temporary = neko_nv_temp_files_start();
+    if (!resources.temporary) goto failed;
+    // Independent actual control lock is created last, not as a side
+    // effect of obtaining the base NVPort reference. A future full
+    // loader would do this only after genuine vendor rm_init_rm success.
+    resources.control = neko_nv_control_events_start();
+    if (!resources.control) goto failed;
+    term::write("[nvidia] NVPort and RM control event lock initialized\n");
     return true;
+failed:
+    if (!stop_prerequisites())
+        term::write("[nvidia] native probe prerequisite rollback did not reach cold state\n");
+    return false;
+}
+
+// Before any real control device is published, exercise independent native
+// lifetimes on a real root-only capability tree. This is not an OBJSYS
+// constructor, no extra thread-state DB, and no authority/grants.
+bool check_base_resource_handoff() {
+    if (!sysinfo::integration_test_requested() ||
+        published_stage != PublishedStage::NotPublished || !neko_nv_port_base_idle())
+        return false;
+    bool base = neko_nv_port_base_start();
+    if (!base) return false;
+    bool sink = neko_nv_log_sink_start();
+    bool root = sink && neko_nv_caps_root_start();
+    bool control = false, vendor = false;
+    bool ok = root && neko_nv_port_base_ref_check() &&
+        neko_nv_caps_root_check() && neko_nv_log_sink_check() &&
+        neko_nv_log_vendor_absent() && neko_nv_control_events_absent() &&
+        !neko_nv_thread_state_check();
+    if (ok) {
+        // Incorrect release attempts are rejected while actual root/sink
+        // exist, without consuming our base ref or touching their objects.
+        ok = !neko_nv_port_base_start() && !neko_nv_port_base_stop() &&
+             !neko_nv_log_sink_start() && !neko_nv_control_events_stop() &&
+             neko_nv_port_base_check() && neko_nv_caps_root_check();
+    }
+    if (ok) {
+        control = neko_nv_control_events_start();
+        ok = control && neko_nv_control_events_check() &&
+             !neko_nv_control_events_start() && !neko_nv_port_base_stop();
+    }
+    if (control) {
+        if (!neko_nv_control_events_stop()) return false;
+        control = false;
+        ok &= !neko_nv_control_events_stop() && neko_nv_control_events_absent() &&
+              neko_nv_port_base_check() && neko_nv_caps_root_check();
+    }
+    if (ok) {
+        // Actual NvLog/TLS reference and DBG lock, before any global
+        // thread-state database. Check actual nested reference and lock
+        // identity, and distinct native sink + root ownership.
+        vendor = neko_nv_log_vendor_start();
+        ok = vendor && neko_nv_log_vendor_ref_check() && neko_nv_log_check() &&
+             !neko_nv_log_vendor_start() && !neko_nv_log_sink_stop() &&
+             !neko_nv_thread_state_check() &&
+             neko_nv_caps_root_check() && neko_nv_control_events_absent();
+    }
+    if (vendor) {
+        if (!neko_nv_log_vendor_stop()) return false;
+        vendor = false;
+        ok &= !neko_nv_log_vendor_stop() && neko_nv_log_vendor_absent() &&
+              neko_nv_log_sink_check() && neko_nv_caps_root_check() &&
+              neko_nv_port_base_check();
+    }
+    if (ok) {
+        vendor = neko_nv_log_vendor_start();
+        ok = vendor && neko_nv_log_vendor_ref_check() && neko_nv_log_check() &&
+             !neko_nv_thread_state_check() && neko_nv_caps_root_check();
+    }
+    // Roll back the unpublished root-only profile to actual cold state.
+    if (vendor && !neko_nv_log_vendor_stop()) return false;
+    if (root && !neko_nv_caps_root_stop()) return false;
+    if (sink && !neko_nv_log_sink_stop()) return false;
+    if (!neko_nv_port_base_stop()) return false;
+    return ok && neko_nv_port_base_idle() &&
+           neko_nv_control_events_absent() && neko_nv_log_vendor_absent() &&
+           !neko_nv_log_resources_live();
 }
 
 bool check_prerequisites() {
-    if (!neko_nv_thread_state_check() || !neko_nv_registry_check() || !neko_nv_log_check() || !neko_nv_hal_check() ||
+    if (!neko_nv_port_base_check() || !neko_nv_control_events_check() ||
+        !neko_nv_thread_state_check() || !neko_nv_registry_check() || !neko_nv_log_check() || !neko_nv_hal_check() ||
         !neko_nv_nvlink_check() || !neko_nv_process_kernel_check() || !neko_nv_caps_check() ||
         !neko_nv_temp_files_restart_check() || !neko_nv_temp_files_check() ||
         !neko_nv_caps_handoff_check())
@@ -223,26 +329,25 @@ int64_t driver_load() {
         term::write("[nvidia] ACPI namespace service unavailable in native table-only profile; physical battery slot unknown\n");
     else
         term::write("[nvidia] ACPI namespace profile changed; no supported native method service\n");
-    if (!neko_nv_port_start()) return proc::kErrNoMemory;
-    term::write("[nvidia] NVPort and RM control event lock initialized\n");
-    if (!start_prerequisites()) {
-        neko_nv_port_stop();
-        return proc::kErrIo;
+    // Actual isolated owner handoff test must finish cold before a real
+    // probe-profile bootstrap. No full RM is executed in either profile.
+    if (sysinfo::integration_test_requested()) {
+        base_fixture_passed = check_base_resource_handoff();
+        if (!base_fixture_passed) return proc::kErrIo;
     }
-    // Test the pinned upstream lifecycles before publication only. Registry,
-    // thread-state and NvLog must be independently destroyed and recreated.
+    if (!start_prerequisites()) return proc::kErrIo;
+    // Test pinned upstream lifecycles before publication only, including
+    // the actual NVPort base reaching cold state and a new acquisition.
     if (sysinfo::integration_test_requested()) {
         bool checked = vfs::owned_namespace_check() && check_prerequisites();
         bool stopped = stop_prerequisites();
-        if (!checked || !stopped || !start_prerequisites()) {
-            neko_nv_port_stop();
+        if (!checked || !stopped || !neko_nv_port_base_idle() || !start_prerequisites())
             return proc::kErrIo;
-        }
         if (!check_prerequisites()) {
-            stop_prerequisites();
-            neko_nv_port_stop();
+            (void)stop_prerequisites();
             return proc::kErrIo;
         }
+        term::write("[nvidia] actual independent NVPort, control event, native sink and vendor NvLog/DBG owners drained and restarted; no OBJSYS\n");
         term::write("[nvidia] upstream thread-state/TLS shutdown and restart passed (registry and NvLog included)\n");
         term::write("[nvidia] protected namespace and system capability metadata unregister/restart passed\n");
         term::write("[nvidia] actual root-only capability metadata handoff and vendor child re-registration passed; no capability grant\n");
@@ -265,8 +370,8 @@ int64_t driver_load() {
             if (adapters[i].state) neko_nv_adapter_destroy(adapters[i].state);
             adapters[i].state = nullptr;
         }
-        stop_prerequisites();
-        neko_nv_port_stop();
+        if (!stop_prerequisites())
+            term::write("[nvidia] unpublished probe resource teardown incomplete\n");
     }
     if (result == 0) published_stage = PublishedStage::ProbeControlOnly;
     return result;
@@ -402,6 +507,14 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             if (arg) return proc::kErrBadArgument;
             if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
             return neko_nv_caps_handoff_status() ? 1 : proc::kErrIo;
+        case 0xd04d:
+            if (arg) return proc::kErrBadArgument;
+            if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
+            // Read-only actual live state + completed prepublication
+            // ownership fixture; never destroys published global objects.
+            return base_fixture_passed && neko_nv_port_base_check() &&
+                   neko_nv_control_events_check() && neko_nv_log_vendor_state_check() &&
+                   neko_nv_caps_handoff_status() ? 1 : proc::kErrIo;
         default: return proc::kErrNotSupported;
     }
 }

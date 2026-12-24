@@ -25,8 +25,15 @@ $(OUTPUTDIR)/kernel-gsp-native.o: $(OUTPUTDIR)/kernel-gsp-keep.o $(NEKO_NV)/rm.m
 	llvm-nm --defined-only $@ | grep -Eq ' T _kgspFwContainerGetSection$$'
 	llvm-nm --defined-only $@ | grep -Eq ' T _kgspFwContainerVerifyVersion$$'
 
-$(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,src/kernel/diagnostics/nvlog_printf.c,$(OUTPUTDIR)/nvlog-printf-native.o))
-$(OUTPUTDIR)/nvlog-printf-native.o: CFLAGS += -DnvDbg_Printf=neko_nv_vendor_dbg_printf -DnvDbg_vPrintf=neko_nv_vendor_dbg_vprintf
+$(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,src/kernel/diagnostics/nvlog_printf.c,$(OUTPUTDIR)/nvlog-printf-keep.o))
+$(OUTPUTDIR)/nvlog-printf-keep.o: CFLAGS += -DnvDbg_Printf=neko_nv_vendor_dbg_printf -DnvDbg_vPrintf=neko_nv_vendor_dbg_vprintf
+# Expose exactly the actual vendor private debug-lock state inside the
+# native aggregate for read-only lifetime verification. Its sole writers
+# remain the unchanged pinned nvDbgInit/nvDbgDestroy routines.
+$(OUTPUTDIR)/nvlog-printf-native.o: $(OUTPUTDIR)/nvlog-printf-keep.o $(NEKO_NV)/rm.mk
+	llvm-nm --defined-only $< | grep -Eq ' [bBdD] _nv_dbg_lock$$'
+	llvm-objcopy --globalize-symbol=_nv_dbg_lock --redefine-sym=_nv_dbg_lock=neko_nv_vendor_debug_lock $< $@
+	llvm-nm --defined-only $@ | grep -Eq ' [BD] neko_nv_vendor_debug_lock$$'
 
 # Native release is deliberately pre-OBJSYS, so assertions use an attributed
 # early journal rather than executing upstream RCDB/GPU-probe paths. The full
@@ -78,6 +85,8 @@ RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread_state.o tls.o map.
 PORT_OBJS := $(call BUILD_OBJECT_LIST,$(filter src/libraries/nvport/%.c,$(SRCS)))
 $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/gsp.o $(OUTPUTDIR)/kernel-gsp-native.o $(OUTPUTDIR)/nvassert-early.o $(OUTPUTDIR)/nvstatus.o $(OUTPUTDIR)/osapi-native.o $(OUTPUTDIR)/pci.o $(OUTPUTDIR)/mmio.o $(RM_THREAD_OBJS) $(PORT_OBJS) $(NEKO_SPDM_OBJS) $(NEKO_NV)/rm.mk
 	$(LD) -r --gc-sections $(NV_PROBE_ROOTS) -u neko_nv_port_start -u neko_nv_port_stop -u neko_nv_port_check \
+		-u neko_nv_port_base_start -u neko_nv_port_base_stop -u neko_nv_port_base_check -u neko_nv_port_base_idle -u neko_nv_port_base_ref_check \
+		-u neko_nv_control_events_start -u neko_nv_control_events_stop -u neko_nv_control_events_check -u neko_nv_control_events_absent \
 		-u neko_nv_gsp_image_size -u nv_get_ctl_state -u neko_nv_pages_check -u nv_alloc_pages -u nv_free_pages \
 		-u nv_dma_map_alloc -u nv_dma_unmap_alloc -u nv_alloc_kernel_mapping -u nv_free_kernel_mapping \
 		-u nv_inc_alloc_refcount -u nv_dec_alloc_refcount -u nv_get_num_phys_pages -u nv_get_phys_pages \
@@ -86,6 +95,8 @@ $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)
 		-u neko_nv_thread_state_start -u neko_nv_thread_state_stop -u neko_nv_thread_state_check \
 		-u neko_nv_hal_start -u neko_nv_hal_stop -u neko_nv_hal_match_ga106 -u neko_nv_hal_check \
 		-u neko_nv_log_start -u neko_nv_log_stop -u neko_nv_log_check -u neko_nv_log_apply_registry \
+		-u neko_nv_log_sink_start -u neko_nv_log_sink_stop -u neko_nv_log_sink_check -u neko_nv_log_vendor_start -u neko_nv_log_vendor_stop \
+		-u neko_nv_log_vendor_absent -u neko_nv_log_vendor_ref_check -u neko_nv_log_vendor_state_check -u neko_nv_log_resources_live \
 		-u neko_nv_registry_start -u neko_nv_registry_check -u neko_nv_registry_stop \
 		-u neko_nv_pci_check_abi -u os_pci_remove_supported -u os_pci_remove -u os_pci_trigger_flr -u os_enable_pci_req_atomics \
 		-u os_delay -u os_delay_us -u os_schedule -u os_get_system_time \

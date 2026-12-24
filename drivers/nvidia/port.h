@@ -4,7 +4,19 @@
 extern "C" {
 #endif
 
-// Driver lifetime. No nv_state_t crosses into the C++ runtime.
+// Native loader-only lifetimes, before publication / after all children
+// are quiesced. Exactly one real upstream NVPort base reference; the
+// separate control event lock owns its actual vendor allocation.
+int neko_nv_port_base_start(void);
+int neko_nv_port_base_stop(void);
+int neko_nv_port_base_check(void);
+int neko_nv_port_base_idle(void);
+int neko_nv_port_base_ref_check(void);
+int neko_nv_control_events_start(void);
+int neko_nv_control_events_stop(void);
+int neko_nv_control_events_check(void);
+int neko_nv_control_events_absent(void);
+// Existing combined probe convenience entry points.
 int neko_nv_port_start(void);
 void neko_nv_port_stop(void);
 int neko_nv_port_check(void);
