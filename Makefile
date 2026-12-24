@@ -402,6 +402,46 @@ test-nvidia-intel-iommu:
 	$(MAKE) BUILD=build/nvidia-intel-iommu NVIDIA=1 NVIDIA_FW_DIR= NV_DMAR_SMOKE=1 build/nvidia-intel-iommu/drivers/nvidia.sys check-nvidia test
 	@for mode in bios uefi; do grep -aFq 'nvtest: verified DMA topology profile 1' "build/nvidia-intel-iommu/test-$$mode.log" || exit 1; done
 
+# Writable MMIO is enabled at compile time only for the tightly gated,
+# non-NVIDIA boot fixture. No real GPU, pass-through, or normal ISO target.
+.PHONY: test-owned-mmio
+test-owned-mmio:
+	$(MAKE) BUILD=build/nvidia-owned-mmio NVIDIA=0 NVIDIA_FW_DIR= NV_MMIO_SMOKE=1 TEST_MACHINE=q35 test
+	@set -eu; bios=build/nvidia-owned-mmio/test-bios.log; uefi=build/nvidia-owned-mmio/test-uefi.log; \
+	    positive='[owned-mmio] fixture BAR0 UC RW NX, benign count 0->1, strict teardown verified'; \
+	    deny='[owned-mmio] firmware BME active; writable map denied'; \
+	    test "$$(grep -aFc "$$positive" "$$bios")" = 1; \
+	    test "$$(grep -aFc "$$deny" "$$bios")" = 0; \
+	    test "$$(grep -aFc "$$deny" "$$uefi")" = 1; \
+	    test "$$(grep -aFc "$$positive" "$$uefi")" = 0; \
+	    ! grep -aFq '[owned-mmio] FAIL:' "$$bios" "$$uefi"
+
+ifeq ($(BUILD),build/nvidia-owned-mmio)
+ifneq ($(NV_MMIO_SMOKE),1)
+$(error isolated owned-MMIO build requires NV_MMIO_SMOKE=1)
+endif
+endif
+ifeq ($(NV_MMIO_SMOKE),1)
+ifneq ($(NVIDIA):$(BUILD):$(MAKECMDGOALS):$(TEST_MACHINE),0:build/nvidia-owned-mmio:test:q35)
+$(error owned-MMIO fixture requires the isolated non-NVIDIA q35 integration test)
+endif
+ifeq ($(strip $(OVMF)),)
+$(error owned-MMIO fixture requires both BIOS and UEFI)
+endif
+ifneq ($(filter 1,$(NV_PRIVATE_STACK) $(NV_PRIVATE_GL_STACK) $(NV_PRIVATE_COMPOSE_STACK) $(NV_DMAR_SMOKE) $(NV_HEADLESS_SMOKE) $(NV_LOADER_SMOKE) $(NV_COMPOSE_IPC_SMOKE) $(NV_EGL_LOADER_SMOKE)),)
+$(error owned-MMIO fixture cannot combine with other special/private stacks)
+endif
+ifneq ($(strip $(DEADLINE_PROFILE) $(NV_FW_REJECTION) $(NVIDIA_FW_DIR)),)
+$(error owned-MMIO fixture cannot include other diagnostic profiles or GPU firmware)
+endif
+# Never silently accept a caller-supplied QEMU device list, additional test
+# flags, or custom disk paths in the sole writable fixture profile.
+ifneq ($(filter-out undefined,$(foreach v,TEST_FLAGS TEST_DISK_FLAGS TEST_NV_BAR_FIXTURE TEST_DEADLINE_FLAGS TEST_MMIO_FLAGS TEST_NIC TEST_DISK TEST_FAT TEST_SATA TEST_NVME TEST_USB,$(origin $(v)))),)
+$(error owned-MMIO fixture requires default test devices and scratch disks)
+endif
+KERNEL_FLAGS += -DNEKO_MMIO_FIXTURE=1
+endif
+
 # Distinct stock-QEMU run without a display device: actual, passive PCI fixture only.
 .PHONY: test-nvidia-headless-reservation
 test-nvidia-headless-reservation:
@@ -624,7 +664,7 @@ $(BUILD)/nekotia.iso: $(BUILD)/nekotia.elf $(BUILD)/limine.conf $(BUILD)/initrd.
 # Same kernel, but the command line says `test`: the kernel runs its self tests and leaves QEMU
 # through the isa-debug-exit device (exit status 1 = all passed, 3 = failures).
 $(BUILD)/nekotia-test.iso: $(BUILD)/nekotia.elf $(BUILD)/limine.conf $(BUILD)/initrd.tar
-	sed 's/^\( *cmdline:\).*/\1 test$(if $(DEADLINE_PROFILE), $(DEADLINE_PROFILE))/' $(BUILD)/limine.conf > $(BUILD)/limine-test.conf
+	sed 's/^\( *cmdline:\).*/\1 test$(if $(DEADLINE_PROFILE), $(DEADLINE_PROFILE))$(if $(filter 1,$(NV_MMIO_SMOKE)), owned-mmio-test)/' $(BUILD)/limine.conf > $(BUILD)/limine-test.conf
 	$(call make-iso,$(BUILD)/limine-test.conf,$@,$(BUILD)/iso_root_test)
 
 # Disks: `make run` attaches build/disk.img (created once, kept between runs) as /dev/vda;
@@ -658,6 +698,7 @@ TEST_FLAGS ?= -M $(TEST_MACHINE) -cpu qemu64,+smep,+smap -m $(TEST_MEMORY) -smp 
 # A BAR with no driver to race or display to corrupt. Never attaches on a normal boot.
 TEST_NV_BAR_FIXTURE = $(if $(filter 1,$(NVIDIA)),-device pci-testdev) $(if $(filter 1,$(NV_DMAR_SMOKE)),-device intel-iommu) $(if $(filter 1,$(NV_HEADLESS_SMOKE)),-vga none)
 TEST_DEADLINE_FLAGS = $(if $(DEADLINE_PROFILE),-accel tcg $(if $(filter deadline-test,$(DEADLINE_PROFILE)),-global hpet.msi=on,$(if $(filter deadline-no-fsb-test,$(DEADLINE_PROFILE)),-global hpet.msi=off)))
+TEST_MMIO_FLAGS = $(if $(filter 1,$(NV_MMIO_SMOKE)),-accel tcg -vga none -device pci-testdev)
 TEST_TIMEOUT ?= 60
 # TEST_NIC=rtl8139 exercises the Realtek C+ DMA rings.
 TEST_NIC ?= virtio-net-pci
@@ -677,10 +718,10 @@ TEST_DISK_FLAGS = -drive file=$(TEST_DISK),if=none,id=disk0,format=raw -device v
 
 test: $(BUILD)/nekotia-test.iso
 	@rm -f $(TEST_DISK) $(TEST_FAT); truncate -s 8M $(TEST_DISK); truncate -s 64M $(TEST_FAT); rm -f $(TEST_SATA) $(TEST_NVME); truncate -s 8M $(TEST_SATA); truncate -s 8M $(TEST_NVME); rm -f $(TEST_USB); truncate -s 8M $(TEST_USB); scripts/make-ext-images.sh $(BUILD) >/dev/null
-	@echo "== QEMU (BIOS)"; timeout $(TEST_TIMEOUT) $(QEMU) $(TEST_FLAGS) $(TEST_NV_BAR_FIXTURE) $(TEST_DEADLINE_FLAGS) $(TEST_DISK_FLAGS) -cdrom $< > $(BUILD)/test-bios.log 2>&1; \
+	@echo "== QEMU (BIOS)"; timeout $(TEST_TIMEOUT) $(QEMU) $(TEST_FLAGS) $(TEST_NV_BAR_FIXTURE) $(TEST_DEADLINE_FLAGS) $(TEST_MMIO_FLAGS) $(TEST_DISK_FLAGS) -cdrom $< > $(BUILD)/test-bios.log 2>&1; \
 	  status=$$?; sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' $(BUILD)/test-bios.log | grep -aE '^(  (ok|FAIL)|selftest)'; \
 	  if [ $$status -ne 1 ]; then echo "test (BIOS): FAILED (status $$status, log: $(BUILD)/test-bios.log)"; exit 1; fi
-	@if [ -n "$(OVMF)" ]; then echo "== QEMU (UEFI)"; timeout $(TEST_TIMEOUT) $(QEMU) $(TEST_FLAGS) $(TEST_NV_BAR_FIXTURE) $(TEST_DEADLINE_FLAGS) $(TEST_DISK_FLAGS) -bios $(OVMF) -cdrom $< > $(BUILD)/test-uefi.log 2>&1; \
+	@if [ -n "$(OVMF)" ]; then echo "== QEMU (UEFI)"; timeout $(TEST_TIMEOUT) $(QEMU) $(TEST_FLAGS) $(TEST_NV_BAR_FIXTURE) $(TEST_DEADLINE_FLAGS) $(TEST_MMIO_FLAGS) $(TEST_DISK_FLAGS) -bios $(OVMF) -cdrom $< > $(BUILD)/test-uefi.log 2>&1; \
 	  status=$$?; sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' $(BUILD)/test-uefi.log | grep -aE '^selftest'; \
 	  if [ $$status -ne 1 ]; then echo "test (UEFI): FAILED (status $$status, log: $(BUILD)/test-uefi.log)"; exit 1; fi; fi
 	@echo "== FAT32 image written by the kernel (scripts/fatcheck.py)"; python3 -I scripts/fatcheck.py $(TEST_FAT) | tail -4 && \
