@@ -12,6 +12,9 @@
 #include "bindata.h"
 #include "log.h"
 #include "registry_boot.h"
+#include "dma_domain.h"
+#include "adapter_state.h"
+#include "nvlink_os_bridge.h"
 
 using namespace neko;
 
@@ -32,6 +35,8 @@ namespace {
 struct Adapter {
     uint32_t index;
     NvChip chip;
+    NekoNvDmaRequirement dma;
+    NekoNvAdapterState* state;
 };
 Adapter adapters[pci::kMaxDevices];
 uint32_t count, verified_firmware;
@@ -73,7 +78,11 @@ bool start_prerequisites() {
 }
 
 bool check_prerequisites() {
-    return neko_nv_thread_state_check() && neko_nv_registry_check() && neko_nv_log_check();
+    if (!neko_nv_thread_state_check() || !neko_nv_registry_check() || !neko_nv_log_check() ||
+        !neko_nv_nvlink_check())
+        return false;
+    term::write("[nvidia] upstream NVLink empty init/unload passed (no fabric enabled)\n");
+    return true;
 }
 
 void probe(Adapter& adapter, const pci::Device& d) {
@@ -105,6 +114,16 @@ void probe(Adapter& adapter, const pci::Device& d) {
     term::write(" chip ");
     term::write_hex(adapter.chip.id);
     term::write("\n");
+    if (adapter.chip.id == 0x176) {
+        adapter.state = neko_nv_adapter_create(adapter.index, boot);
+        if (!adapter.state)
+            term::write("[nvidia] GA106 probe state unavailable; no RM adapter bound\n");
+        if (neko_nv_dma_report_ga106(d.segment, d.bus, d.device, d.function, adapter.chip.id, &adapter.dma)) {
+            term::write("[nvidia] DMA width requirement ");
+            term::write_dec(adapter.dma.architecture_bits);
+            term::write(" bits; ownership/domain unknown, DMA disabled\n");
+        }
+    }
 }
 } // namespace
 
@@ -148,6 +167,10 @@ int64_t driver_load() {
     // Clients can negotiate the ABI even when no GPU is installed.
     auto result = vfs::create_device("/dev/nvidiactl", &ops, nullptr);
     if (result < 0) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (adapters[i].state) neko_nv_adapter_destroy(adapters[i].state);
+            adapters[i].state = nullptr;
+        }
         stop_prerequisites();
         neko_nv_port_stop();
     }
@@ -186,6 +209,11 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
         }
         case 0xd02b: return neko_nv_registry_check() ? 1 : proc::kErrIo;
         case 0xd02c: return neko_nv_log_check() ? 1 : proc::kErrIo;
+        case 0xd02d:
+            if (arg == UINT64_MAX) return neko_nv_adapter_conversion_check() ? 1 : proc::kErrIo;
+            if (arg >= count) return proc::kErrBadArgument;
+            if (!adapters[arg].state) return proc::kErrNotSupported;
+            return neko_nv_adapter_state_check(adapters[arg].state) ? 1 : proc::kErrIo;
         default: return proc::kErrNotSupported;
     }
 }

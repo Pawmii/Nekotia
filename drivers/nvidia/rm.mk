@@ -21,9 +21,11 @@ $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/log_boot.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/registry_boot.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/pci.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/mmio.c))
+$(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/adapter_state.c))
+$(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/nvlink_os.c))
 # coreInitializeRm -> sysConstruct -> threadStateGlobalAlloc. Retain only this
 # real prerequisite, not unresolved GPU/OBJSYS or full RM startup entry points.
-RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread_state.o tls.o map.o os_init.o system.o log_boot.o nvlog.o registry_boot.o registry.o os.o gpu_mgr.o)
+RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread_state.o tls.o map.o os_init.o system.o log_boot.o nvlog.o registry_boot.o registry.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o)
 PORT_OBJS := $(call BUILD_OBJECT_LIST,$(filter src/libraries/nvport/%.c,$(SRCS)))
 $(OUTPUTDIR)/neko-runtime.o: $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/gsp.o $(OUTPUTDIR)/nvassert.o $(OUTPUTDIR)/nvstatus.o $(OUTPUTDIR)/osapi.o $(OUTPUTDIR)/pci.o $(OUTPUTDIR)/mmio.o $(RM_THREAD_OBJS) $(PORT_OBJS) $(NEKO_NV)/rm.mk
 	$(LD) -r --gc-sections -u neko_nv_port_start -u neko_nv_port_stop -u neko_nv_port_check \
@@ -41,6 +43,10 @@ $(OUTPUTDIR)/neko-runtime.o: $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDI
 		-u os_get_cpu_count -u os_get_cpu_number -u os_get_cpu_frequency -u os_is_efi_enabled \
 		-u os_memcpy_from_user -u os_memcpy_to_user -u neko_nv_user_copy_check \
 		-u neko_nv_mmio_check_abi -u os_map_kernel_space -u os_unmap_kernel_space \
+		-u neko_nv_adapter_create -u neko_nv_adapter_destroy -u neko_nv_adapter_state_check -u neko_nv_adapter_conversion_check \
+		-u neko_nv_dma_report_ga106 -u neko_nv_dma_attach_pending -u neko_nv_dma_detach_pending -u neko_nv_dma_pending_request -u nv_set_dma_address_size \
+		-u neko_nv_nvlink_check -u nvlink_acquireLock -u nvlink_assert -u nvlink_free -u nvlink_malloc -u nvlink_memcpy \
+		-u nvlink_memset -u nvlink_releaseLock -u nvlink_sleep -u nvlink_allocLock -u nvlink_freeLock -u nvlink_isLockOwner -u nvlink_print \
 		-u neko_nv_gsp_stage -u neko_nv_gsp_stage_release -u neko_nv_gsp_stage_check -u neko_nv_gsp_stage_sizes \
 		-u neko_nv_bindata_stage -u neko_nv_bindata_stage_release -u neko_nv_bindata_stage_size -u neko_nv_bindata_stage_data -u neko_nv_bindata_stage_check -o $@ $(filter %.o,$^)
 	llvm-objcopy --strip-unneeded $@
