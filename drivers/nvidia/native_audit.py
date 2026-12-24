@@ -238,6 +238,8 @@ COMPILED_REPLACEMENTS = {
                        ("threadStateGlobalAlloc", "threadStateGlobalFree", "neko_nv_thread_native_idle")),
     "os_stubs.o": ("os-stubs-native.o", "os_stubs.c",
                    ("osInitGetAcpiTable", "osGetAcpiTable")),
+    "osinit.o": ("osinit-registry-native.o", "osinit.c",
+                 ("osRmInitRm", "RmShutdownRm", "osAttachGpu")),
     "rmapi.o": ("rmapi-lock-native.o", "rmapi.c",
                 ("rmapiInitialize", "rmapiShutdown", "rmapiLockIsOwner",
                  "neko_nv_rmapi_lock_native_idle", "neko_nv_rmapi_lock_fixture_init",
@@ -334,6 +336,41 @@ def gpu_lock_provenance(manifest, source_dir, raw_by_name):
             not all(nm(helper).get(n) == "T" for n in ("neko_nv_gpu_lock_boot_check", "neko_nv_gpu_lock_boot_clean",
                                                        "neko_nv_gpu_lock_alloc_fault"))):
         raise RuntimeError("unverified exact native global GPU-lock fixture/derivative")
+    return {obj.name: row}
+
+
+# Raw-only exact status correction, with unchanged pinned caller proof.
+OSINIT_REGISTRY_SOURCE = "arch/nvalloc/unix/src/osinit.c"
+OSINIT_REGISTRY_SHA = "5553d4ec16eccf46a1a3da16b0396e576ffd3c5bb7073a66b73c0c863a780847"
+OSINIT_REGISTRY_CALLER = "src/kernel/core/system.c"
+OSINIT_REGISTRY_CALLER_SHA = "418f7bef6ca255f5a9e6a9e3cff2f011adfe6968b7f07d5ff5772c8ff5f41b29"
+
+
+def osinit_registry_provenance(manifest, source_dir, raw_by_name):
+    obj = raw_by_name.get("osinit-registry-native.o")
+    if not obj:
+        if manifest:
+            raise RuntimeError("OS registry status manifest without actual derivative")
+        return {}
+    if not manifest:
+        raise RuntimeError("raw-only OS registry status derivative provenance required")
+    data = json.loads(manifest.read_text())
+    rows = data.get("units", [])
+    if (data.get("vendor_version") != "620.73.04" or len(rows) != 1 or
+            data.get("generator_sha256") != hashlib.sha256(
+                (source_dir / "osinit_registry_patch.py").read_bytes()).hexdigest()):
+        raise RuntimeError("unverified raw-only OS registry generator provenance")
+    row = rows[0]
+    if (manifest.resolve().parent.parent != obj.resolve().parent or
+            row.get("generated") != "osinit.c" or row.get("original") != OSINIT_REGISTRY_SOURCE or
+            row.get("original_sha256") != OSINIT_REGISTRY_SHA or
+            row.get("pinned_status_caller") != OSINIT_REGISTRY_CALLER or
+            row.get("pinned_status_caller_sha256") != OSINIT_REGISTRY_CALLER_SHA or
+            row.get("generated_sha256") != hashlib.sha256(
+                (manifest.parent / "osinit.c").read_bytes()).hexdigest() or
+            row.get("changes") != ["propagate actual RmInitRegistry failure to original system constructor status boundary"] or
+            "RmInitRegistry" not in nm(obj, undefined=True)):
+        raise RuntimeError("unverified exact native OS registry status propagation")
     return {obj.name: row}
 
 
@@ -551,13 +588,22 @@ def annotate_raw_link(raw_link, kernel):
 
 
 def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=None,
-               gpu_lock_manifest=None, rmapi_cache_manifest=None, rmapi_lock_manifest=None):
+               gpu_lock_manifest=None, rmapi_cache_manifest=None, rmapi_lock_manifest=None,
+               osinit_registry_manifest=None):
     raw_by_name = {p.name: p for p in raw}
     raw_names = set(raw_by_name)
     provenance = native_init_provenance(native_init_manifest, source_dir, raw_by_name)
     provenance.update(gpu_lock_provenance(gpu_lock_manifest, source_dir, raw_by_name))
     provenance.update(rmapi_cache_provenance(rmapi_cache_manifest, source_dir, raw_by_name))
     provenance.update(rmapi_lock_provenance(rmapi_lock_manifest, source_dir, raw_by_name))
+    provenance.update(osinit_registry_provenance(osinit_registry_manifest, source_dir, raw_by_name))
+    if "osinit-registry-native.o" in raw_names:
+        originals = [p for p in vendor_units if p.name == "osinit.o"]
+        if (len(originals) != 1 or not source_identity(originals[0], "osinit.c") or
+                not all(nm(originals[0]).get(n) == "T" for n in
+                        ("osRmInitRm", "RmShutdownRm", "osAttachGpu")) or
+                "RmInitRegistry" not in nm(originals[0], undefined=True)):
+            raise RuntimeError("expected exactly one actual original pinned osinit.c unit")
     if "rmapi-lock-native.o" in raw_names:
         originals = [p for p in vendor_units if p.name == "rmapi.o"]
         if (len(originals) != 1 or not source_identity(originals[0], "rmapi.c") or
@@ -730,6 +776,7 @@ def main():
     ap.add_argument("--gpu-lock-manifest", type=Path)
     ap.add_argument("--rmapi-cache-manifest", type=Path)
     ap.add_argument("--rmapi-lock-manifest", type=Path)
+    ap.add_argument("--osinit-registry-manifest", type=Path)
     ap.add_argument("providers", type=Path, nargs="*")
     a = ap.parse_args()
     if a.self_test:
@@ -837,6 +884,17 @@ def main():
              "_ZN4neko8user_pin7releaseEPKvRNS0_5LeaseEPNS0_11ReleaseInfoE")},
         "exact_vendor_cpu_pin_provider_raw_only": ("user_pages_os.o" in {p.name for p in raw_only}),
         "limitation": "actual native private realized user-page ownership and retained CPU-only backing lease; signed no-GPU integration diagnostic uses private aliases, exact vendor pin/unpin raw only, no NVIDIA RM registration/import authorization, DMA mapping, foreign process or arbitrary physical address"})
+    if any(p.name == "osinit-registry-native.o" for p in raw_only):
+        if (any(p.name == "osinit-registry-native.o" for p in a.raw_provider) or
+                {"osRmInitRm", "RmShutdownRm"} & (set(prelink) | set(final))):
+            raise RuntimeError("raw-only full OS RM initialization unexpectedly retained in signed probe")
+        report["native_foundations"].append({
+            "facility": "pinned-OS-registry-init-status-propagation",
+            "raw_only_provider_artifact": "osinit-registry-native.o",
+            "raw_replacement_source": OSINIT_REGISTRY_SOURCE,
+            "pinned_status_caller": OSINIT_REGISTRY_CALLER,
+            "runtime_proved": False,
+            "limitation": "source-verified and compiled only; actual mandatory registry status propagates to original sysConstruct failure boundary, full OBJSYS and remaining failure ownership not executed"})
     if any(p.name == "rmapi-lock-native.o" for p in a.raw_provider):
         api_roots = {"rmapiLockIsOwner", "neko_nv_rmapi_lock_boot_check",
                      "neko_nv_rmapi_lock_boot_clean", "neko_nv_rmapi_lock_native_idle",
@@ -909,7 +967,7 @@ def main():
             raise RuntimeError("native upstream object manifest missing or incomplete")
         raw_inputs, replacements, raw_aliases, release_only = select_raw(
             vendor_units, a.raw_provider + raw_only, providers, a.source_dir, a.native_init_manifest,
-            a.gpu_lock_manifest, a.rmapi_cache_manifest, a.rmapi_lock_manifest)
+            a.gpu_lock_manifest, a.rmapi_cache_manifest, a.rmapi_lock_manifest, a.osinit_registry_manifest)
         report["raw_combined_link"] = link_attempt(a.ld, a.out, raw_inputs, "raw-combined")
         report["raw_combined_link"]["vendor_unit_count"] = len(vendor_units)
         report["raw_combined_link"]["input_object_count"] = len(raw_inputs)

@@ -249,6 +249,8 @@ NV_NATIVE_VENDOR := $(NV_NATIVE_AUDIT)/vendor-objects
 NV_RAW_ONLY_WORK := $(NV_NATIVE_VENDOR)/rm_work_os.o $(NV_NATIVE_AUDIT)/nvidia.rm_work_os.o
 NV_RAW_ONLY_USER_PAGES := $(NV_NATIVE_VENDOR)/user_pages_os.o
 NV_RAW_ONLY_TDISP := $(NV_NATIVE_VENDOR)/tdisp_platform.o
+# Checked mandatory OS registry-init status; full startup still unexecuted.
+NV_RAW_ONLY_OSINIT := $(NV_NATIVE_VENDOR)/osinit-registry-native.o
 NV_RAW_WORK_ROOTS := os_queue_work_item os_flush_work_queue os_is_queue_flush_ongoing \
     neko_nv_rm_execute_deferred neko_nv_rm_work_activate_after_init \
     neko_nv_rm_work_drain_before_shutdown neko_nv_rm_work_shutdown_complete \
@@ -270,13 +272,14 @@ audit-native-rm: $(MOD)/nvidia.sys $(MOD)/nvidia.prelink $(NV_ROOT)/.ready $(NV_
 	python3 -I drivers/nvidia/gpu_lock_patch.py --source $(NV_RM) --out $(NV_RM)/_out/neko/gpu-lock-src --verify
 	python3 -I drivers/nvidia/rmapi_lock_patch.py --source $(NV_RM) --out $(NV_RM)/_out/neko/rmapi-lock-src --verify
 	python3 -I drivers/nvidia/rmapi_cache_patch.py --source $(NV_RM) --out $(NV_RM)/_out/neko/rmapi-cache-src --verify
+	python3 -I drivers/nvidia/osinit_registry_patch.py --source $(NV_RM) --out $(NV_NATIVE_VENDOR)/osinit-registry-src --verify
 	python3 -I drivers/nvidia/native_audit.py --self-test
 	python3 -I drivers/nvidia/native_audit.py --ld $(LD) --out $(NV_NATIVE_AUDIT) \
 		--vendor $(NV_NATIVE_VENDOR)/startup-native.audit.o --vendor-manifest $(NV_NATIVE_VENDOR)/vendor-native.objects \
-		--source-dir $(NV_LOCAL) --native-init-manifest $(NV_RM)/_out/neko/native-init-src/manifest.json --gpu-lock-manifest $(NV_RM)/_out/neko/gpu-lock-src/manifest.json --rmapi-lock-manifest $(NV_RM)/_out/neko/rmapi-lock-src/manifest.json --rmapi-cache-manifest $(NV_RM)/_out/neko/rmapi-cache-src/rmapi-cache-native.json --prelink $(MOD)/nvidia.prelink \
+		--source-dir $(NV_LOCAL) --native-init-manifest $(NV_RM)/_out/neko/native-init-src/manifest.json --gpu-lock-manifest $(NV_RM)/_out/neko/gpu-lock-src/manifest.json --rmapi-lock-manifest $(NV_RM)/_out/neko/rmapi-lock-src/manifest.json --rmapi-cache-manifest $(NV_RM)/_out/neko/rmapi-cache-src/rmapi-cache-native.json --osinit-registry-manifest $(NV_NATIVE_VENDOR)/osinit-registry-src/manifest.json --prelink $(MOD)/nvidia.prelink \
 		--final $(MOD)/nvidia.elf --kernel-ld $(MOD)/kernel.ld \
 		$(foreach obj,$(NV_RAW_ADAPTERS),--raw-provider $(obj)) \
-		$(foreach obj,$(NV_RAW_ONLY_WORK) $(NV_RAW_ONLY_USER_PAGES) $(NV_RAW_ONLY_TDISP),--raw-only-provider $(obj)) \
+		$(foreach obj,$(NV_RAW_ONLY_WORK) $(NV_RAW_ONLY_USER_PAGES) $(NV_RAW_ONLY_TDISP) $(NV_RAW_ONLY_OSINIT),--raw-only-provider $(obj)) \
 		$(foreach root,$(NV_RAW_WORK_ROOTS),--raw-extra-root $(root)) --device-path-audit $(NV_DRIVER_OBJECTS)
 
 # Both artifacts are signed NEKOSYS1 modules. The boot catalog uses the Unix .drv name.
