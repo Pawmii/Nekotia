@@ -36,7 +36,11 @@ NV_ROOT := $(NV_CACHE)/open-gpu-kernel-modules-$(NV_VERSION)
 NV_RM := $(NV_ROOT)/src/nvidia
 NV_ARCHIVE := $(NV_CACHE)/$(NV_VERSION).tar.gz
 NV_LOCAL := $(abspath drivers/nvidia)
-DRIVER_LICENSES += $(MOD)/NVIDIA.COPYING
+NEKO_MBEDTLS_ARCHIVE ?= $(abspath build/ports/src/mbedtls-3.6.2.tar.bz2)
+DRIVER_LICENSES += $(MOD)/NVIDIA.COPYING $(MOD)/MBEDTLS.LICENSE
+
+$(NEKO_MBEDTLS_ARCHIVE):
+	@echo "Missing pinned mbedtls-3.6.2 archive; run ports/mbedtls.sh or set NEKO_MBEDTLS_ARCHIVE" >&2; false
 
 $(NV_ARCHIVE):
 	@mkdir -p $(@D)
@@ -72,7 +76,10 @@ $(MOD)/NVIDIA.COPYING: $(NV_ROOT)/.ready
 	@mkdir -p $(@D)
 	cp $(NV_ROOT)/COPYING $@
 
-$(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o &: $(NV_ROOT)/.ready drivers/nvidia/rm.mk \
+$(MOD)/MBEDTLS.LICENSE: $(MOD)/nvidia.port.o
+	cp $(NV_RM)/_out/neko/mbedtls-source/mbedtls-3.6.2/LICENSE $@
+
+$(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o &: $(NV_ROOT)/.ready drivers/nvidia/rm.mk $(NEKO_MBEDTLS_ARCHIVE) \
         drivers/nvidia/bridge.c drivers/nvidia/bridge.h drivers/nvidia/port.c drivers/nvidia/port.h \
         drivers/nvidia/gsp.c drivers/nvidia/pages.c drivers/nvidia/pages.h \
         drivers/nvidia/rm_start.c drivers/nvidia/rm_start.h drivers/nvidia/pci.c drivers/nvidia/pci.h drivers/nvidia/gsp_stage.h \
@@ -80,10 +87,11 @@ $(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o &: $(NV_ROOT)/.ready drivers/nvidia/rm.m
         drivers/nvidia/log.h drivers/nvidia/log_format.c drivers/nvidia/log_sink.c drivers/nvidia/log_boot.c \
         drivers/nvidia/registry_boot.c drivers/nvidia/registry_boot.h \
         drivers/nvidia/adapter_state.c drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h \
-        drivers/nvidia/nvlink_os.c drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h
+        drivers/nvidia/nvlink_os.c drivers/nvidia/nvlink_os_bridge.h \
+        drivers/nvidia/spdm_os.c drivers/nvidia/spdm_os.h drivers/nvidia/spdm_os_config.h drivers/nvidia/mbedtls.mk drivers/nvidia/file_state.h
 	@mkdir -p $(@D)
 	$(MAKE) -C $(NV_RM) -f Makefile -f $(NV_LOCAL)/rm.mk NV_BUILD_HOST=nekotia \
-		NEKO_NV=$(NV_LOCAL) OUTPUTDIR=_out/neko _out/neko/probe.o _out/neko/neko-runtime.o
+		NEKO_NV=$(NV_LOCAL) NEKO_MBEDTLS_ARCHIVE=$(NEKO_MBEDTLS_ARCHIVE) OUTPUTDIR=_out/neko _out/neko/probe.o _out/neko/neko-runtime.o
 	cp $(NV_RM)/_out/neko/probe.o $(MOD)/nvidia.rm.o
 	cp $(NV_RM)/_out/neko/neko-runtime.o $(MOD)/nvidia.port.o
 
@@ -111,7 +119,7 @@ $(MOD)/nvidia.file_state.o: drivers/nvidia/file_state.cpp drivers/nvidia/file_st
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
-$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h
+$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h drivers/nvidia/spdm_os.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
@@ -131,7 +139,7 @@ NV_NATIVE_AUDIT := $(abspath $(BUILD)/audit/native)
 NV_NATIVE_VENDOR := $(NV_NATIVE_AUDIT)/vendor-objects
 # Original adapter C objects prior to the release links' section GC. Keep
 # these separate from vendor source units and from actual retained exports.
-NV_RAW_ADAPTERS := $(addprefix $(NV_RM)/_out/neko/,bridge.o log_format.o log_sink.o port.o pages.o gsp.o rm_start.o log_boot.o registry_boot.o pci.o mmio.o adapter_state.o nvlink_os.o)
+NV_RAW_ADAPTERS := $(addprefix $(NV_RM)/_out/neko/,bridge.o log_format.o log_sink.o port.o pages.o gsp.o rm_start.o log_boot.o registry_boot.o pci.o mmio.o adapter_state.o nvlink_os.o spdm_os.o mbedtls-aes.o mbedtls-block_cipher.o mbedtls-gcm.o mbedtls-md.o mbedtls-sha256.o mbedtls-sha512.o mbedtls-hkdf.o mbedtls-constant_time.o mbedtls-platform_util.o)
 .PHONY: audit-native-rm
 audit-native-rm: $(MOD)/nvidia.sys $(MOD)/nvidia.prelink $(NV_ROOT)/.ready
 	@mkdir -p $(NV_NATIVE_VENDOR)
@@ -145,6 +153,6 @@ audit-native-rm: $(MOD)/nvidia.sys $(MOD)/nvidia.prelink $(NV_ROOT)/.ready
 		$(foreach obj,$(NV_RAW_ADAPTERS),--raw-provider $(obj)) $(NV_DRIVER_OBJECTS)
 
 # Both artifacts are signed NEKOSYS1 modules. The boot catalog uses the Unix .drv name.
-$(MOD)/nvidia.sys: $(MOD)/nvidia.drv $(MOD)/NVIDIA.COPYING
+$(MOD)/nvidia.sys: $(MOD)/nvidia.drv $(MOD)/NVIDIA.COPYING $(MOD)/MBEDTLS.LICENSE
 	cp $< $@
 endif
