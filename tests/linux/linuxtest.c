@@ -1655,6 +1655,124 @@ static void timer_counter_transactions(void) {
     if (event>=0) close(event);
 }
 
+// Ordinary Linux poll waits on genuine owned timer File readiness. A
+// device cap is not the caller's timeout; changes must recompute the cap
+// against the original elapsed budget, including when polling an epollfd.
+struct timer_poll_task {
+    int fd,timeout,result,error,timed;
+    short events,revents;
+    long elapsed;
+    atomic_uint started,finished;
+};
+static void *timer_poll_operation(void *arg) {
+    struct timer_poll_task *t=arg;
+    struct pollfd p={t->fd,t->events,0};
+    struct timespec before,after;
+    t->timed=clock_gettime(CLOCK_MONOTONIC,&before)==0;
+    atomic_store_explicit(&t->started,1,memory_order_release);
+    t->result=poll(&p,1,t->timeout);
+    t->error=t->result<0?errno:0;t->revents=p.revents;
+    t->timed=t->timed && clock_gettime(CLOCK_MONOTONIC,&after)==0;
+    if (t->timed) t->elapsed=(after.tv_sec-before.tv_sec)*1000+
+                            (after.tv_nsec-before.tv_nsec)/1000000;
+    atomic_store_explicit(&t->finished,1,memory_order_release);
+    return NULL;
+}
+static int timer_poll_started(struct timer_poll_task *t) {
+    for (unsigned ms=0;ms<1000;ms+=10) {
+        if (atomic_load_explicit(&t->started,memory_order_acquire)) return 1;
+        usleep(10000);
+    }
+    return 0;
+}
+static struct itimerspec timer_after_ms(unsigned ms) {
+    struct itimerspec spec={.it_value={.tv_sec=(time_t)(ms/1000),
+                                     .tv_nsec=(long)(ms%1000)*1000000L}};
+    return spec;
+}
+static int poll_after_actual_arm(int watched,int timer,int timeout) {
+    struct itimerspec disarm={0};
+    if (timerfd_settime(timer,0,&disarm,NULL)<0) return 0;
+    struct timer_poll_task task={.fd=watched,.events=POLLIN,.timeout=timeout,.started=0,.finished=0};
+    pthread_t thread;
+    if (pthread_create(&thread,NULL,timer_poll_operation,&task)) return 0;
+    int ok=timer_poll_started(&task);
+    usleep(20000);
+    ok=ok && !atomic_load_explicit(&task.finished,memory_order_acquire);
+    struct itimerspec arm=timer_after_ms(30);
+    int armed=timerfd_settime(timer,0,&arm,NULL)==0;
+    counter_join(thread,"actual timer poll rearm"); // also bounds timeout=-1 fixture
+    return ok && armed && task.result==1 && (task.revents&POLLIN) && task.timed &&
+           task.elapsed>=20 && task.elapsed<1500;
+}
+static void ordinary_timer_poll_transactions(void) {
+    int timer=timerfd_create(CLOCK_MONOTONIC,TFD_NONBLOCK|TFD_CLOEXEC),ep=-1;
+    if (timer<0) { check(0,"ordinary timer poll fixture");return; }
+    int ok=poll_after_actual_arm(timer,timer,1000) && eventfd_value(timer,1);
+    check(ok,"finite ordinary poll wakes on actual arm of previously disarmed timer");
+    ok=poll_after_actual_arm(timer,timer,-1) && eventfd_value(timer,1);
+    check(ok,"infinite ordinary poll wakes on actual arm of previously disarmed timer");
+
+    // Old device cap is ~700ms; rearm to a timer well beyond the caller's
+    // original 1000ms budget. Returning at the obsolete cap or restarting
+    // the budget after the ~350ms rearm are both failures.
+    struct itimerspec first=timer_after_ms(700),later=timer_after_ms(3000),disarm={0};
+    ok=timerfd_settime(timer,0,&first,NULL)==0;
+    if (ok) {
+        struct timer_poll_task task={.fd=timer,.events=POLLIN,.timeout=1000,.started=0,.finished=0};
+        pthread_t thread;
+        if (pthread_create(&thread,NULL,timer_poll_operation,&task)) ok=0;
+        else {
+            ok=timer_poll_started(&task);
+            usleep(350000);
+            struct pollfd p={timer,POLLIN,0};
+            ok=ok && !atomic_load_explicit(&task.finished,memory_order_acquire) && poll(&p,1,0)==0;
+            int rearmed=timerfd_settime(timer,0,&later,NULL)==0;
+            counter_join(thread,"ordinary poll with extended cap");
+            ok=ok && rearmed && task.result==0 && task.revents==0 && task.timed &&
+                task.elapsed>=850 && task.elapsed<1250;
+            if (!ok) printf("  timer poll overall budget: result %d errno %d elapsed %ldms\n",
+                            task.result,task.error,task.elapsed);
+        }
+    }
+    int reset=timerfd_settime(timer,0,&disarm,NULL)==0;
+    uint64_t value=0;
+    check(ok && reset && read(timer,&value,8)==-1 && errno==EAGAIN,
+          "ordinary poll rearm beyond caller budget preserves original timeout without obsolete cap");
+
+    // Deliberately keep a genuine elapsed timer unread. Poll requests
+    // which do not ask for read readiness must still wait their own
+    // requested duration, not expire immediately from the timer's cap.
+    struct itimerspec expired=timer_after_ms(30);
+    ok=timerfd_settime(timer,0,&expired,NULL)==0 && counter_poll_ready(timer,1000);
+    if (ok) {
+        const short masks[]={0,POLLOUT,POLLPRI};
+        for (unsigned i=0;i<sizeof(masks)/sizeof(masks[0]);++i) {
+            struct pollfd p={timer,masks[i],0};
+            struct timespec before,after;
+            int timed=clock_gettime(CLOCK_MONOTONIC,&before)==0;
+            int n=poll(&p,1,60);
+            timed=timed && clock_gettime(CLOCK_MONOTONIC,&after)==0;
+            long elapsed=timed?(after.tv_sec-before.tv_sec)*1000+
+                               (after.tv_nsec-before.tv_nsec)/1000000:-1;
+            if (n!=0 || p.revents || elapsed<45 || elapsed>=1000) ok=0;
+        }
+        ok=counter_poll_read(timer,0,1) && ok;
+    }
+    check(ok,"unrequested timer readiness does not shorten poll; genuine unread expiration is retained");
+
+    ep=epoll_create1(EPOLL_CLOEXEC);
+    if (ep>=0) {
+        struct epoll_event in={.events=EPOLLIN,.data.u64=91},out={0};
+        ok=epoll_ctl(ep,EPOLL_CTL_ADD,timer,&in)==0 && poll_after_actual_arm(ep,timer,1000) &&
+           epoll_wait(ep,&out,1,0)==1 && (out.events&EPOLLIN) && out.data.u64==91 &&
+           eventfd_value(timer,1);
+        check(ok,"ordinary poll of actual epoll File recomputes registered timer cap after rearm");
+    } else check(0,"ordinary poll(epollfd) timer fixture");
+    if (ep>=0) close(ep);
+    close(timer);
+}
+
 static void processes(void) {
     int global = 5;
     pid_t pid = fork();
@@ -1756,6 +1874,9 @@ int main(int argc, char** argv) {
     event_counter_transactions();
     timer_counter_transactions();
     if (failed==counter_before) puts("linuxtest: actual eventfd/timerfd atomic credits, bounded waits, rearm and interrupt recovery verified");
+    int timer_poll_before=failed;
+    ordinary_timer_poll_transactions();
+    if (failed==timer_poll_before) puts("linuxtest: ordinary poll actual timer rearm, retained overall deadline, unrequested readiness and epollfd verified");
     shared_map_rejections();
     shared_map_inheritance();
     shared_map_exit();
