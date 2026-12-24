@@ -115,8 +115,8 @@ void term_put(uint8_t c) {
 }  // namespace
 
 namespace serial {
-void write(const char* s) { put_str(write_char, s); }
-void write(const uint8_t* s) { put_str(write_char, reinterpret_cast<const char*>(s)); }
+void write(const char* s) { write_text_bounded(s); }
+void write(const uint8_t* s) { write_text_bounded(reinterpret_cast<const char*>(s)); }
 void write_hex(uint64_t value) { put_hex(write_char, value); }
 void write_dec(int64_t value) { put_dec(write_char, value); }
 void write_udec(uint64_t value) { put_udec(write_char, value); }

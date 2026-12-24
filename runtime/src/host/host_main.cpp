@@ -57,8 +57,39 @@ NEKO_NORETURN void finish(int code) {
 }  // namespace
 
 namespace neko::serial {
+namespace {
+uint64_t g_dropped = 0, g_truncated = 0;
+}
 void init() {}
-void write_char(uint8_t c) { fputc(c, stdout); }
+TxReceipt write_bounded(const uint8_t* bytes, size_t length, bool drain) {
+    if (length && !bytes) return {TxStatus::Invalid, 0, 0};
+    if (length > kMaxTxMessage) {
+        __atomic_fetch_add(&g_dropped, uint64_t(length), __ATOMIC_RELAXED);
+        return {TxStatus::Limit, 0, 0};
+    }
+    size_t n = 0;
+    for (; n < length; ++n)
+        if (fputc(bytes[n], stdout) == EOF) break;
+    __atomic_fetch_add(&g_dropped, uint64_t(length - n), __ATOMIC_RELAXED);
+    const bool ok = n == length && (!drain || fflush(stdout) == 0);
+    // Stdout acceptance/flush is not a native UART TEMT or bounded pipe.
+    return {ok ? TxStatus::Accepted : TxStatus::Fault, n, n};
+}
+TxReceipt write_text_bounded(const char* text) {
+    if (!text) text = "(null)";
+    size_t n = 0;
+    while (n < kMaxTxMessage && text[n]) ++n;
+    const bool truncated = n == kMaxTxMessage && text[n] != 0;
+    if (truncated) __atomic_fetch_add(&g_truncated, uint64_t(1), __ATOMIC_RELAXED);
+    TxReceipt r = write_bounded(reinterpret_cast<const uint8_t*>(text), n, false);
+    if (truncated && r.status == TxStatus::Accepted) r.status = TxStatus::Limit;
+    return r;
+}
+TxHealth health() {
+    return {TxState::HostSink, __atomic_load_n(&g_dropped, __ATOMIC_RELAXED),
+            __atomic_load_n(&g_truncated, __ATOMIC_RELAXED)};
+}
+void write_char(uint8_t c) { write_bounded(&c, 1); }
 }  // namespace neko::serial
 
 namespace neko::cpu {

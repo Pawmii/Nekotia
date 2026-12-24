@@ -5,8 +5,34 @@
 
 namespace neko::serial {
 
-void init();                       // platform specific
-void write_char(uint8_t c);        // platform specific, translates '\n' → "\r\n" on hardware
+// Native COM1 transmit-only service. UART acceptance and a locally empty
+// transmitter are not confirmation of reception by any cable/terminal.
+constexpr size_t kMaxTxMessage = 4096;
+enum class TxStatus : uint8_t {
+    Accepted, Drained, NotReady, Absent, Busy, Timeout, Fault, Invalid, Limit
+};
+enum class TxState : uint8_t {
+    Uninitialized, Probing, Ready, Absent, Timeout, Fault, HostSink
+};
+struct TxReceipt {
+    TxStatus status = TxStatus::NotReady;
+    size_t accepted = 0;       // complete logical input bytes (LF requires both CR and LF on native)
+    size_t emitted = 0;        // bytes submitted after THRE read, can include a partial CR/LF
+};
+struct TxHealth {
+    TxState state = TxState::Uninitialized;
+    uint64_t dropped_bytes = 0;    // known logical bytes rejected/dropped; cumulative modulo 2^64
+    uint64_t truncated_calls = 0;  // legacy C-string suffixes beyond the bound (length unknown)
+};
+
+// Native bounded, non-sleeping, best-effort. No remote RX or recovery
+// channel, no retry/reinitialization on a sticky hardware failure.
+// Hosted compatibility writes stdout (not a native UART or bounded OS pipe).
+void init();
+TxReceipt write_bounded(const uint8_t* bytes, size_t length, bool drain = false);
+TxReceipt write_text_bounded(const char* text);
+TxHealth health();
+void write_char(uint8_t c);        // existing SDK ABI, CR/LF on hardware
 
 void write(const char* s);
 void write(const uint8_t* s);
