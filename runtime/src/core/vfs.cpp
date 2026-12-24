@@ -676,6 +676,43 @@ void add_module(const char* path, const void* data, uint64_t size) {
 
 // ---------------------------------------------------------------- files
 
+// The caller owns one node ref and has released the namespace lock. This
+// is shared by named opens and private unpublished per-open objects.
+namespace {
+int64_t finish_retained_open(Node* n, uint32_t flags, File*& out) {
+    int64_t e = 0;
+    bool device_opened = false;
+    void* opened_context = nullptr;
+    const auto* per_open = n->type == Type::Device ? n->per_open_ops : nullptr;
+    if (per_open) {
+        e = per_open->open(n->context, flags, opened_context);
+        if (e > 0 || (e == 0 && !opened_context)) e = kErrIo;
+    } else if (n->type == Type::Device && n->ops->open) {  // may refuse (an exclusive device that is taken)
+        e = n->ops->open(n->context, flags);
+        device_opened = e == 0;
+    }
+    if (e < 0) {
+    } else if (n->type == Type::Directory && (flags & kWrite)) e = kErrIsDirectory;
+    else if (n->type == Type::File && (flags & kTruncate)) {
+        if (n->fs_ops) e = n->fs_ops->truncate(n->fs, n, 0);
+        else {
+            Locked guard;
+            e = resize(n, 0);
+        }
+    }
+    if (e == 0) {
+        Locked guard;
+        out = new_file(n, flags);
+        if (!out) e = kErrNoMemory;
+        else out->per_open_context = opened_context;
+    }
+    if (e < 0 && per_open && opened_context) per_open->close(opened_context, flags);
+    if (e < 0 && device_opened && n->ops->close) n->ops->close(n->context, flags);
+    node_release(n);
+    return e;
+}
+} // namespace
+
 int64_t open(const char* path, uint32_t flags, File*& out) {
     out = nullptr;
     if (!(flags & (kRead | kWrite))) return kErrBadArgument;
@@ -718,36 +755,7 @@ int64_t open(const char* path, uint32_t flags, File*& out) {
         if (e < 0) return e;
         break;
     }
-    int64_t e = 0;
-    bool device_opened = false;
-    void* opened_context = nullptr;
-    const auto* per_open = n->type == Type::Device ? n->per_open_ops : nullptr;
-    if (per_open) {
-        e = per_open->open(n->context, flags, opened_context);
-        if (e > 0 || (e == 0 && !opened_context)) e = kErrIo;
-    } else if (n->type == Type::Device && n->ops->open) {  // may refuse (an exclusive device that is taken)
-        e = n->ops->open(n->context, flags);
-        device_opened = e == 0;
-    }
-    if (e < 0) {
-    } else if (n->type == Type::Directory && (flags & kWrite)) e = kErrIsDirectory;
-    else if (n->type == Type::File && (flags & kTruncate)) {
-        if (n->fs_ops) e = n->fs_ops->truncate(n->fs, n, 0);
-        else {
-            Locked guard;
-            e = resize(n, 0);
-        }
-    }
-    if (e == 0) {
-        Locked guard;
-        out = new_file(n, flags);
-        if (!out) e = kErrNoMemory;
-        else out->per_open_context = opened_context;
-    }
-    if (e < 0 && per_open && opened_context) per_open->close(opened_context, flags);
-    if (e < 0 && device_opened && n->ops->close) n->ops->close(n->context, flags);
-    node_release(n);
-    return e;
+    return finish_retained_open(n, flags, out);
 }
 
 int64_t read(File* f, void* buffer, uint64_t length) {
@@ -1020,6 +1028,22 @@ File* open_object(const char* name, const DeviceOps* ops, void* context, uint32_
     if (!f) n->ops = &kNoOps;  // the context stays the caller's: its release must not run
     release(n);                // the open file keeps the node
     return f;
+}
+
+int64_t open_per_open_object(const PerOpenDeviceOps* ops, void* node_context, uint32_t flags, File*& out) {
+    out = nullptr;
+    if (!ops || !ops->open || !ops->close || !(flags & (kRead | kWrite)) ||
+        ((flags & kTruncate) && !(flags & kWrite))) return kErrBadArgument;
+    Node* n;
+    {
+        Locked guard;
+        n = new_node("per-open", 8, Type::Device); // never linked or addressable by name
+        if (!n) return kErrNoMemory;
+        n->ops = &kNoOps;
+        n->per_open_ops = ops;
+        n->context = node_context;
+    }
+    return finish_retained_open(n, flags, out); // consumes the private node ref
 }
 
 void* object_context(File* f, const DeviceOps* ops) {
@@ -1381,9 +1405,11 @@ const DeviceOps kOwnedMetadataOps{
 // Owned creation is distinct from ordinary make(). In particular, do not
 // adopt an existing unowned directory or file just because its path matches.
 int64_t create_owned(const char* path, Type type, const DeviceOps* ops, void* context,
-                     const void* owner, uint32_t& generation, OwnedMetadata* metadata = nullptr) {
+                     const void* owner, uint32_t& generation, OwnedMetadata* metadata = nullptr,
+                     const PerOpenDeviceOps* per_open = nullptr) {
     generation = 0;
-    if (!owner || (type != Type::Directory && (type != Type::Device || !ops)))
+    if (!owner || (type != Type::Directory && (type != Type::Device || !ops)) ||
+        (per_open && (type != Type::Device || ops != &kNoOps || metadata || !per_open->open || !per_open->close)))
         return kErrBadArgument;
     Locked guard;
     if (int64_t e = canonical_owned_path(path)) return e;
@@ -1392,7 +1418,12 @@ int64_t create_owned(const char* path, Type type, const DeviceOps* ops, void* co
     int64_t e = walk_parent(path, dir, name);
     if (e < 0) return e;
     if ((e = owned_ancestry(dir, owner)) < 0) return e;
-    if (type == Type::Device && dir->owner_cookie != owner) return kErrAccess;
+    if (per_open) {
+        // This distinct endpoint type may be linked only directly under
+        // the real canonical shared, unowned ramfs /dev directory.
+        // Other /dev siblings still have no owned ancestry of their own.
+        if (dir->owner_cookie || dir->parent != g_root || dir != child(g_root, "dev", 3)) return kErrAccess;
+    } else if (type == Type::Device && dir->owner_cookie != owner) return kErrAccess;
     if (child(dir, name, uint32_t(str::length(name)))) return kErrExists;
     if (g_next_owned_generation > 0xffffffffull) return kErrLimit;
     Node* n = new_node(name, uint32_t(str::length(name)), type);
@@ -1401,6 +1432,7 @@ int64_t create_owned(const char* path, Type type, const DeviceOps* ops, void* co
     n->owner_generation = uint32_t(g_next_owned_generation++);
     n->owned_subtree = 1;
     n->ops = ops;
+    n->per_open_ops = per_open;
     n->context = context;
     // Set the payload's generation before publication, under the same
     // namespace lock. A racing open never observes an unbound identity.
@@ -1449,6 +1481,24 @@ int64_t mkdir_owned(const char* path, const void* owner, uint32_t& generation) {
 int64_t create_owned_device(const char* path, const DeviceOps* ops, void* context,
                             const void* owner, uint32_t& generation) {
     return create_owned(path, Type::Device, ops, context, owner, generation);
+}
+
+int64_t create_owned_per_open_device(const char* path, const PerOpenDeviceOps* ops, void* node_context,
+                                     const void* owner, uint32_t& generation) {
+    generation = 0;
+    if (!ops || !ops->open || !ops->close) return kErrBadArgument;
+    return create_owned(path, Type::Device, &kNoOps, node_context, owner, generation, nullptr, ops);
+}
+
+int64_t check_owned_per_open(File* file, const char* path, const PerOpenDeviceOps* ops,
+                             const void* owner, uint32_t generation) {
+    if (!file || !ops) return kErrBadFd;
+    Locked guard;
+    Node* n;
+    int64_t e = lookup_owned(path, owner, generation, n);
+    if (e < 0) return e;
+    return n == file->node && n->type == Type::Device && n->per_open_ops == ops && file->per_open_context
+        ? 0 : kErrBadFd;
 }
 
 int64_t create_owned_metadata(const char* path, const void* bytes, uint64_t size,
@@ -1500,6 +1550,11 @@ int64_t remove_owned(const char* path, const void* owner, uint32_t generation) {
     if (e < 0) return e;
     if (!n->parent || n == g_root || n->mount_root) return kErrBusy;
     if (n->type == Type::Directory && n->children) return kErrNotEmpty;
+    // Loadable per-open callbacks cannot remain reachable after a successful
+    // owner removal. A File pins its node through the last close callback;
+    // open() also retains it before dropping g_lock to invoke open. Reject
+    // either; no future lookup can acquire a ref after detach under g_lock.
+    if (n->per_open_ops && n->refs != 1) return kErrBusy;
     if (n->owned_subtree != 1) return kErrIo;
     // A stale or unexpected invariant error must not partially adjust the
     // ancestor counts. Validate the whole chain before unlinking.
@@ -1618,6 +1673,85 @@ bool immutable_metadata_check(const char* path, const void* owner, const void* o
     if (old_id) clean &= remove_owned(path, owner, old_id) == 0;
     if (new_id) clean &= remove_owned(path, owner, new_id) == 0;
     return ok && clean;
+}
+
+// Permanent native fixture callbacks, never module code. Even if an
+// unexpected external File keeps the test node busy, its actual callback
+// context stays valid; failure cannot leave an unloadable module pointer.
+uint32_t owned_open_fixture_live;
+int64_t owned_open_fixture_open(void*, uint32_t flags, void*& state) {
+    state = nullptr;
+    if (!(flags & kRead) || (flags & kWrite)) return kErrAccess;
+    state = heap::alloc_zeroed(1);
+    if (!state) return kErrNoMemory;
+    __atomic_add_fetch(&owned_open_fixture_live, 1u, __ATOMIC_RELAXED);
+    return 0;
+}
+void owned_open_fixture_close(void* state, uint32_t) {
+    heap::free(state);
+    __atomic_sub_fetch(&owned_open_fixture_live, 1u, __ATOMIC_RELAXED);
+}
+const PerOpenDeviceOps kOwnedOpenFixtureOps{owned_open_fixture_open, owned_open_fixture_close, nullptr};
+
+bool owned_per_open_check() {
+    constexpr char probe[] = "/dev/.neko-owned-open-check";
+    constexpr char sibling[] = "/dev/.neko-owned-open-sibling";
+    static uint8_t owner, other_owner;
+    uint32_t id = 0, rejected = 0;
+    File *anonymous = nullptr, *a = nullptr, *b = nullptr, *alias = nullptr, *bad = nullptr, *plain = nullptr;
+    bool sibling_created = false;
+    const auto live = [] { return __atomic_load_n(&owned_open_fixture_live, __ATOMIC_ACQUIRE); };
+    uint32_t before = live();
+    bool ok = [&]() {
+        // Identical open admission/rollback without publishing any node.
+        if (open_per_open_object(&kOwnedOpenFixtureOps, nullptr, kWrite, bad) != kErrAccess || bad || live() != before ||
+            open_per_open_object(&kOwnedOpenFixtureOps, nullptr, kRead, anonymous) != 0 || live() != before + 1)
+            return false;
+        if (create_owned_per_open_device("/tmp/.neko-owned-open-check", &kOwnedOpenFixtureOps, nullptr,
+                                        &owner, rejected) != kErrAccess || rejected ||
+            create_owned_per_open_device(probe, &kOwnedOpenFixtureOps, nullptr, &owner, id) != 0 || !id)
+            return false;
+        if (create_owned_per_open_device(probe, &kOwnedOpenFixtureOps, nullptr, &other_owner, rejected) != kErrExists || rejected ||
+            check_owned_per_open(anonymous, probe, &kOwnedOpenFixtureOps, &owner, id) != kErrBadFd ||
+            remove_owned(probe, &other_owner, id) != kErrAccess ||
+            remove(probe) != kErrAccess || open(probe, kWrite, bad) != kErrAccess || bad ||
+            open(probe, kRead, a) != 0 || open(probe, kRead, b) != 0 || live() != before + 3)
+            return false;
+        // Same protected node, independent per-open state, and a File alias
+        // keeps its one shared state alive until the last release.
+        void* sa = per_open_context(a, &kOwnedOpenFixtureOps);
+        void* sb = per_open_context(b, &kOwnedOpenFixtureOps);
+        alias = try_dup(a);
+        if (!sa || !sb || sa == sb || !alias || per_open_context(alias, &kOwnedOpenFixtureOps) != sa ||
+            check_owned_per_open(a, probe, &kOwnedOpenFixtureOps, &owner, id) != 0 ||
+            remove_owned(probe, &owner, id) != kErrBusy) return false;
+        close(a); a = nullptr;
+        if (live() != before + 3 || remove_owned(probe, &owner, id) != kErrBusy) return false;
+        close(b); b = nullptr;
+        if (live() != before + 2 || remove_owned(probe, &owner, id) != kErrBusy) return false;
+
+        // /dev stays a shared parent: ordinary unowned sibling operations
+        // are still legal while the exact protected endpoint is linked.
+        if (open(sibling, kRead | kWrite | kCreate | kExclusive, plain) != 0) return false;
+        sibling_created = true;
+        const uint8_t byte = 7;
+        if (write(plain, &byte, 1) != 1) return false;
+        close(plain); plain = nullptr;
+        if (remove(sibling) != 0) return false;
+        sibling_created = false;
+        close(alias); alias = nullptr;
+        if (live() != before + 1 || remove_owned(probe, &owner, id) != 0) return false;
+        uint32_t stale = id; id = 0;
+        Stat st{};
+        if (stat(probe, st) != kErrNotFound || remove_owned(probe, &owner, stale) != kErrNotFound) return false;
+        close(anonymous); anonymous = nullptr;
+        return live() == before;
+    }();
+    close(plain); close(a); close(b); close(alias); close(bad); close(anonymous);
+    bool clean = true;
+    if (sibling_created) clean &= remove(sibling) == 0;
+    if (id) clean &= remove_owned(probe, &owner, id) == 0;
+    return ok && clean && live() == before;
 }
 
 } // namespace
@@ -1742,7 +1876,7 @@ bool owned_namespace_check() {
         clean = false;
         (void)remove(base);
     }
-    return ok && clean;
+    return ok && clean && owned_per_open_check();
 }
 
 namespace {

@@ -139,6 +139,10 @@ uint32_t flags(File* f);
 // ---- devices without a name (IPC channels, shared memory…): an open file straight onto `ops`.
 // nullptr when out of memory — the context is then still the caller's (ops->release does not run).
 File* open_object(const char* name, const DeviceOps* ops, void* context, uint32_t flags);
+// Unpublished native per-open object. Uses the identical open/last-close
+// callbacks and File allocation/rollback as a named device, without any
+// path or externally reachable node. Caller must close before its ops die.
+int64_t open_per_open_object(const PerOpenDeviceOps* ops, void* node_context, uint32_t flags, File*& out);
 void* object_context(File* f, const DeviceOps* ops);  // its context when f is such an object, else nullptr
 
 // A user mapping has its own checked File reference plus a mapping lease.
@@ -186,11 +190,24 @@ int64_t create_per_open_device(const char* path, const PerOpenDeviceOps* ops, vo
 // Ordinary creation within an owned directory and ordinary mutation of
 // owned nodes or their protected ancestors are refused. Only the matching
 // cookie + generation + exact canonical path may check/unlink an owned node;
-// a directory must be empty. Open files keep their existing node/context
-// references after unlink; DeviceOps.release still runs at the last ref.
+// a directory must be empty. Legacy DeviceOps and permanent metadata
+// keep their existing node/context references after unlink; release still
+// runs at the last ref. An owned PerOpenDeviceOps endpoint instead refuses
+// removal until it has no File or in-flight node refs (see below).
 int64_t mkdir_owned(const char* path, const void* owner, uint32_t& generation);
 int64_t create_owned_device(const char* path, const DeviceOps* ops, void* context,
                             const void* owner, uint32_t& generation);
+// A protected per-open endpoint may be linked only as a direct canonical
+// child of the shared unowned ramfs /dev. Neither unrelated /dev siblings
+// nor their ordinary create/remove rights are changed. Publication is the
+// final fallible step: no callback can be reached on a failed creation.
+// Exact remove_owned refuses while any open/in-flight node reference exists.
+int64_t create_owned_per_open_device(const char* path, const PerOpenDeviceOps* ops, void* node_context,
+                                     const void* owner, uint32_t& generation);
+// Observational exact canonical identity on a caller-held File, not a
+// permission/credential check. No File/owner is retained by this check.
+int64_t check_owned_per_open(File* f, const char* path, const PerOpenDeviceOps* ops,
+                             const void* owner, uint32_t generation);
 // Immutable, seekable read-only metadata device (<=64 KiB). Copies the
 // supplied kernel buffer into permanent native VFS storage. No callback,
 // path string pointer, or context supplied by a loadable module is kept.

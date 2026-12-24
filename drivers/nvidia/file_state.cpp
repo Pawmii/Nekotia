@@ -18,6 +18,9 @@ struct ControlState {
     void* retained_pid;
 };
 uint64_t live_states;
+uint8_t control_owner; // private cookie, not a user authority
+uint32_t control_generation;
+bool unpublished_fixture_passed;
 
 int64_t open_control(void*, uint32_t, void*& state) {
     state = heap::alloc_zeroed(sizeof(ControlState));
@@ -60,14 +63,15 @@ const vfs::PerOpenDeviceOps ops{open_control, close_control, control_version};
 uint64_t live_count() { return __atomic_load_n(&live_states, __ATOMIC_RELAXED); }
 
 bool check_lifetime() {
-    // Integration boot before userspace publication: use the actual VFS node
-    // and independently verify allocated state count, not just an ioctl result.
+    // No published path may point at this module until every fallible
+    // fixture operation has completed. The native anonymous opens use the
+    // identical actual PerOpenDeviceOps, File allocation/rollback and close.
     uint64_t before = live_count();
     vfs::File *a = nullptr, *b = nullptr;
-    int64_t e = vfs::open(path, vfs::kRead | vfs::kWrite, a);
+    int64_t e = vfs::open_per_open_object(&ops, nullptr, vfs::kRead | vfs::kWrite, a);
     if (e < 0) return false;
     bool one = live_count() == before + 1;
-    e = vfs::open(path, vfs::kRead, b);
+    e = vfs::open_per_open_object(&ops, nullptr, vfs::kRead, b);
     if (e < 0) {
         vfs::close(a);
         return false;
@@ -88,18 +92,28 @@ bool check_lifetime() {
 }
 
 extern "C" int64_t neko_nv_create_control_device() {
-    int64_t result = vfs::create_per_open_device(path, &ops, nullptr);
-    if (result < 0) return result;
-    if (sysinfo::integration_test_requested() && !check_lifetime()) {
-        int64_t removed = vfs::remove(path);
-        // A failed module load cannot leave a linked node pointing into the
-        // discarded driver image. In integration boot nothing else owns the
-        // node: inability to unlink it is a kernel invariant violation.
-        if (removed < 0 && removed != proc::kErrNotFound)
-            panic("nvidia: failed to roll back control node");
-        return proc::kErrIo;
+    if (control_generation) return proc::kErrExists;
+    if (sysinfo::integration_test_requested()) {
+        unpublished_fixture_passed = check_lifetime();
+        if (!unpublished_fixture_passed) return proc::kErrIo;
     }
-    return 0;
+    // The final fallible step is atomic owned publication. No fixture or
+    // operation after linking is allowed to return a load failure. On any
+    // earlier failure no user path has ever referred to our callbacks.
+    return vfs::create_owned_per_open_device(path, &ops, nullptr, &control_owner, control_generation);
+}
+
+extern "C" int64_t neko_nv_control_publication_check() {
+    if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
+    if (!unpublished_fixture_passed || !control_generation) return proc::kErrIo;
+    // Observational verification of the actual distinct *named* endpoint,
+    // never an RM client, device usage pin, capability, or access grant.
+    vfs::File* file = nullptr;
+    int64_t result = vfs::open(path, vfs::kRead, file);
+    if (result < 0) return result;
+    result = vfs::check_owned_per_open(file, path, &ops, &control_owner, control_generation);
+    vfs::close(file);
+    return result == 0 ? 1 : result;
 }
 
 extern "C" int64_t neko_nv_ctl_checks(int64_t fd) {
@@ -107,6 +121,10 @@ extern "C" int64_t neko_nv_ctl_checks(int64_t fd) {
     void* context;
     int64_t result = vfs::acquire_current_per_open(fd, &ops, vfs::kRead, file, context);
     if (result < 0) return result;
+    if (vfs::check_owned_per_open(file, path, &ops, &control_owner, control_generation) != 0) {
+        vfs::close(file);
+        return proc::kErrBadFd;
+    }
     // The reference pins the state even if another thread closes/reuses fd.
     auto* s = static_cast<ControlState*>(context);
     uint32_t count = __atomic_load_n(&s->accepted, __ATOMIC_RELAXED);
@@ -120,6 +138,10 @@ extern "C" int64_t neko_nv_ctl_pid_ref(int64_t fd, uint32_t command) {
     void* context;
     int64_t result = vfs::acquire_current_per_open(fd, &ops, vfs::kRead, file, context);
     if (result < 0) return result;
+    if (vfs::check_owned_per_open(file, path, &ops, &control_owner, control_generation) != 0) {
+        vfs::close(file);
+        return proc::kErrBadFd;
+    }
     auto* s = static_cast<ControlState*>(context);
     if (command == 0) {
         // Acquire only the caller's own PID. A user-supplied integer is
