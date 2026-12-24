@@ -24,6 +24,7 @@
 #include "platform_os.h"
 #include "cc_platform.h"
 #include "caps_os.h"
+#include "sys_platform.h"
 
 using namespace neko;
 
@@ -147,8 +148,10 @@ int64_t driver_load() {
     term::write(neko_nv_version());
     term::write(" (probe and native startup prerequisites only)\n");
     // Before any future real sysConstruct/static-config consumer, require
-    // neko_nv_cc_platform_ready(). Unknown/active modes leave only the
-    // existing software-only, read-only probe/prerequisite path available.
+    // neko_nv_cc_platform_ready() and neko_nv_sys_platform_known(). Unknown
+    // facts or active CC leave only the existing software-only, read-only
+    // probe/prerequisite path available; Boolean callbacks are not proof
+    // of absence unless the latter gate independently establishes it.
     if (!neko_nv_cc_platform_start()) return proc::kErrIo;
     if (!neko_nv_port_start()) return proc::kErrNoMemory;
     term::write("[nvidia] NVPort and RM control event lock initialized\n");
@@ -261,6 +264,10 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             if (arg >= count) return proc::kErrBadArgument;
             if (!adapters[arg].state) return proc::kErrNotSupported;
             return neko_nv_adapter_reservation_status(adapters[arg].state);
+        case 0xd03a:
+            if (arg == 0) return neko_nv_sys_platform_check() ? 1 : proc::kErrIo;
+            if (arg == 1) return neko_nv_sys_platform_report();
+            return proc::kErrBadArgument;
         default: return proc::kErrNotSupported;
     }
 }
