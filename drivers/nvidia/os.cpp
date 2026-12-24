@@ -4,6 +4,7 @@
 #include <neko/firmware_boot.hpp>
 #include "../../runtime/src/core/linux_internal.hpp" // the kernel CLOCK_REALTIME service
 #include "port.h"
+#include "rm_work_os.hpp"
 
 using namespace neko;
 
@@ -126,152 +127,8 @@ bool busy_us(uint64_t us) {
     return true;
 }
 
-// Native deferred executor. This intentionally does not declare the NVIDIA
-// os_queue_work_item ABI: real RM work items are not bare callback pointers.
-// Binding that ABI requires rm_execute_work_item() and the initialized RM
-// thread-state, API/GPU lock and lookup services it uses.
-// Lifecycle owner serializes start/flush/stop/destroy; submissions are safe
-// from interrupt context, provided their queue remains alive. Start and stop
-// use the actual scheduler and successful submission transfers precisely one
-// callback execution to the worker.
-enum class WorkResult { Ok, NotReady, Full, InvalidContext, InvalidArgument };
-
-struct DeferredQueue {
-    static constexpr unsigned capacity = 64;
-    struct Item { void (*run)(void*); void* data; };
-    struct Waiter { Waiter* next; sched::Thread* thread; uint64_t target; };
-    sync::RawLock guard;
-    sync::Semaphore available, stopped;
-    Item pending[capacity];
-    Waiter* waiters;
-    unsigned head, count;
-    uint64_t submitted, completed;
-    uint32_t worker;
-    bool accepting;
-
-    static void entry(uint64_t arg) {
-        auto* q = reinterpret_cast<DeferredQueue*>(arg);
-        q->run();
-    }
-
-    bool start() {
-        if (!neko_nv_can_sleep() || worker) return false;
-        // No submissions can be accepted until spawn returns an actual id.
-        worker = sched::spawn("nv-deferred", entry, reinterpret_cast<uint64_t>(this));
-        if (!worker) return false;
-        cpu::InterruptGuard irq;
-        guard.acquire();
-        accepting = true;
-        guard.release();
-        return true;
-    }
-
-    WorkResult submit(Item item) {
-        if (!item.run) return WorkResult::InvalidArgument;
-        cpu::InterruptGuard irq;
-        guard.acquire();
-        WorkResult result = WorkResult::NotReady;
-        if (accepting) {
-            result = WorkResult::Full;
-            if (count < capacity) {
-                pending[(head + count++) % capacity] = item;
-                ++submitted;
-                available.signal();
-                result = WorkResult::Ok;
-            }
-        }
-        guard.release();
-        return result;
-    }
-
-    WorkResult flush() {
-        if (!neko_nv_can_sleep() || sched::current_id() == worker) return WorkResult::InvalidContext;
-        // Two barriers match the upstream queue's flush operation for work
-        // which requeues itself while draining the first snapshot.
-        for (unsigned pass = 0; pass < 2; ++pass) {
-            cpu::InterruptGuard irq;
-            guard.acquire();
-            if (!accepting) {
-                guard.release();
-                return WorkResult::NotReady;
-            }
-            if (submitted == completed) {
-                guard.release();
-                continue;
-            }
-            Waiter w{waiters, sched::current(), submitted};
-            waiters = &w;
-            sched::block("nvidia deferred flush", &guard);
-        }
-        return WorkResult::Ok;
-    }
-
-    WorkResult stop() {
-        if (!neko_nv_can_sleep() || sched::current_id() == worker) return WorkResult::InvalidContext;
-        if (!worker) return WorkResult::NotReady;
-        {
-            cpu::InterruptGuard irq;
-            guard.acquire();
-            // Closing the producer side first means all accepted work is
-            // finite, including callbacks attempting to enqueue more work.
-            accepting = false;
-            available.signal();
-            guard.release();
-        }
-        stopped.wait();
-        // stopped is raised at the end of our worker, but the thread can
-        // still be executing the module's return epilogue on another CPU.
-        // Inspect the live kernel-thread list under the scheduler lock before
-        // permitting the owner to destroy the queue or release module code.
-        struct Join { uint32_t id; bool live; } join{worker, false};
-        sync::Semaphore tick{};
-        do {
-            join.live = false;
-            sched::for_each_thread(nullptr, [](sched::Thread* t, void* data) {
-                auto* j = static_cast<Join*>(data);
-                if (t->id == j->id) j->live = true;
-            }, &join);
-            if (join.live) tick.wait_for(1, false);
-        } while (join.live);
-        worker = 0;
-        return WorkResult::Ok;
-    }
-
-private:
-    void run() {
-        for (;;) {
-            available.wait();
-            Item item;
-            {
-                cpu::InterruptGuard irq;
-                guard.acquire();
-                if (!count) {
-                    bool shutdown = !accepting;
-                    guard.release();
-                    if (!shutdown) panic("nvidia: deferred queue wake without an item");
-                    break;
-                }
-                item = pending[head];
-                head = (head + 1) % capacity;
-                --count;
-                guard.release();
-            }
-            item.run(item.data);
-            cpu::InterruptGuard irq;
-            guard.acquire();
-            ++completed;
-            for (Waiter** p = &waiters; *p;) {
-                Waiter* w = *p;
-                if (completed >= w->target) {
-                    *p = w->next;
-                    sched::wake(w->thread);
-                } else p = &w->next;
-            }
-            guard.release();
-        }
-        stopped.signal();
-    }
-};
+using nv_work::DeferredQueue;
+using nv_work::WorkResult;
 
 struct WorkCheck;
 struct WorkCheckItem { WorkCheck* check; unsigned index; };
