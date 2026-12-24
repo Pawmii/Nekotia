@@ -12,6 +12,8 @@
 #include "mbedtls/x509_crt.h"
 #include "mbedtls/ecp.h"
 #include "mbedtls/ecdsa.h"
+#include "mbedtls/ecdh.h"
+#include "mbedtls/constant_time.h"
 #include "mbedtls/rsa.h"
 #include "mbedtls/platform_util.h"
 // Exact declarations from 3.6.2 library/x509_internal.h for two official
@@ -22,6 +24,7 @@ _Static_assert(MBEDTLS_VERSION_NUMBER == 0x03060200, "review pinned X.509 parser
 extern int mbedtls_x509_get_time(unsigned char **p, const unsigned char *end, mbedtls_x509_time *t);
 extern int mbedtls_x509_get_key_usage(unsigned char **p, const unsigned char *end, unsigned int *key_usage);
 #include "spdm_x509_os.h"
+#include "rng_os.h"
 #include "spdm_x509_public_test.h"
 #include "spdm_public_verify_test.h"
 
@@ -410,23 +413,52 @@ bool libspdm_x509_get_cert_from_cert_chain(const uint8_t *chain, size_t size, co
 // Public keys are owned separately from the parsed certificate and are not
 // trusted merely because extraction succeeds. Contexts are opaque to the
 // caller; the libspdm owner serializes use and releases its successful
-// extraction exactly once. No private-key import or signing context exists.
+// extraction exactly once. Public verification and ephemeral ECDHE use
+// separate typed allocation records; neither imports a private key.
 _Static_assert(LIBSPDM_ECDSA_P384_SUPPORT && !LIBSPDM_ECDSA_P256_SUPPORT && !LIBSPDM_ECDSA_P521_SUPPORT &&
                LIBSPDM_RSA_PSS_3072_SUPPORT && !LIBSPDM_RSA_PSS_2048_SUPPORT && !LIBSPDM_RSA_PSS_4096_SUPPORT &&
                LIBSPDM_SHA256_SUPPORT && LIBSPDM_SHA384_SUPPORT && !LIBSPDM_SHA512_SUPPORT,
                "review pinned public verification capability policy");
-typedef enum { PublicEc = 1, PublicRsa = 2 } PublicKind;
+typedef enum { PublicEc = 1, PublicRsa = 2, EphemeralEc = 3 } KeyKind;
+// Each opaque allocation starts with its actual kind. Public containers
+// cannot become key-generation/derivation contexts, and vice versa.
+typedef struct { KeyKind kind; } KeyHeader;
 typedef struct {
+    KeyHeader header;
     mbedtls_pk_context pk;
-    PublicKind kind;
 } PublicKey;
+typedef struct {
+    KeyHeader header;
+    mbedtls_ecdh_context ecdh;
+    bool generated;
+    bool entropy_attempted, entropy_denied;
+} EphemeralKey;
+static KeyKind key_kind(const void *context)
+{ return context ? ((const KeyHeader *)context)->kind : 0; }
 
-static PublicKey *public_key_new(PublicKind kind)
+static void ephemeral_reset(EphemeralKey *key)
+{
+    // Official Mbed TLS frees/zeroizes private scalar, cached shared MPI,
+    // and all other owned crypto state. No caller-facing private export.
+    mbedtls_ecdh_free(&key->ecdh);
+    mbedtls_ecdh_init(&key->ecdh);
+    key->generated = false;
+}
+static void ephemeral_destroy(EphemeralKey *key)
+{
+    if (!key) return;
+    mbedtls_ecdh_free(&key->ecdh);
+    mbedtls_platform_zeroize(key, sizeof(*key));
+    neko_spdm_free(key);
+}
+
+
+static PublicKey *public_key_new(KeyKind kind)
 {
     PublicKey *key = neko_spdm_calloc(1, sizeof(*key));
     if (key) {
         mbedtls_pk_init(&key->pk);
-        key->kind = kind;
+        key->header.kind = kind;
     }
     return key;
 }
@@ -437,9 +469,9 @@ static void public_key_destroy(PublicKey *key)
     mbedtls_platform_zeroize(key, sizeof(*key));
     neko_spdm_free(key);
 }
-static bool public_key_matches(const PublicKey *key, PublicKind kind)
+static bool public_key_matches(const PublicKey *key, KeyKind kind)
 {
-    if (!key || key->kind != kind) return false;
+    if (key_kind(key) != kind) return false;
     mbedtls_pk_type_t type = mbedtls_pk_get_type(&key->pk);
     if (kind == PublicRsa) return type == MBEDTLS_PK_RSA;
     return kind == PublicEc && (type == MBEDTLS_PK_ECKEY || type == MBEDTLS_PK_ECDSA);
@@ -462,7 +494,7 @@ static bool valid_rsa_public(PublicKey *key)
     // verifier below enforces the narrower pinned RSA3072 protocol policy.
     return bits == 2048 || bits == 3072 || bits == 4096;
 }
-static bool public_from_cert(const uint8_t *cert, size_t size, void **out, PublicKind kind)
+static bool public_from_cert(const uint8_t *cert, size_t size, void **out, KeyKind kind)
 {
     if (!out || overlaps(out, sizeof(*out), cert, size)) return false;
     mbedtls_x509_crt *crt = cert_parse(cert, size);
@@ -486,8 +518,8 @@ bool libspdm_ec_get_public_key_from_x509(const uint8_t *cert, size_t size, void 
 { return public_from_cert(cert, size, context, PublicEc); }
 void libspdm_ec_free(void *context)
 {
-    PublicKey *key = context;
-    if (public_key_matches(key, PublicEc)) public_key_destroy(key);
+    if (key_kind(context) == EphemeralEc) ephemeral_destroy(context);
+    else if (public_key_matches(context, PublicEc)) public_key_destroy(context);
 }
 bool libspdm_rsa_get_public_key_from_x509(const uint8_t *cert, size_t size, void **context)
 { return public_from_cert(cert, size, context, PublicRsa); }
@@ -548,8 +580,118 @@ bool libspdm_rsa_pss_verify(void *context, size_t hash_nid,
                                             md, (int)hash_size, signature) == 0;
 }
 
-// No libspdm_x509_verify_cert(_chain), rsa_new/set_key, EC key generation,
-// ECDHE, signing, private key import, device trust or backend-ready provider.
+// Pinned libspdm negotiates only P-384 ECDHE. It consumes raw X||Y and a
+// fixed-width shared key, unlike Mbed TLS's TLS ECPoint framing. No secret
+// scalar is read/exported by this adapter. Context use is serialized by the
+// owning libspdm session, which performs one derive per generated key.
+_Static_assert(LIBSPDM_ECDHE_P384_SUPPORT && !LIBSPDM_ECDHE_P256_SUPPORT && !LIBSPDM_ECDHE_P521_SUPPORT,
+               "review pinned ephemeral curve policy");
+#define ECDHE_PUBLIC_BYTES 96u
+#define ECDHE_SHARED_BYTES 48u
+#define ECDHE_TLS_POINT_BYTES (ECDHE_PUBLIC_BYTES + 2u)
+
+static int ephemeral_rng(void *ctx, unsigned char *output, size_t len)
+{
+    EphemeralKey *key = ctx;
+    key->entropy_attempted = true;
+    if (len && libspdm_random_bytes(output, len)) return 0;
+    // No fallback, no deterministic/randomness injection path in the native
+    // provider. The approved RNG zeroes partial requests; ensure it here too.
+    key->entropy_denied = true;
+    if (output && len) mbedtls_platform_zeroize(output, len);
+    return MBEDTLS_ERR_ECP_RANDOM_FAILED;
+}
+void *libspdm_ec_new_by_nid(size_t nid)
+{
+    if (nid != LIBSPDM_CRYPTO_NID_SECP384R1) return NULL;
+    EphemeralKey *key = neko_spdm_calloc(1, sizeof(*key));
+    if (!key) return NULL;
+    key->header.kind = EphemeralEc;
+    mbedtls_ecdh_init(&key->ecdh);
+    if (mbedtls_ecdh_setup(&key->ecdh, MBEDTLS_ECP_DP_SECP384R1) != 0) {
+        ephemeral_destroy(key);
+        return NULL;
+    }
+    return key;
+}
+static bool valid_ephemeral_size(EphemeralKey *key, size_t *size)
+{
+    return key_kind(key) == EphemeralEc && buffer_ok(size, sizeof(*size)) &&
+           !overlaps(key, sizeof(*key), size, sizeof(*size));
+}
+bool libspdm_ec_generate_key(void *context, uint8_t *public_key, size_t *public_size)
+{
+    EphemeralKey *key = context;
+    if (!valid_ephemeral_size(key, public_size)) return false;
+    size_t capacity = *public_size;
+    size_t span = capacity < ECDHE_PUBLIC_BYTES ? capacity : ECDHE_PUBLIC_BYTES;
+    if (overlaps(public_key, span, public_size, sizeof(*public_size)) ||
+        overlaps(public_key, span, key, sizeof(*key))) return false;
+    if (capacity < ECDHE_PUBLIC_BYTES) { *public_size = ECDHE_PUBLIC_BYTES; return false; }
+    if (!buffer_ok(public_key, ECDHE_PUBLIC_BYTES)) return false;
+
+    // Regeneration replaces any old ephemeral key. Failure never leaves a
+    // previous key or a partially generated key available to later derive.
+    ephemeral_reset(key);
+    key->entropy_attempted = key->entropy_denied = false;
+    uint8_t tls_point[ECDHE_TLS_POINT_BYTES] = {0};
+    size_t written = 0;
+    int status = mbedtls_ecdh_setup(&key->ecdh, MBEDTLS_ECP_DP_SECP384R1);
+    if (!status) status = mbedtls_ecdh_make_public(&key->ecdh, &written, tls_point, sizeof(tls_point),
+                                                   ephemeral_rng, key);
+    const bool ok = !status && key->entropy_attempted && !key->entropy_denied &&
+                    written == sizeof(tls_point) && tls_point[0] == ECDHE_PUBLIC_BYTES + 1u && tls_point[1] == 4;
+    if (ok) {
+        memcpy(public_key, tls_point + 2, ECDHE_PUBLIC_BYTES);
+        *public_size = ECDHE_PUBLIC_BYTES;
+        key->generated = true;
+    } else ephemeral_reset(key);
+    mbedtls_platform_zeroize(tls_point, sizeof(tls_point));
+    return ok;
+}
+bool libspdm_ec_compute_key(void *context, const uint8_t *peer_public, size_t peer_size,
+                            uint8_t *shared, size_t *shared_size)
+{
+    EphemeralKey *key = context;
+    if (!valid_ephemeral_size(key, shared_size) || !key->generated || peer_size != ECDHE_PUBLIC_BYTES ||
+        !buffer_ok(peer_public, peer_size) || overlaps(peer_public, peer_size, key, sizeof(*key)) ||
+        overlaps(peer_public, peer_size, shared_size, sizeof(*shared_size))) return false;
+    size_t capacity = *shared_size;
+    size_t span = capacity < ECDHE_SHARED_BYTES ? capacity : ECDHE_SHARED_BYTES;
+    if (overlaps(shared, span, peer_public, peer_size) || overlaps(shared, span, key, sizeof(*key)) ||
+        overlaps(shared, span, shared_size, sizeof(*shared_size))) return false;
+    if (capacity < ECDHE_SHARED_BYTES) { *shared_size = ECDHE_SHARED_BYTES; return false; }
+    if (!buffer_ok(shared, ECDHE_SHARED_BYTES)) return false;
+
+    // Convert the pinned raw X||Y to the exact official uncompressed
+    // ECPoint representation accepted by Mbed TLS's ECDH importer.
+    uint8_t tls_point[ECDHE_TLS_POINT_BYTES] = { ECDHE_PUBLIC_BYTES + 1u, 4 };
+    memcpy(tls_point + 2, peer_public, peer_size);
+    uint8_t result[ECDHE_SHARED_BYTES] = {0};
+    size_t written = 0;
+    key->entropy_attempted = key->entropy_denied = false;
+    int status = mbedtls_ecdh_read_public(&key->ecdh, tls_point, sizeof(tls_point));
+    // Official ECDH shared computation uses ECP multiplication, which
+    // validates the peer public point and local private key before math.
+    // Its RNG argument is mandatory here for the native blinding policy.
+    if (!status) status = mbedtls_ecdh_calc_secret(&key->ecdh, &written, result, sizeof(result),
+                                                   ephemeral_rng, key);
+    const bool ok = !status && key->entropy_attempted && !key->entropy_denied && written == sizeof(result);
+    // This consumer uses a fresh ephemeral key per derivation. Consume it
+    // on either result from the real backend; do not retain a shared MPI or
+    // reuse a private key after a malformed peer or partial entropy failure.
+    ephemeral_reset(key);
+    if (ok) {
+        memcpy(shared, result, sizeof(result));
+        *shared_size = sizeof(result);
+    }
+    mbedtls_platform_zeroize(result, sizeof(result));
+    mbedtls_platform_zeroize(tls_point, sizeof(tls_point));
+    return ok;
+}
+
+// No libspdm_x509_verify_cert(_chain), rsa_new/set_key, signing, private
+// key import, device trust or backend-ready provider. ECDHE is not auth.
 
 // Public fixture tests: metadata and syntactic rejection only. The fixture
 // certificates can be expired, unrelated or untrusted; none is an anchor.
@@ -851,4 +993,75 @@ int neko_nv_spdm_public_verify_check_vectors(void)
 int neko_nv_spdm_public_verify_check(void)
 {
     return check_public_ec(true) && check_public_rsa(true);
+}
+
+
+static bool bytes_are(const uint8_t *bytes, size_t size, uint8_t expected)
+{
+    for (size_t i = 0; i < size; ++i) if (bytes[i] != expected) return false;
+    return true;
+}
+int neko_nv_spdm_ecdh_check(void)
+{
+    // The exact same provider runs here. An isolated host harness links an
+    // actual host CSPRNG separately; signed guest builds have only the native
+    // RNG and on QEMU must prove denial, never generate from test entropy.
+    void *a = libspdm_ec_new_by_nid(LIBSPDM_CRYPTO_NID_SECP384R1);
+    void *b = libspdm_ec_new_by_nid(LIBSPDM_CRYPTO_NID_SECP384R1);
+    void *wrong_curve = libspdm_ec_new_by_nid(LIBSPDM_CRYPTO_NID_SECP256R1);
+    void *public_only = NULL;
+    uint8_t ap[ECDHE_PUBLIC_BYTES], bp[ECDHE_PUBLIC_BYTES], as[ECDHE_SHARED_BYTES], bs[ECDHE_SHARED_BYTES];
+    memset(ap, 0xa5, sizeof(ap)); memset(bp, 0x5a, sizeof(bp));
+    memset(as, 0xa5, sizeof(as)); memset(bs, 0x5a, sizeof(bs));
+    int result = 0;
+    if (!a || !b || wrong_curve ||
+        !libspdm_ec_get_public_key_from_x509(verify_public_ca_ec384, sizeof(verify_public_ca_ec384), &public_only)) goto out;
+    size_t n = sizeof(ap) - 1;
+    if (libspdm_ec_generate_key(a, ap, &n) || n != sizeof(ap) || !bytes_are(ap, sizeof(ap), 0xa5)) goto out;
+    if (libspdm_ec_generate_key(a, NULL, &n) || n != sizeof(ap) ||
+        libspdm_ec_generate_key(public_only, ap, &n) || n != sizeof(ap)) goto out;
+    size_t z = sizeof(as);
+    if (libspdm_ec_compute_key(a, bp, sizeof(bp), as, &z) || z != sizeof(as) || !bytes_are(as, sizeof(as), 0xa5)) goto out;
+    enum NekoNvRngResult initial = neko_nv_rng_status();
+    bool generated = libspdm_ec_generate_key(a, ap, &n);
+    if (initial != NEKO_NV_RNG_OK) {
+        EphemeralKey *state = a;
+        // Actual library called the actual RNG and received refusal. An
+        // allocation failure before reaching it is not evidence of this.
+        if (!generated && state->entropy_attempted && state->entropy_denied && !state->generated &&
+            n == sizeof(ap) && bytes_are(ap, sizeof(ap), 0xa5) &&
+            !libspdm_ec_compute_key(a, bp, sizeof(bp), as, &z) && bytes_are(as, sizeof(as), 0xa5) &&
+            neko_nv_rng_status() != NEKO_NV_RNG_OK) result = 1;
+        goto out;
+    }
+    if (!generated || n != sizeof(ap)) goto out;
+    n = sizeof(bp);
+    if (!libspdm_ec_generate_key(b, bp, &n) || n != sizeof(bp)) goto out;
+    z = sizeof(as) - 1;
+    if (libspdm_ec_compute_key(a, bp, sizeof(bp), as, &z) || z != sizeof(as) || !bytes_are(as, sizeof(as), 0xa5) ||
+        libspdm_ec_compute_key(a, bp, sizeof(bp) - 1, as, &z) || z != sizeof(as)) goto out;
+    if (!libspdm_ec_compute_key(a, bp, sizeof(bp), as, &z) || z != sizeof(as)) goto out;
+    z = sizeof(bs);
+    if (!libspdm_ec_compute_key(b, ap, sizeof(ap), bs, &z) || z != sizeof(bs) ||
+        mbedtls_ct_memcmp(as, bs, sizeof(as)) != 0) goto out;
+    // Both actual contexts consumed their private and shared-state owner.
+    z = sizeof(bs);
+    if (libspdm_ec_compute_key(a, bp, sizeof(bp), bs, &z)) goto out;
+    // Fresh actual ephemeral key, full-sized but invalid public point.
+    // Official curve validation must reject, never return a shared key.
+    n = sizeof(ap);
+    if (!libspdm_ec_generate_key(a, ap, &n)) goto out;
+    memset(bp, 0, sizeof(bp)); memset(bs, 0x5a, sizeof(bs));
+    z = sizeof(bs);
+    if (libspdm_ec_compute_key(a, bp, sizeof(bp), bs, &z) ||
+        !bytes_are(bs, sizeof(bs), 0x5a) || ((EphemeralKey *)a)->generated) goto out;
+    if (libspdm_ec_compute_key(public_only, ap, sizeof(ap), bs, &z) ||
+        libspdm_ecdsa_verify(a, LIBSPDM_CRYPTO_NID_SHA384, ec384_sha384_hash, sizeof(ec384_sha384_hash),
+                             ec384_sha384_sig, sizeof(ec384_sha384_sig))) goto out;
+    result = 2;
+out:
+    libspdm_ec_free(public_only); libspdm_ec_free(wrong_curve); libspdm_ec_free(b); libspdm_ec_free(a);
+    mbedtls_platform_zeroize(ap, sizeof(ap)); mbedtls_platform_zeroize(bp, sizeof(bp));
+    mbedtls_platform_zeroize(as, sizeof(as)); mbedtls_platform_zeroize(bs, sizeof(bs));
+    return result;
 }

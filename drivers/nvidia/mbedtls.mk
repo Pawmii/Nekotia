@@ -8,7 +8,7 @@ NEKO_MBEDTLS_LICENSE := $(NEKO_MBEDTLS_SRC)/LICENSE
 NEKO_MBEDTLS_CONFIG := $(NEKO_NV)/spdm_os_config.h
 NEKO_MBEDTLS_NAMES := aes block_cipher gcm md sha256 sha512 hkdf constant_time platform_util asn1parse base64 \
 	asn1write x509 x509_crt oid pk pkparse pk_wrap pk_ecc bignum bignum_core bignum_mod bignum_mod_raw \
-	rsa rsa_alt_helpers ecp ecp_curves ecp_curves_new ecdsa
+	rsa rsa_alt_helpers ecp ecp_curves ecp_curves_new ecdsa ecdh
 NEKO_MBEDTLS_OBJS := $(addprefix $(OUTPUTDIR)/mbedtls-,$(addsuffix .o,$(NEKO_MBEDTLS_NAMES)))
 NEKO_SPDM_OBJS := $(OUTPUTDIR)/spdm_os.o $(OUTPUTDIR)/spdm_x509_os.o $(NEKO_MBEDTLS_OBJS)
 NEKO_SPDM_EXPORTS := neko_nv_spdm_check \
@@ -32,7 +32,8 @@ NEKO_SPDM_EXPORTS := neko_nv_spdm_check \
 	libspdm_x509_get_validity libspdm_x509_set_date_time libspdm_x509_compare_date_time \
 	libspdm_x509_get_cert_from_cert_chain \
 	neko_nv_spdm_public_verify_check libspdm_ec_get_public_key_from_x509 libspdm_ec_free libspdm_ecdsa_verify \
-	libspdm_rsa_get_public_key_from_x509 libspdm_rsa_free libspdm_rsa_pss_verify
+	libspdm_rsa_get_public_key_from_x509 libspdm_rsa_free libspdm_rsa_pss_verify \
+	neko_nv_spdm_ecdh_check libspdm_ec_new_by_nid libspdm_ec_generate_key libspdm_ec_compute_key
 NEKO_SPDM_ROOTS := $(foreach fn,$(NEKO_SPDM_EXPORTS),-u $(fn))
 
 $(NEKO_MBEDTLS_READY): $(NEKO_MBEDTLS_ARCHIVE) $(NEKO_NV)/mbedtls.mk
@@ -60,7 +61,7 @@ $(OUTPUTDIR)/spdm_os.o: $(NEKO_NV)/spdm_os.c $(NEKO_NV)/spdm_os.h $(NEKO_MBEDTLS
 		$(addprefix -I,$(LIBSPDM_INCLUDES)) $(addprefix -D,$(LIBSPDM_DEFINES)) \
 		-Wall -Werror -c $< -o $@
 
-$(OUTPUTDIR)/spdm_x509_os.o: $(NEKO_NV)/spdm_x509_os.c $(NEKO_NV)/spdm_x509_os.h $(NEKO_NV)/spdm_x509_public_test.h $(NEKO_NV)/spdm_public_verify_test.h $(NEKO_MBEDTLS_CONFIG) $(NEKO_MBEDTLS_READY)
+$(OUTPUTDIR)/spdm_x509_os.o: $(NEKO_NV)/spdm_x509_os.c $(NEKO_NV)/spdm_x509_os.h $(NEKO_NV)/spdm_x509_public_test.h $(NEKO_NV)/spdm_public_verify_test.h $(NEKO_NV)/rng_os.h $(NEKO_MBEDTLS_CONFIG) $(NEKO_MBEDTLS_READY)
 	$(CC) $(CFLAGS) $(NEKO_MBEDTLS_CCFLAGS) $(NEKO_MBEDTLS_FLAGS) \
 		$(addprefix -I,$(LIBSPDM_INCLUDES)) $(addprefix -D,$(LIBSPDM_DEFINES)) \
 		-Wall -Werror -c $< -o $@

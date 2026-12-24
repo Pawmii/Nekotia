@@ -21,8 +21,9 @@
 #define MBEDTLS_BASE64_C
 #define MBEDTLS_ASN1_PARSE_C
 
-// Official public DER/X.509 parser dependencies only. No certificate trust
-// verification callback, private key API, signing, entropy or clock source.
+// Official DER/X.509 parser and public verification dependencies. ECDHE
+// uses the separate approved native entropy ABI, never a Mbed TLS OS
+// entropy fallback. No certificate trust/clock or signing callback.
 #define MBEDTLS_ASN1_WRITE_C
 #define MBEDTLS_BIGNUM_C
 // Official portable MPI division: kernel does not supply compiler __udivti3.
@@ -39,6 +40,7 @@
 #define MBEDTLS_ECP_DP_SECP384R1_ENABLED
 #define MBEDTLS_ECP_DP_SECP521R1_ENABLED
 #define MBEDTLS_ECDSA_C
+#define MBEDTLS_ECDH_C
 #define MBEDTLS_X509_USE_C
 #define MBEDTLS_X509_CRT_PARSE_C
 #define MBEDTLS_X509_RSASSA_PSS_SUPPORT
