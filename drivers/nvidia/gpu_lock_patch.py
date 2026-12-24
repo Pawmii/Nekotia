@@ -48,6 +48,15 @@ static NvBool _nekoBytesZero(const void *p, NvLength size)
     return NV_TRUE;
 }
 
+static NvBool _nekoNoPerGpuLockOwners(void)
+{
+    NvU32 i;
+    for (i = 0; i < NV_MAX_DEVICES; ++i)
+        if (rmGpuLockInfo.gpuLocks[i].pWaitSema != NULL)
+            return NV_FALSE;
+    return NV_TRUE;
+}
+
 int neko_nv_gpu_lock_native_idle(void)
 {
     return !nekoGpuLockInfoOwned &&
@@ -120,6 +129,13 @@ err_out:
     //
     // We expect all locks to have been freed by this point.""",
             "cold duplicate destroy is inert; never destroy unknown partial ownership")
+    replace("""    NV_ASSERT_OR_RETURN_VOID(rmGpuLockInfo.gpusLockableMask == 0);""",
+            """    NV_ASSERT_OR_RETURN_VOID(rmGpuLockInfo.gpusLockableMask == 0);
+    // Mask removal alone does not prove each actual semaphore was retired.
+    // A failed per-GPU allocation can leave stale nonowner metadata; test
+    // ownership itself, never discard a remaining allocated semaphore.
+    NV_ASSERT_OR_RETURN_VOID(_nekoNoPerGpuLockOwners());""",
+            "retain original mask check and refuse an undisposed per-GPU semaphore")
     replace("""    _rmGpuLockDestroy(&rmGpuLockInfo.gpuAllocLock);
 }""",
             """    _rmGpuLockDestroy(&rmGpuLockInfo.gpuAllocLock);

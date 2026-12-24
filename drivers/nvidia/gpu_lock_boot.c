@@ -133,7 +133,7 @@ static int failure_cycle(NvU32 site, NV_STATUS expected,
 int neko_nv_gpu_lock_boot_check(void)
 {
     if (!neko_nv_init_fixture_allowed() || !neko_nv_can_sleep() ||
-        !neko_nv_gpu_lock_boot_clean() || !neko_nv_port_base_check() ||
+        !neko_nv_early_assertions_clear() || !neko_nv_gpu_lock_boot_clean() || !neko_nv_port_base_check() ||
         !neko_nv_tls_native_idle() || !neko_nv_thread_native_idle() ||
         !neko_nv_log_sink_check() || !neko_nv_log_vendor_absent() ||
         !neko_nv_control_events_absent())
@@ -148,7 +148,7 @@ int neko_nv_gpu_lock_boot_check(void)
         __atomic_load_n(&fault_thread, __ATOMIC_ACQUIRE))
         return 0;
     fixture_unverified = NV_FALSE;
-    if (!ok || !neko_nv_init_fixture_allowed() ||
+    if (!ok || !neko_nv_init_fixture_allowed() || !neko_nv_early_assertions_clear() ||
         !neko_nv_tls_native_idle() || !neko_nv_thread_native_idle())
         return 0;
     neko_nv_log("[nvidia] actual pinned global GPU-lock registry allocation failures, rollback and restart passed (cases 2); no GPU locks acquired or OBJSYS\n");
