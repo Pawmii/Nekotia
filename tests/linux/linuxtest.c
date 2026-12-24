@@ -1705,6 +1705,54 @@ static int poll_after_actual_arm(int watched,int timer,int timeout) {
     return ok && armed && task.result==1 && (task.revents&POLLIN) && task.timed &&
            task.elapsed>=20 && task.elapsed<1500;
 }
+// Ordinary sequential timeout, signal and readiness of one owned File.
+// This uses normal wait lifetimes only; no deliberate signal/wake race or
+// scheduler timing assumption is needed to pass.
+static int ordinary_empty_poll_timeout(int fd) {
+    struct timespec before,after;
+    struct pollfd p={fd,POLLIN,0};
+    if (clock_gettime(CLOCK_MONOTONIC,&before)<0) return 0;
+    int n=poll(&p,1,40);
+    if (clock_gettime(CLOCK_MONOTONIC,&after)<0) return 0;
+    long elapsed=(after.tv_sec-before.tv_sec)*1000+(after.tv_nsec-before.tv_nsec)/1000000;
+    return n==0 && !p.revents && elapsed>=35 && elapsed<1000;
+}
+static void *ordinary_wait_write(void *arg) {
+    usleep(50000);
+    return counter_operation(arg);
+}
+static void ordinary_poll_wait_lifetime(void) {
+    int fd=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
+    if (fd<0) { check(0,"ordinary wait own eventfd fixture");return; }
+    check(ordinary_empty_poll_timeout(fd),"ordinary empty eventfd poll returns its finite timeout");
+
+    struct sigaction sa={0},prior;
+    sa.sa_handler=on_usr1;sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGUSR1,&sa,&prior)<0) {
+        check(0,"ordinary poll signal fixture");close(fd);return;
+    }
+    got_signal=0;
+    struct interrupter it={.fd=-1,.write_after=0};
+    pthread_t worker;
+    if (!pthread_create(&worker,NULL,interrupt_later,&it)) {
+        struct pollfd p={fd,POLLIN,0};
+        errno=0;int n=poll(&p,1,1000),error=errno;
+        counter_join(worker,"ordinary poll interruption");
+        check(n==-1 && error==EINTR && got_signal==SIGUSR1,
+              "ordinary empty eventfd poll returns EINTR for its own signal");
+    } else check(0,"start ordinary poll signal helper");
+    check(sigaction(SIGUSR1,&prior,NULL)==0,"restore ordinary poll signal handler");
+    check(ordinary_empty_poll_timeout(fd),"ordinary subsequent poll has no stale signal or readiness");
+
+    struct counter_task writer={.fd=fd,.writing=1,.value=7};
+    if (!pthread_create(&worker,NULL,ordinary_wait_write,&writer)) {
+        int ready=counter_poll_read(fd,1000,7);
+        counter_join(worker,"ordinary poll actual write");
+        check(ready && writer.result==8 && ordinary_empty_poll_timeout(fd),
+              "ordinary post-interrupt readiness consumes actual credit, then times out normally");
+    } else check(0,"start ordinary poll credit helper");
+    close(fd);
+}
 static void ordinary_timer_poll_transactions(void) {
     int timer=timerfd_create(CLOCK_MONOTONIC,TFD_NONBLOCK|TFD_CLOEXEC),ep=-1;
     if (timer<0) { check(0,"ordinary timer poll fixture");return; }
@@ -1877,6 +1925,9 @@ int main(int argc, char** argv) {
     int timer_poll_before=failed;
     ordinary_timer_poll_transactions();
     if (failed==timer_poll_before) puts("linuxtest: ordinary poll actual timer rearm, retained overall deadline, unrequested readiness and epollfd verified");
+    int wait_lifetime_before=failed;
+    ordinary_poll_wait_lifetime();
+    if (failed==wait_lifetime_before) puts("linuxtest: ordinary finite poll timeout, own signal and actual readiness lifetime verified");
     shared_map_rejections();
     shared_map_inheritance();
     shared_map_exit();
