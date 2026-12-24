@@ -90,10 +90,10 @@ public static unsafe class WindowServer
     /// <summary>Starts listening under <see cref="Protocol.ServiceName"/>. False when another server runs.</summary>
     public static bool Start(int screenWidth, int screenHeight)
     {
-        long fd = Channel.Listen(Protocol.ServiceName);
+        int fd = Channel.Listen(Protocol.ServiceName);
         if (fd < 0)
             return false;
-        _listener = (int)fd;
+        _listener = fd;
         _clients = Memory.NewArray<ServerClient>(MaxClients);
         _windows = Memory.NewArray<ServerWindow>(MaxWindows);
         _queue = Memory.NewArray<ServerEvent>(QueueSize);
@@ -181,18 +181,18 @@ public static unsafe class WindowServer
 
     static void Accept()
     {
-        long fd = Channel.Accept(_listener);
+        int fd = Channel.Accept(_listener);
         if (fd < 0)
             return;
         for (int i = 0; i < MaxClients; i++) {
             if (_clients[i].Used)
                 continue;
             _clients[i].Used = true;
-            _clients[i].Fd = (int)fd;
+            _clients[i].Fd = fd;
             _clients[i].Greeted = false;
             return;
         }
-        File.Close((int)fd);   // full
+        File.Close(fd);   // full
     }
 
     /// <summary>Everything client <paramref name="c"/> has queued (up to a limit, so one client cannot starve the rest).</summary>
@@ -366,10 +366,10 @@ public static unsafe class WindowServer
         m.Width = (int)_clipboardLength;
         int fd = -1;
         if (_clipboardLength > 0) {
-            long shm = SharedMemory.Create((ulong)_clipboardLength);
+            int shm = SharedMemory.Create((ulong)_clipboardLength);
             if (shm >= 0) {
-                File.WriteBytes((int)shm, _clipboard, (ulong)_clipboardLength);
-                fd = (int)shm;
+                File.WriteBytes(shm, _clipboard, (ulong)_clipboardLength);
+                fd = shm;
             }
         }
         if (fd < 0)

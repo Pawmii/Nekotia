@@ -90,8 +90,8 @@ struct DirEntry {  // same layout as neko::vfs::DirEntry
     uint64_t size;
 };
 
-int64_t open(const uint8_t* path, uint32_t flags);  // → fd
-int64_t open(const char* path, uint32_t flags);
+int32_t open(const uint8_t* path, uint32_t flags);  // → fd
+int32_t open(const char* path, uint32_t flags);
 int64_t close(int32_t fd);
 int64_t read(int32_t fd, void* buffer, uint64_t length);
 int64_t seek(int32_t fd, int64_t offset, int32_t whence);  // whence: 0 start, 1 current, 2 end
@@ -107,8 +107,8 @@ int64_t rename(const uint8_t* from, const uint8_t* to);
 int64_t chdir(const uint8_t* path);
 int64_t chdir(const char* path);
 int64_t getcwd(uint8_t* buffer, uint64_t capacity);
-int64_t dup(int32_t fd);
-int64_t dup2(int32_t fd, int32_t target);
+int32_t dup(int32_t fd);
+int32_t dup2(int32_t fd, int32_t target);
 int64_t truncate(int32_t fd, uint64_t size);
 int64_t pipe(int32_t& read_fd, int32_t& write_fd);  // read_fd gets what write_fd writes
 
@@ -130,12 +130,12 @@ int64_t poll(PollFd* fds, uint32_t count, int64_t timeout_ms);  // → how many 
 int64_t mmap(int32_t fd, uint64_t length, uint32_t flags);      // → address (flags: 1 write) or an error
 int64_t munmap(void* address);                                   // a whole mapping, by its start
 int64_t ioctl(int32_t fd, uint64_t request, void* arg);
-int64_t shm_create(uint64_t bytes);                              // → fd
-int64_t ipc_listen(const uint8_t* name);                         // → fd for ipc_accept
-int64_t ipc_listen(const char* name);
-int64_t ipc_connect(const uint8_t* name);                        // → fd of a channel
-int64_t ipc_connect(const char* name);
-int64_t ipc_accept(int32_t fd);                                  // → fd of a channel (blocks)
+int32_t shm_create(uint64_t bytes);                              // → fd
+int32_t ipc_listen(const uint8_t* name);                         // → fd for ipc_accept
+int32_t ipc_listen(const char* name);
+int32_t ipc_connect(const uint8_t* name);                        // → fd of a channel
+int32_t ipc_connect(const char* name);
+int32_t ipc_accept(int32_t fd);                                  // → fd of a channel (blocks)
 int64_t ipc_send(int32_t fd, const void* data, uint64_t length, int32_t attach_fd);  // attach_fd -1: none
 int64_t ipc_recv(int32_t fd, void* buffer, uint64_t capacity, int32_t* fd_out);     // → length, 0 at the end
 
@@ -148,11 +148,11 @@ int64_t signal_ignore(int32_t sig);
 int64_t signal_send(uint32_t pid, int32_t sig);
 
 // ---- network (system calls 40–48, implemented in C# in kernel/Net/Sockets.neko). Sockets are fds.
-int64_t tcp_connect(uint32_t ip, uint16_t port);              // → fd
-int64_t tcp_listen(uint16_t port);                            // → fd
-int64_t tcp_accept(int32_t fd, uint32_t* peer);               // → fd; peer = {ip, port} (may be null)
+int32_t tcp_connect(uint32_t ip, uint16_t port);              // → fd
+int32_t tcp_listen(uint16_t port);                            // → fd
+int32_t tcp_accept(int32_t fd, uint32_t* peer);               // → fd; peer = {ip, port} (may be null)
 int64_t tcp_shutdown(int32_t fd);                             // stop sending (FIN), keep reading
-int64_t udp_open(uint16_t port);                              // → fd (port 0: any)
+int32_t udp_open(uint16_t port);                              // → fd (port 0: any)
 int64_t udp_sendto(int32_t fd, uint32_t ip, uint16_t port, const void* data, uint64_t length);
 int64_t udp_recvfrom(int32_t fd, void* buffer, uint64_t length, uint32_t* from, uint64_t timeout_ms);
 int64_t resolve(const uint8_t* name, uint32_t& ip);           // DNS, "a.b.c.d" or "localhost"
@@ -180,6 +180,45 @@ void* alloc_zeroed(uint64_t size);
 void free(void* block);
 uint64_t heap_used();
 uint64_t heap_total();
+
+// Local C# arrays own zeroed storage. Methods borrow them by reference. The exception
+// runtime unwinds the same allocation on a throw that jumps over the C++ destructor.
+template<class T>
+class Array : private exc::Cleanup {
+    T* data_;
+    int32_t length_;
+
+public:
+    explicit Array(uint64_t count) {
+        if (count > INT32_MAX)
+            exc::raise("System.OverflowException\0System.ArithmeticException\0System.SystemException\0System.Exception\0",
+                       "invalid array length", __FILE__, __LINE__, "Array");
+        length_ = int32_t(count);
+        data_ = static_cast<T*>(alloc_zeroed(count * sizeof(T)));
+        if (!data_)
+            exc::raise("System.OutOfMemoryException\0System.SystemException\0System.Exception\0",
+                       "cannot allocate array", __FILE__, __LINE__, "Array");
+        auto* state = exc::state();
+        prev = state->cleanups;
+        run = [](exc::Cleanup* link) { free(static_cast<Array*>(link)->data_); };
+        state->cleanups = this;
+    }
+    Array(const Array&) = delete;
+    Array& operator=(const Array&) = delete;
+    ~Array() {
+        exc::state()->cleanups = prev;
+        free(data_);
+    }
+    int32_t length() const { return length_; }
+    T* begin() const { return data_; }
+    T* end() const { return data_ + length_; }
+    T& operator[](uint64_t index) const {
+        if (index >= uint64_t(length_))
+            exc::raise("System.IndexOutOfRangeException\0System.SystemException\0System.Exception\0",
+                       "array index out of range", __FILE__, __LINE__, "Array");
+        return data_[index];
+    }
+};
 
 // ---- time stamp counter (profiling: cycles; /proc/cpuinfo has the frequency)
 inline uint64_t rdtsc() {

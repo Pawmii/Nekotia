@@ -60,10 +60,10 @@ public unsafe struct Screen
         byte* path = stackalloc byte[16];
         Text t = new Text(path, 16);
         t.Write($"/dev/fb{index}");
-        long fd = File.Open(path, File.Read | File.Write);
+        int fd = File.Open(path, File.Read | File.Write);
         if (fd < 0)
             return fd;
-        screen.Fd = (int)fd;
+        screen.Fd = fd;
         ScreenInfo info = default;
         long r = Device.Control(screen.Fd, IoctlInfo, &info);
         screen.Info = info;
@@ -193,10 +193,10 @@ public unsafe struct InputDevice
     public static long Open(out InputDevice input)
     {
         input = default;
-        long fd = File.Open("/dev/input", File.Read);
+        int fd = File.Open("/dev/input", File.Read);
         if (fd < 0)
             return fd;
-        input.Fd = (int)fd;
+        input.Fd = fd;
         return 0;
     }
 

@@ -37,6 +37,9 @@ public static unsafe class Device
     [Native("::neko::user::munmap")]
     public static extern long Unmap(void* address);
 
+    /// <summary>Scalar IOCTL for /dev/drivers/NAME. No user pointer is passed.</summary>
+    public static long DriverControl(int fd, ulong request, ulong argument = 0) => Control(fd, request, (void*)argument);
+
     [Native("::neko::user::ioctl")]
     public static extern long Control(int fd, ulong request, void* arg);
 }
@@ -46,7 +49,7 @@ public static unsafe class SharedMemory
 {
     /// <summary>A new zeroed object of at least <paramref name="bytes"/> (whole pages, ≤ 64 MiB): its fd or an error.</summary>
     [Native("::neko::user::shm_create")]
-    public static extern long Create(ulong bytes);
+    public static extern int Create(ulong bytes);
 }
 
 /// <summary>
@@ -59,21 +62,21 @@ public static unsafe class Channel
 
     /// <summary>An fd that accepts connections to <paramref name="name"/> (ErrExists when it is taken).</summary>
     [Native("::neko::user::ipc_listen")]
-    public static extern long Listen(string name);
+    public static extern int Listen(string name);
 
     [Native("::neko::user::ipc_listen")]
-    public static extern long Listen(byte* name);
+    public static extern int Listen(byte* name);
 
     /// <summary>A channel to the program listening under <paramref name="name"/> (ErrNotFound when nobody is).</summary>
     [Native("::neko::user::ipc_connect")]
-    public static extern long Connect(string name);
+    public static extern int Connect(string name);
 
     [Native("::neko::user::ipc_connect")]
-    public static extern long Connect(byte* name);
+    public static extern int Connect(byte* name);
 
     /// <summary>The server end of the next connection (waits for one; poll the listener to avoid waiting).</summary>
     [Native("::neko::user::ipc_accept")]
-    public static extern long Accept(int listenFd);
+    public static extern int Accept(int listenFd);
 
     /// <summary>One message; <paramref name="attachFd"/> (-1 = none) travels with it. Never waits: ErrBusy when the
     /// peer's queue is full, ErrBrokenPipe when the peer is gone.</summary>

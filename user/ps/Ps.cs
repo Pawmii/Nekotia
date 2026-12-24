@@ -1,10 +1,9 @@
 // ps — the kernel's process table, seen from ring 3 (process_info system call).
-using Nekotia;
 using Nekotia.User;
 
 namespace PsProgram;
 
-public static unsafe class Program
+public static class Program
 {
     public static int Main()
     {
@@ -19,8 +18,7 @@ public static unsafe class Program
             else
                 Console.Write($"{p.Parent}");
             Pad(p.Parent == 0 ? 6 : Digits(p.Parent), 8);
-            Console.Write(p.Name);
-            Pad((int)Str.Length(p.Name), 21);
+            Pad(Console.WriteName(ref p), 21);
             Console.Write($"{p.Threads}");
             Pad(Digits(p.Threads), 9);
             Console.Write($"{p.MemoryKib} KiB");

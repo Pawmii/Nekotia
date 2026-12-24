@@ -31,7 +31,7 @@
 #include <neko/runtime.hpp>
 #include <neko/usb.hpp>
 
-namespace neko::usb {
+namespace neko::usb::xhci {
 namespace {
 
 using namespace proc;  // error codes
@@ -1168,12 +1168,14 @@ Mouse mouse() { return g_mouse; }
 
 Stats stats() { return {g_attached, g_detached}; }
 
-}  // namespace neko::usb
+const Backend backend{count, info, set_keyboard_sink, emergency_poll, mouse, stats};
+}  // namespace neko::usb::xhci
 
 namespace neko::drivers {
 
 void probe_xhci(uint32_t pci) {
-    using namespace neko::usb;
+    using namespace neko::usb::xhci;
+    usb::install(&backend);
     if (g_hc) return;  // one controller for now
     auto* base = static_cast<volatile uint8_t*>(pci::map_bar(pci, 0));
     if (!base) return;
@@ -1266,8 +1268,8 @@ void probe_xhci(uint32_t pci) {
     term::write(" ports, ");
     term::write_udec(neko::usb::count());
     term::write(" device(s)");
-    Info d;
-    for (uint32_t i = 0; info(i, d); ++i) {
+    usb::Info d;
+    for (uint32_t i = 0; usb::xhci::info(i, d); ++i) {
         static const char* const kKinds[] = {"device", "keyboard", "mouse", "hub", "storage"};
         term::write(i ? ", " : ": ");
         term::write(kKinds[d.kind < 5 ? d.kind : 0]);

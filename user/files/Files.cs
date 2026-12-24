@@ -44,7 +44,7 @@ public static unsafe class Program
     static int _lastClickRow = -1;
     static int _hoverButton = -1;
 
-    public static int Main(int argc, byte** argv)
+    public static int Main(string[] args)
     {
         if (App.Connect() < 0) {
             Console.WriteLine("files: no desktop is running (start one with `nekowm`)");
@@ -60,7 +60,7 @@ public static unsafe class Program
         _win = Memory.New<Window>();
         if (App.CreateWindow("File Explorer", 880, 536, 0, out *_win) < 0)
             return 1;
-        if (!Navigate(argc > 1 ? argv[1] : Str.Bytes("/")))
+        if (!Navigate(Str.Bytes(args.Length > 0 ? args[0] : "/")))
             Navigate(Str.Bytes("/"));
         while (true) {
             Message m = default;
@@ -141,7 +141,7 @@ public static unsafe class Program
         _selected = -1;
         _preview[0] = 0;
         _confirmDelete = false;
-        long fd = File.Open(_path, File.Read);
+        int fd = File.Open(_path, File.Read);
         if (fd < 0) {
             Text t = new Text(_status, 160);
             t.Write("cannot open the folder: ");
@@ -149,14 +149,14 @@ public static unsafe class Program
             return;
         }
         DirEntry e = default;
-        for (uint i = 0; _count < MaxItems && File.ReadDirectory((int)fd, i, out e) == 1; i++) {
+        for (uint i = 0; _count < MaxItems && File.ReadDirectory(fd, i, out e) == 1; i++) {
             Item* it = &_items[_count++];
             for (int k = 0; k < 64; k++)
                 it->Name[k] = e.Name[k];
             it->Type = e.Type;
             it->Size = e.Size;
         }
-        File.Close((int)fd);
+        File.Close(fd);
         Sort();
         Text s = new Text(_status, 160);
         if (_count == MaxItems)
@@ -224,11 +224,11 @@ public static unsafe class Program
         _previewSize = 0;
         if (_selected < 0 || _items[_selected].Type != 1)
             return;
-        long fd = File.Open(_items[_selected].Name, File.Read);
+        int fd = File.Open(_items[_selected].Name, File.Read);
         if (fd < 0)
             return;
-        long n = File.ReadBytes((int)fd, _preview, 8191);
-        File.Close((int)fd);
+        long n = File.ReadBytes(fd, _preview, 8191);
+        File.Close(fd);
         if (n < 0)
             n = 0;
         _preview[n] = 0;

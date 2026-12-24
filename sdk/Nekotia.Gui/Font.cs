@@ -28,18 +28,18 @@ public unsafe struct Font
     public static bool Load(byte* path, out Font font)
     {
         font = default;
-        long fd = File.Open(path, File.Read);
+        int fd = File.Open(path, File.Read);
         if (fd < 0)
             return false;
         FileStat st = default;
-        File.Stat((int)fd, out st);
+        File.Stat(fd, out st);
         if (st.Size < 32 || st.Size > (1 << 22)) {
-            File.Close((int)fd);
+            File.Close(fd);
             return false;
         }
         byte* data = (byte*)Memory.Alloc(st.Size);
-        long got = data == null ? -1 : File.ReadBytes((int)fd, data, st.Size);
-        File.Close((int)fd);
+        long got = data == null ? -1 : File.ReadBytes(fd, data, st.Size);
+        File.Close(fd);
         if (got != (long)st.Size) {
             Memory.Free(data);
             return false;

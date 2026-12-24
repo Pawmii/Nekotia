@@ -247,7 +247,7 @@ sealed partial class CppEmitter
         if (mains.Count != 1)
         {
             if (mains.Count == 0)
-                _diag.Error("NEKO0002", "a user program needs `static int Main()` (or `Main(int argc, byte** argv)`, or returning void)", (Location?)null);
+                _diag.Error("NEKO0002", "a user program needs a static Main method", (Location?)null);
             foreach (var m in mains)
                 _diag.Error("NEKO0002", "only one static Main method is allowed in a user program", m.Locations.FirstOrDefault());
             return;
@@ -255,11 +255,12 @@ sealed partial class CppEmitter
         var main = mains[0];
         bool okReturn = main.ReturnsVoid || main.ReturnType.SpecialType == SpecialType.System_Int32;
         bool okParams = main.Parameters.Length == 0 ||
+                        main.Parameters is [{ RefKind: RefKind.None, Type: IArrayTypeSymbol { IsSZArray: true, ElementType.SpecialType: SpecialType.System_String } }] ||
                         main.Parameters.Length == 2 && main.Parameters[0].Type.SpecialType == SpecialType.System_Int32 &&
                         main.Parameters[1].Type is IPointerTypeSymbol { PointedAtType: IPointerTypeSymbol { PointedAtType.SpecialType: SpecialType.System_Byte } };
         if (!okReturn || !okParams || main.IsGenericMethod)
         {
-            _diag.Error("NEKO0002", "Main must be `static int Main()` or `static int Main(int argc, byte** argv)` (void is fine too)", main.Locations.FirstOrDefault());
+            _diag.Error("NEKO0002", "expected static Main(), Main(string[] args) or Main(int argc, byte** argv), returning int or void", main.Locations.FirstOrDefault());
             return;
         }
         _entry = main;
@@ -496,7 +497,7 @@ sealed partial class CppEmitter
             return;
         }
         var stat = p.IsStatic ? "static " : "";
-        var type = Map(p.Type, null);
+        var type = Map(p.Type, p.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax());
         if (IsAutoProperty(p))
             w.Line($"{stat}{type} {BackingField(p)}{(p.IsStatic ? "" : "{}")};");
         if (p.GetMethod is not null)
@@ -521,7 +522,8 @@ sealed partial class CppEmitter
     string MethodDeclaration(IMethodSymbol m)
     {
         var prefix = TemplatePrefix(m) + MethodAttributes(m) + (m.IsStatic ? "static " : "");
-        return $"{prefix}{Map(m.ReturnType, null)} {Symbols.Escape(m.Name)}({Parameters(m, withDefaults: true)})";
+        var result = Map(m.ReturnType, m.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax());
+        return $"{prefix}{result} {Symbols.Escape(m.Name)}({Parameters(m, withDefaults: true)})";
     }
 
     static string MethodAttributes(IMethodSymbol m)
@@ -545,6 +547,13 @@ sealed partial class CppEmitter
     {
         if (p.IsParams)
             _diag.Error("NEKO0101", "params arrays are not supported", p.Locations.FirstOrDefault());
+
+        if (_config.IsUser && p.Type is IArrayTypeSymbol array)
+        {
+            if (p.RefKind != RefKind.None || p.HasExplicitDefaultValue)
+                _diag.Error("NEKO0201", "arrays must be ordinary, non-optional parameters", p.Locations.FirstOrDefault());
+            return $"{ArrayType(array, p.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax())}& {Symbols.Escape(p.Name)}";
+        }
 
         var type = Map(p.Type, null);
         type = p.RefKind switch
@@ -574,12 +583,26 @@ sealed partial class CppEmitter
         w.Line($"#include \"{Driver.HeaderName}\"");
         w.Line();
 
+        var types = AllTypes();
+        bool split = !_config.IsUser && _config.DriverNamespace is not null;
+        if (split)
+        {
+            bool IsDriver(INamedTypeSymbol type) => type.ContainingNamespace.ToDisplayString() == _config.DriverNamespace;
+            // Host builds run the same code directly, without the x86 module loader.
+            w.Line("#if NEKO_HOSTED || defined(NEKO_PLATFORM_MODULE)");
+            ForEachInNamespace(w, types.Where(IsDriver), EmitStaticFieldDefinitions);
+            ForEachInNamespace(w, types.Where(IsDriver), EmitMemberDefinitions);
+            w.Line("#endif");
+            w.Line("#ifndef NEKO_PLATFORM_MODULE");
+            types = types.Where(t => !IsDriver(t));
+        }
+
         w.Line("// ---- static fields");
-        ForEachInNamespace(w, AllTypes(), EmitStaticFieldDefinitions);
+        ForEachInNamespace(w, types, EmitStaticFieldDefinitions);
         w.Line();
 
         w.Line("// ---- methods");
-        ForEachInNamespace(w, AllTypes(), EmitMemberDefinitions);
+        ForEachInNamespace(w, types, EmitMemberDefinitions);
         w.Line();
 
         if (_config.IsUser)
@@ -616,6 +639,8 @@ sealed partial class CppEmitter
             w.Line(_entry.Parameters.Length == 1 ? $"{target}(info);" : $"(void)info; {target}();");
         }
         w.CloseBrace();
+        if (split)
+            w.Line("#endif");
     }
 
     void EmitSyscallAdapter(CodeWriter w, IMethodSymbol method, int number)
@@ -643,6 +668,12 @@ sealed partial class CppEmitter
         {
             var target = $"{Qualified(_entry.ContainingType)}::{Symbols.Escape(_entry.Name)}";
             var call = _entry.Parameters.Length == 2 ? $"{target}(argc, argv)" : $"{target}()";
+            if (_entry.Parameters.Length == 1)
+            {
+                w.Line("::neko::user::Array<const char*> args(argc > 0 ? argc - 1 : 0);");
+                w.Line("for (int i = 0; i < args.length(); ++i) args[i] = reinterpret_cast<const char*>(argv[i + 1]);");
+                call = $"{target}(args)";
+            }
             if (_entry.Parameters.Length == 0)
                 w.Line("(void)argc; (void)argv;");
             w.Line(_entry.ReturnsVoid ? $"{call};" : $"return {call};");

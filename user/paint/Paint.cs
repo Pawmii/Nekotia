@@ -6,13 +6,12 @@ using Nekotia.User;
 
 namespace PaintApp;
 
-public static unsafe class Program
+public static class Program
 {
     const int Toolbar = 44;
     const uint Paper = 0xFBF8F3;
 
-    static Window* _win;
-    static Font* _font;
+    static Window _win;
     static Canvas _picture;
     static uint _color = 0x2A2438;
     static int _size = 5;     // brush width; -1 = eraser
@@ -26,13 +25,11 @@ public static unsafe class Program
             Console.WriteLine("paint: no desktop is running (start one with `nekowm`)");
             return 1;
         }
-        _font = App.SystemFont;
         _picture = Canvas.Create(1600, 1000);
-        if (_picture.Pixels == null)
+        if (!_picture.IsValid)
             return 1;
         _picture.Clear(Paper);
-        _win = Memory.New<Window>();
-        if (App.CreateWindow("Paint", 720, 520, 0, out *_win) < 0)
+        if (App.CreateWindow("Paint", 720, 520, 0, out _win) < 0)
             return 1;
         DrawAll();
         while (true) {
@@ -43,13 +40,14 @@ public static unsafe class Program
             if (m.Type == Protocol.Close)
                 break;
             if (m.Type == Protocol.Configure) {
-                App.Resize(ref *_win, m.Width < 420 ? 420 : m.Width, m.Height < 200 ? 200 : m.Height);
+                App.Resize(ref _win, m.Width < 420 ? 420 : m.Width, m.Height < 200 ? 200 : m.Height);
                 DrawAll();
             } else if (m.Type == Protocol.Pointer) {
-                OnPointer(&m);
+                OnPointer(ref m);
             }
         }
-        App.Destroy(ref *_win);
+        App.Destroy(ref _win);
+        _picture.Free();
         return 0;
     }
 
@@ -68,7 +66,7 @@ public static unsafe class Program
             return new Rect(10 + 12 * 26 + 12 + (i - 12) * 30, 8, 28, 28);
         if (i == 15)
             return new Rect(10 + 12 * 26 + 12 + 3 * 30 + 10, 8, 64, 28);
-        return new Rect(_win->Width - 74, 8, 64, 28);
+        return new Rect(_win.Width - 74, 8, 64, 28);
     }
 
     static int ItemAt(int x, int y)
@@ -84,38 +82,36 @@ public static unsafe class Program
 
     static void DrawToolbar()
     {
-        Canvas* c = &_win->Canvas;
-        c->SetClip(new Rect(0, 0, _win->Width, Toolbar));
-        c->GradientV(new Rect(0, 0, _win->Width, Toolbar), 0x2A2540, 0x221E33);
-        c->HLine(0, Toolbar - 1, _win->Width, Theme.Border);
+        Canvas c = _win.Canvas;
+        c.SetClip(new Rect(0, 0, _win.Width, Toolbar));
+        c.GradientV(new Rect(0, 0, _win.Width, Toolbar), 0x2A2540, 0x221E33);
+        c.HLine(0, Toolbar - 1, _win.Width, Theme.Border);
         for (int i = 0; i < 12; i++) {
             Rect r = Item(i);
             uint col = PaletteColor(i);
             if (col == _color && _size > 0)
-                c->FillRoundRect(r.Inflate(3), 7, Theme.Accent);
-            c->FillRoundRect(r, 5, col);
+                c.FillRoundRect(r.Inflate(3), 7, Theme.Accent);
+            c.FillRoundRect(r, 5, col);
         }
         for (int i = 12; i < 15; i++) {
             Rect r = Item(i);
             bool on = _size == SizeOf(i);
-            c->FillRoundRect(r, 6, on ? 0x4A3760u : i == _hover ? Theme.SurfaceHover : Theme.Surface);
-            c->FillCircle(r.X + r.W / 2.0, r.Y + r.H / 2.0, SizeOf(i) / 2.0 + 0.5, Theme.Text);
+            c.FillRoundRect(r, 6, on ? 0x4A3760u : i == _hover ? Theme.SurfaceHover : Theme.Surface);
+            c.FillCircle(r.X + r.W / 2.0, r.Y + r.H / 2.0, SizeOf(i) / 2.0 + 0.5, Theme.Text);
         }
-        Theme.Button(c, _font, Item(15), "Eraser", _size < 0 ? 3 : _hover == 15 ? 1 : 0);
-        Theme.Button(c, _font, Item(16), "New", _hover == 16 ? 1 : 0);
-        c->ResetClip();
+        Theme.Button(ref c, Item(15), "Eraser", _size < 0 ? 3 : _hover == 15 ? 1 : 0);
+        Theme.Button(ref c, Item(16), "New", _hover == 16 ? 1 : 0);
+        c.ResetClip();
     }
 
     static void DrawAll()
     {
-        Canvas* c = &_win->Canvas;
-        fixed (Canvas* p = &_picture) {
-            c->Blit(p, new Rect(0, 0, _win->Width, _win->Height - Toolbar), 0, Toolbar);
-        }
-        c->FillRect(new Rect(1600, Toolbar, _win->Width - 1600, _win->Height), Theme.Window);
-        c->FillRect(new Rect(0, Toolbar + 1000, _win->Width, _win->Height), Theme.Window);
+        Canvas c = _win.Canvas;
+        c.Blit(ref _picture, new Rect(0, 0, _win.Width, _win.Height - Toolbar), 0, Toolbar);
+        c.FillRect(new Rect(1600, Toolbar, _win.Width - 1600, _win.Height), Theme.Window);
+        c.FillRect(new Rect(0, Toolbar + 1000, _win.Width, _win.Height), Theme.Window);
         DrawToolbar();
-        App.Present(ref *_win);
+        App.Present(ref _win);
     }
 
     static void Stroke(int x0, int y0, int x1, int y1)
@@ -128,23 +124,21 @@ public static unsafe class Program
         int pad = (int)width + 2;
         Rect r = new Rect((x0 < x1 ? x0 : x1) - pad, (y0 < y1 ? y0 : y1) - pad,
             (x0 > x1 ? x0 - x1 : x1 - x0) + 2 * pad, (y0 > y1 ? y0 - y1 : y1 - y0) + 2 * pad);
-        Canvas* c = &_win->Canvas;
-        Rect on = r.Offset(0, Toolbar).Intersect(new Rect(0, Toolbar, _win->Width, _win->Height - Toolbar));
-        fixed (Canvas* p = &_picture) {
-            c->Blit(p, on.Offset(0, -Toolbar), on.X, on.Y);
-        }
-        App.Damage(ref *_win, on);
+        Canvas c = _win.Canvas;
+        Rect on = r.Offset(0, Toolbar).Intersect(new Rect(0, Toolbar, _win.Width, _win.Height - Toolbar));
+        c.Blit(ref _picture, on.Offset(0, -Toolbar), on.X, on.Y);
+        App.Damage(ref _win, on);
     }
 
-    static void OnPointer(Message* m)
+    static void OnPointer(ref Message m)
     {
-        int x = m->X, y = m->Y;
-        if (m->Code == Protocol.PointerButton) {
-            if (m->Value != 0 && y < Toolbar) {
+        int x = m.X, y = m.Y;
+        if (m.Code == Protocol.PointerButton) {
+            if (m.Value != 0 && y < Toolbar) {
                 Pick(ItemAt(x, y));
                 return;
             }
-            _drawing = m->Value != 0 && y >= Toolbar;
+            _drawing = m.Value != 0 && y >= Toolbar;
             if (_drawing) {
                 _lastX = x;
                 _lastY = y - Toolbar;
@@ -152,7 +146,7 @@ public static unsafe class Program
             }
             return;
         }
-        if (m->Code == Protocol.PointerMove) {
+        if (m.Code == Protocol.PointerMove) {
             if (_drawing) {
                 Stroke(_lastX, _lastY, x, y - Toolbar);
                 _lastX = x;
@@ -163,13 +157,13 @@ public static unsafe class Program
             if (hover != _hover) {
                 _hover = hover;
                 DrawToolbar();
-                App.Damage(ref *_win, new Rect(0, 0, _win->Width, Toolbar));
+                App.Damage(ref _win, new Rect(0, 0, _win.Width, Toolbar));
             }
         }
-        if (m->Code == Protocol.PointerLeave && _hover >= 0) {
+        if (m.Code == Protocol.PointerLeave && _hover >= 0) {
             _hover = -1;
             DrawToolbar();
-            App.Damage(ref *_win, new Rect(0, 0, _win->Width, Toolbar));
+            App.Damage(ref _win, new Rect(0, 0, _win.Width, Toolbar));
         }
     }
 
@@ -191,6 +185,6 @@ public static unsafe class Program
             return;
         }
         DrawToolbar();
-        App.Damage(ref *_win, new Rect(0, 0, _win->Width, Toolbar));
+        App.Damage(ref _win, new Rect(0, 0, _win.Width, Toolbar));
     }
 }

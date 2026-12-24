@@ -4,30 +4,25 @@ using Nekotia.User;
 
 namespace HeadProgram;
 
-public static unsafe class Program
+public static class Program
 {
-    public static int Main(int argc, byte** argv)
+    public static int Main(string[] args)
     {
         long count = 10;
-        int i = 1;
-        if (i + 1 < argc && Str.Equals(argv[i], "-n"))
+        int i = 0;
+        if (i + 1 < args.Length && Str.Equals(args[i], "-n"))
         {
-            count = 0;
-            for (byte* p = argv[i + 1]; *p >= '0' && *p <= '9'; p++)
-                count = count * 10 + (*p - '0');
+            count = Tool.ParseNumber(args[i + 1], 0);
             i += 2;
         }
-        long fd = Tool.OpenInput(argc, argv, i);
+        int fd = Tool.OpenInput(args, i);
         if (fd < 0)
-            return Tool.Fail("head", argv[i], fd);
+            return Tool.Fail("head", args[i], fd);
         LineReader reader = default;
-        reader.Open((int)fd);
-        byte* line = (byte*)Memory.Alloc(LineReader.Size);
-        for (long n = 0; n < count && reader.Next(line, LineReader.Size) >= 0; n++)
-        {
-            Console.Write(line);
-            Console.WriteLine();
-        }
+        reader.Open(fd);
+        byte[] line = new byte[LineReader.Size];
+        for (long n = 0; n < count && reader.Next(line) >= 0; n++)
+            Console.WriteLine(line);
         return 0;   // closing stdin here is what tells a writer upstream to stop (broken pipe)
     }
 }

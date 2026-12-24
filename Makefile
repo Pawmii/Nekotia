@@ -48,12 +48,11 @@ HEAP_SIZE  ?= 4194304  # initial kernel heap; it grows on demand
 
 # ---------------------------------------------------------------- sources
 
-CS_SOURCES  := $(shell find sdk kernel -type f \( -name '*.cs' -o -name '*.neko' \) -not -path '*/bin/*' -not -path '*/obj/*')
+CS_SOURCES  := $(shell find sdk kernel drivers/platform -type f \( -name '*.cs' -o -name '*.neko' \) -not -path '*/bin/*' -not -path '*/obj/*')
 NEKOC_SRCS  := $(shell find tools/nekoc -type f \( -name '*.cs' -o -name '*.csproj' \) -not -path '*/bin/*' -not -path '*/obj/*')
 RT_HEADERS  := $(wildcard runtime/include/neko/*.hpp)
 CORE_SRCS   := $(wildcard runtime/src/core/*.cpp) $(wildcard runtime/src/fs/*.cpp) $(wildcard runtime/src/common/*.cpp)
-KERNEL_SRCS := $(CORE_SRCS) $(wildcard runtime/src/freestanding/*.cpp) $(wildcard runtime/src/arch/x86_64/*.cpp) \
-               $(wildcard runtime/src/drivers/*.cpp)
+KERNEL_SRCS := $(CORE_SRCS) $(wildcard runtime/src/freestanding/*.cpp) $(wildcard runtime/src/arch/x86_64/*.cpp)
 KERNEL_ASM  := $(wildcard runtime/src/arch/x86_64/*.S) $(wildcard runtime/src/core/*.S) $(wildcard runtime/src/common/*.S)
 HOST_SRCS   := $(CORE_SRCS) $(wildcard runtime/src/host/*.cpp)
 CORE_ASM    := $(wildcard runtime/src/core/*.S) $(wildcard runtime/src/common/*.S)
@@ -86,7 +85,9 @@ HOST_OBJS   := $(patsubst %,$(BUILD)/host/%.o,$(HOST_SRCS) $(CORE_ASM)) $(BUILD)
 .PHONY: ports ports-all
 .PHONY: all kernel gen check test-nekoc test-lsp test-debug host run-host iso run run-uefi run-desktop debug test doctor tools clean vscode-ext user initrd
 
-all: kernel
+all: kernel drivers
+
+include drivers/build.mk
 
 # ---------------------------------------------------------------- nekoc (C# → C++)
 
@@ -125,7 +126,7 @@ check: $(NEKOC_DLL)
 kernel: $(BUILD)/nekotia.elf
 
 # Two link passes: the second one adds the symbol/line table used by the stop screen.
-$(BUILD)/nekotia.elf: $(KERNEL_OBJS) runtime/src/arch/x86_64/linker.ld scripts/gen-symbols.py
+$(BUILD)/nekotia.elf: $(MOD)/platform.ld $(KERNEL_OBJS) runtime/src/arch/x86_64/linker.ld scripts/gen-symbols.py
 	$(LD) $(KERNEL_LDFLAGS) $(KERNEL_OBJS) -o $(BUILD)/nekotia.stage1.elf
 	python3 -I scripts/gen-symbols.py $(BUILD)/nekotia.stage1.elf $(BUILD)/kernel/symbols.S
 	$(CXX) --target=x86_64-unknown-none-elf -c $(BUILD)/kernel/symbols.S -o $(BUILD)/kernel/symbols.o
@@ -241,10 +242,12 @@ INITRD_FILES := $(shell find initrd -type f 2>/dev/null)
 
 initrd: $(BUILD)/initrd.tar
 
-$(BUILD)/initrd.tar: $(USER_BINS) $(LINUX_BINS) $(LINUX_LIBS) $(PORT_BINS) $(PORT_CERTS) $(INITRD_FILES) $(FONT)
+$(BUILD)/initrd.tar: $(DRIVER_FILES) $(USER_BINS) $(LINUX_BINS) $(LINUX_LIBS) $(PORT_BINS) $(PORT_CERTS) $(INITRD_FILES) $(FONT)
 	rm -rf $(BUILD)/initrd_root
 	mkdir -p $(BUILD)/initrd_root/bin
 	$(if $(INITRD_FILES),cp -r initrd/. $(BUILD)/initrd_root/)
+	mkdir -p $(BUILD)/initrd_root/lib/drivers
+	cp $(DRIVER_FILES) $(BUILD)/initrd_root/lib/drivers/
 	mkdir -p $(BUILD)/initrd_root/usr/share/fonts && cp $(FONT) $(BUILD)/initrd_root/usr/share/fonts/
 	$(if $(USER_BINS),cp $(USER_BINS) $(BUILD)/initrd_root/bin/)
 	$(if $(LINUX_BINS),cp $(LINUX_BINS) $(BUILD)/initrd_root/bin/)

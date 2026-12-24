@@ -30,7 +30,8 @@
     <Exec Condition="Exists('$(NekocDll)')"
           Command="dotnet &quot;$(NekocDll)&quot; desugar &quot;%(NekoSource.FullPath)&quot; --out &quot;$(IntermediateOutputPath)neko/%(NekoSource.RecursiveDir)%(NekoSource.Filename).neko.g.cs&quot;" />
     <ItemGroup Condition="Exists('$(NekocDll)')">
-      <Compile Include="$(IntermediateOutputPath)neko/**/*.neko.g.cs" />
+      <!-- Only outputs of current inputs. A moved driver can leave obsolete C# in obj/. -->
+      <Compile Include="@(NekoSource->'$(IntermediateOutputPath)neko/%(RecursiveDir)%(Filename).neko.g.cs')" />
     </ItemGroup>
   </Target>
 

@@ -67,7 +67,3 @@ int64_t read_bytes(uint32_t index, uint64_t offset, void* buffer, uint64_t lengt
 int64_t write_bytes(uint32_t index, uint64_t offset, const void* buffer, uint64_t length);
 
 }  // namespace neko::block
-
-namespace neko::drivers {
-void init();  // probes PCI for supported devices (virtio-blk, …); x86_64 only
-}

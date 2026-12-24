@@ -141,10 +141,15 @@ int64_t kill(uint32_t target) { return sys::call(kKill, target); }
 
 namespace {
 uint64_t ptr(const void* p) { return reinterpret_cast<uint64_t>(p); }
+
+// Only for calls that return a descriptor or a negative error. Both fit in a signed int.
+int32_t fd_call(uint64_t number, uint64_t a, uint64_t b = 0) {
+    return int32_t(sys::call(number, a, b));
+}
 }  // namespace
 
-int64_t open(const uint8_t* path, uint32_t flags) { return sys::call(kOpen, ptr(path), flags); }
-int64_t open(const char* path, uint32_t flags) { return sys::call(kOpen, ptr(path), flags); }
+int32_t open(const uint8_t* path, uint32_t flags) { return fd_call(kOpen, ptr(path), flags); }
+int32_t open(const char* path, uint32_t flags) { return fd_call(kOpen, ptr(path), flags); }
 int64_t close(int32_t fd) {
     if (fd == 1) flush();  // buffered output belongs to the file being closed
     return sys::call(kClose, uint64_t(fd));
@@ -166,18 +171,18 @@ int64_t rename(const uint8_t* from, const uint8_t* to) { return sys::call(kRenam
 int64_t chdir(const uint8_t* path) { return sys::call(kChangeDir, ptr(path)); }
 int64_t chdir(const char* path) { return sys::call(kChangeDir, ptr(path)); }
 int64_t getcwd(uint8_t* buffer, uint64_t capacity) { return sys::call(kGetCwd, ptr(buffer), capacity); }
-int64_t dup(int32_t fd) { return sys::call(kDup, uint64_t(fd)); }
-int64_t dup2(int32_t fd, int32_t target) {
+int32_t dup(int32_t fd) { return fd_call(kDup, uint64_t(fd)); }
+int32_t dup2(int32_t fd, int32_t target) {
     if (target == 1) flush();
-    return sys::call(kDup2, uint64_t(fd), uint64_t(target));
+    return fd_call(kDup2, uint64_t(fd), uint64_t(target));
 }
 int64_t truncate(int32_t fd, uint64_t size) { return sys::call(kTruncate, uint64_t(fd), size); }
 // ---------------------------------------------------------------- network
 
-int64_t tcp_connect(uint32_t ip, uint16_t port) { return sys::call(40, ip, port); }
-int64_t tcp_listen(uint16_t port) { return sys::call(41, port); }
-int64_t tcp_accept(int32_t fd, uint32_t* peer) { return sys::call(42, uint64_t(fd), ptr(peer)); }
-int64_t udp_open(uint16_t port) { return sys::call(43, port); }
+int32_t tcp_connect(uint32_t ip, uint16_t port) { return fd_call(40, ip, port); }
+int32_t tcp_listen(uint16_t port) { return fd_call(41, port); }
+int32_t tcp_accept(int32_t fd, uint32_t* peer) { return fd_call(42, uint64_t(fd), ptr(peer)); }
+int32_t udp_open(uint16_t port) { return fd_call(43, port); }
 int64_t udp_sendto(int32_t fd, uint32_t ip, uint16_t port, const void* data, uint64_t length) {
     return sys::call(44, uint64_t(fd), ip, port, ptr(data), length);
 }
@@ -207,12 +212,12 @@ int64_t poll(PollFd* fds, uint32_t count, int64_t timeout_ms) { return sys::call
 int64_t mmap(int32_t fd, uint64_t length, uint32_t flags) { return sys::call(37, uint64_t(fd), length, flags); }
 int64_t munmap(void* address) { return sys::call(34, ptr(address), 0); }
 int64_t ioctl(int32_t fd, uint64_t request, void* arg) { return sys::call(38, uint64_t(fd), request, ptr(arg)); }
-int64_t shm_create(uint64_t bytes) { return sys::call(39, bytes); }
-int64_t ipc_listen(const uint8_t* name) { return sys::call(64, ptr(name)); }
-int64_t ipc_listen(const char* name) { return sys::call(64, ptr(name)); }
-int64_t ipc_connect(const uint8_t* name) { return sys::call(65, ptr(name)); }
-int64_t ipc_connect(const char* name) { return sys::call(65, ptr(name)); }
-int64_t ipc_accept(int32_t fd) { return sys::call(66, uint64_t(fd)); }
+int32_t shm_create(uint64_t bytes) { return fd_call(39, bytes); }
+int32_t ipc_listen(const uint8_t* name) { return fd_call(64, ptr(name)); }
+int32_t ipc_listen(const char* name) { return fd_call(64, ptr(name)); }
+int32_t ipc_connect(const uint8_t* name) { return fd_call(65, ptr(name)); }
+int32_t ipc_connect(const char* name) { return fd_call(65, ptr(name)); }
+int32_t ipc_accept(int32_t fd) { return fd_call(66, uint64_t(fd)); }
 int64_t ipc_send(int32_t fd, const void* data, uint64_t length, int32_t attach_fd) {
     return sys::call(67, uint64_t(fd), ptr(data), length, uint64_t(int64_t(attach_fd)));
 }

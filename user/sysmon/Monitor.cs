@@ -75,11 +75,11 @@ public static unsafe class Program
     static long ProcNumber(string path, string key)
     {
         byte* text = stackalloc byte[2048];
-        long fd = File.Open(path, File.Read);
+        int fd = File.Open(path, File.Read);
         if (fd < 0)
             return -1;
-        long n = File.ReadBytes((int)fd, text, 2047);
-        File.Close((int)fd);
+        long n = File.ReadBytes(fd, text, 2047);
+        File.Close(fd);
         if (n <= 0)
             return -1;
         text[n] = 0;

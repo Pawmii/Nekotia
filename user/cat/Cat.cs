@@ -1,56 +1,39 @@
 // cat [FILE…] — copies files (or, without arguments, its standard input) to standard output.
-using Nekotia;
 using Nekotia.User;
 
 namespace CatProgram;
 
-public static unsafe class Program
+public static class Program
 {
-    const int BufferSize = 4096;
-
-    public static int Main(int argc, byte** argv)
+    public static int Main(string[] args)
     {
-        byte* buffer = (byte*)Memory.Alloc(BufferSize);
-        if (argc < 2)
-            return Copy(0, buffer, Str.Bytes("stdin"));
+        if (args.Length == 0)
+            return Copy(0, "stdin");
         int status = 0;
-        for (int i = 1; i < argc; i++)
+        foreach (string path in args)
         {
-            long fd = File.Open(argv[i], File.Read);
+            int fd = File.Open(path, File.Read);
             if (fd < 0)
             {
-                status = Fail(argv[i], fd);
+                status = Tool.Fail("cat", path, fd);
                 continue;
             }
-            status |= Copy((int)fd, buffer, argv[i]);
-            File.Close((int)fd);
+            status |= Copy(fd, path);
+            File.Close(fd);
         }
         return status;
     }
 
-    static int Copy(int fd, byte* buffer, byte* name)
+    static int Copy(int fd, string name)
     {
-        while (true)
-        {
-            long n = File.ReadBytes(fd, buffer, BufferSize);
-            if (n == 0)
-                return 0;
-            if (n < 0)
-                return Fail(name, n);
-            long put = File.WriteBytes(1, buffer, (ulong)n);
-            if (put < 0)
-                return Fail(Str.Bytes("stdout"), put);
+        byte[] buffer = new byte[4096];
+        while (true) {
+            long n = File.ReadBytes(fd, buffer);
+            if (n <= 0)
+                return n < 0 ? Tool.Fail("cat", name, n) : 0;
+            long result = File.WriteAll(1, buffer, n);
+            if (result < 0)
+                return Tool.Fail("cat", "stdout", result);
         }
-    }
-
-    static int Fail(byte* name, long error)
-    {
-        Console.Write(Ansi.Red);
-        Console.Write("cat: ");
-        Console.Write(name);
-        Console.Write(": ");
-        Console.Write(Process.ErrorText(error));
-        Console.WriteLine(Ansi.Reset);
-        return 1;
     }
 }

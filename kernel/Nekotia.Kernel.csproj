@@ -9,6 +9,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <NekoSource Include="../drivers/platform/*.neko" />
     <ProjectReference Include="../sdk/Nekotia.Sdk/Nekotia.Sdk.csproj" />
   </ItemGroup>
 

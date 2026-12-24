@@ -1,7 +1,7 @@
 // Input events (core/input.cpp): one stream of keyboard and pointer events for a display server.
 //
-//   PS/2 keyboard, USB keyboards ─► C# keyboard driver (kernel/Drivers/Keyboard.neko) ─┐
-//   PS/2 mouse (kernel/Drivers/Mouse.neko), USB mice (xhci.cpp), virtio tablets ───────┴─► input::push ─► /dev/input
+//   PS/2 keyboard, USB keyboards ─► C# keyboard driver (drivers/platform/Keyboard.neko) ─┐
+//   PS/2 mouse (drivers/platform/Mouse.neko), USB mice (xhci.cpp), virtio tablets ───────┴─► input::push ─► /dev/input
 //
 // Nobody reads /dev/input: keys go to the console as before, pointer events are dropped. Once a program
 // opens /dev/input (exclusively — one reader at a time) it *grabs* the input: every key press and release

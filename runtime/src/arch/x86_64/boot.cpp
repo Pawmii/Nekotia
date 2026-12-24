@@ -2,7 +2,7 @@
 // with paging, a GDT and a 64 KiB stack, then jumps to kmain().
 //
 // kmain:      serial → GDT/IDT → buddy allocator → own page tables → heap → kernel stack (guarded)
-// kmain_main: (on the new stack) console → ACPI/APIC → PCI → initrd → C# static init → SMP → drivers → [Irq] → sti → C# [KernelEntry]
+// kmain_main: (on the new stack) console → ACPI/APIC → PCI → initrd → platform.drv → C# static init → [Irq] → sti → SMP → drivers → C# [KernelEntry]
 #include <limine.h>
 
 #include "arch.hpp"
@@ -245,6 +245,7 @@ uint64_t g_kernel_stack_top = 0;
     neko::term::write(neko::pci::uses_ecam() ? " device(s), ECAM (MCFG)\n" : " device(s), legacy port I/O\n");
     neko::splash::step("Initial RAM disk", 20);
     init_modules();
+    neko::drivers::early_init();
 
     // Dynamic initialisers of generated static fields, then [Irq] handler registration.
     for (Constructor* c = __init_array_start; c != __init_array_end; ++c) (*c)();

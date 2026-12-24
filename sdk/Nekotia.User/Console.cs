@@ -7,6 +7,29 @@ namespace Nekotia.User;
 /// </summary>
 public static unsafe class Console
 {
+    // Keep names inside their owning records. Never return pointers into a temporary copy.
+    public static int WriteName(ref DirEntry entry)
+    {
+        fixed (byte* name = entry.Name) {
+            return WriteName(name, 64);
+        }
+    }
+
+    public static int WriteName(ref ProcessInfo process)
+    {
+        fixed (byte* name = process.Name) {
+            return WriteName(name, 24);
+        }
+    }
+
+    static int WriteName(byte* name, int capacity)
+    {
+        int i = 0;
+        while (i < capacity && name[i] != 0)
+            WriteChar(name[i++]);
+        return i;
+    }
+
     [Native("::neko::user::write")]
     public static extern void Write(string text);
 
@@ -75,6 +98,24 @@ public static unsafe class Console
     [Native("::neko::user::read")]
     public static extern long Read(byte* buffer, ulong length);
 
+    public static long ReadLine(byte[] buffer)
+    {
+        fixed (byte* p = buffer) {
+            return ReadLine(p, (ulong)buffer.Length);
+        }
+    }
+
+    /// <summary>UTF-8 up to the first zero or the end of the array.</summary>
+    public static void WriteLine(byte[] text)
+    {
+        foreach (byte c in text) {
+            if (c == 0)
+                break;
+            WriteChar(c);
+        }
+        WriteLine();
+    }
+
     /// <summary>One line without the '\n', NUL-terminated in <paramref name="buffer"/>; its length, or -1 at end of input.</summary>
     [Native("::neko::user::read_line")]
     public static extern long ReadLine(byte* buffer, ulong capacity);
@@ -91,4 +132,23 @@ public static class Ansi
     public const string Magenta = "\x1b[95m";
     public const string Cyan = "\x1b[96m";
     public const string Gray = "\x1b[90m";
+}
+
+/// <summary>Copy the UTF-8 bytes of a string into caller-owned storage.</summary>
+public static unsafe class Utf8
+{
+    /// <summary>Returns the byte count or -1 if the destination is too short. Adds a NUL if there is room.</summary>
+    public static int Copy(string text, byte[] destination)
+    {
+        nuint length = Str.Length(text);
+        if (length > (nuint)destination.Length)
+            return -1;
+        fixed (byte* p = destination) {
+            if (length != 0)
+                Memory.Copy(p, Str.Bytes(text), (ulong)length);
+        }
+        if ((int)length < destination.Length)
+            destination[(int)length] = 0;
+        return (int)length;
+    }
 }

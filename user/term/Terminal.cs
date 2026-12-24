@@ -122,17 +122,17 @@ public static unsafe class Program
         if (File.Pipe(out inRead, out inWrite) < 0 || File.Pipe(out outRead, out outWrite) < 0)
             return false;
         // The child inherits fds 0–2: point them at the pipes for the moment of the spawn.
-        long save0 = File.Duplicate(0), save1 = File.Duplicate(1), save2 = File.Duplicate(2);
+        int save0 = File.Duplicate(0), save1 = File.Duplicate(1), save2 = File.Duplicate(2);
         File.Redirect(inRead, 0);
         File.Redirect(outWrite, 1);
         File.Redirect(outWrite, 2);
         long pid = Process.Start("/bin/sh");
-        File.Redirect((int)save0, 0);
-        File.Redirect((int)save1, 1);
-        File.Redirect((int)save2, 2);
-        File.Close((int)save0);
-        File.Close((int)save1);
-        File.Close((int)save2);
+        File.Redirect(save0, 0);
+        File.Redirect(save1, 1);
+        File.Redirect(save2, 2);
+        File.Close(save0);
+        File.Close(save1);
+        File.Close(save2);
         File.Close(inRead);
         File.Close(outWrite);
         _shellIn = inWrite;

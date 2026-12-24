@@ -20,10 +20,13 @@ public sealed class ProjectConfig
 
     /// <summary>
     /// "kernel" (default): entry point [KernelEntry], generated code includes &lt;neko/runtime.hpp&gt;.
-    /// "user": a ring-3 program — entry point <c>static int Main()</c> / <c>Main(int argc, byte** argv)</c>,
+    /// "user": a ring-3 program — entry point <c>static int Main()</c>, <c>Main(string[] args)</c> or <c>Main(int argc, byte** argv)</c>,
     /// generated code includes &lt;neko/user.hpp&gt; (runtime/user/).
     /// </summary>
     public string Target { get; set; } = "kernel";
+
+    /// <summary>Kernel namespace compiled separately into the boot platform driver.</summary>
+    public string? DriverNamespace { get; set; }
 
     public bool IsUser => Target == "user";
 

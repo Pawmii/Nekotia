@@ -1,0 +1,13 @@
+// Position = signed image slot. Slot zero is required before IRQ registration.
+DRIVER(platform)
+DRIVER(ahci)
+DRIVER(nvme)
+DRIVER(virtio_blk)
+DRIVER(xhci)
+DRIVER(hda)
+DRIVER(bochs)
+DRIVER(virtio_gpu)
+DRIVER(realtek)
+DRIVER(virtio_net)
+DRIVER(virtio_input)
+DRIVER(stopwatch)

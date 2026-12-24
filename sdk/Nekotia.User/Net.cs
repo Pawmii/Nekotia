@@ -9,15 +9,24 @@ public static unsafe class Net
 {
     /// <summary>Connects to ip:port; the socket fd, or ErrNotFound (refused, unreachable).</summary>
     [Native("::neko::user::tcp_connect")]
-    public static extern long Connect(uint ip, ushort port);
+    public static extern int Connect(uint ip, ushort port);
 
     /// <summary>Listens on <paramref name="port"/>; accept connections with <see cref="Accept"/>.</summary>
     [Native("::neko::user::tcp_listen")]
-    public static extern long Listen(ushort port);
+    public static extern int Listen(ushort port);
 
     /// <summary>Waits for the next connection; its fd. <paramref name="peer"/> gets {ip, port} (may be null).</summary>
     [Native("::neko::user::tcp_accept")]
-    public static extern long Accept(int fd, uint* peer);
+    public static extern int Accept(int fd, uint* peer);
+
+    public static int Accept(int fd, out uint address, out ushort port)
+    {
+        uint* peer = stackalloc uint[2];
+        int result = Accept(fd, peer);
+        address = result < 0 ? 0 : peer[0];
+        port = result < 0 ? (ushort)0 : (ushort)peer[1];
+        return result;
+    }
 
     /// <summary>No more sending (FIN): the peer reads end of stream; reading goes on.</summary>
     [Native("::neko::user::tcp_shutdown")]
@@ -25,7 +34,7 @@ public static unsafe class Net
 
     /// <summary>A UDP socket on <paramref name="port"/> (0: any free one).</summary>
     [Native("::neko::user::udp_open")]
-    public static extern long UdpOpen(ushort port);
+    public static extern int UdpOpen(ushort port);
 
     [Native("::neko::user::udp_sendto")]
     public static extern long SendTo(int fd, uint ip, ushort port, void* data, ulong length);
@@ -40,6 +49,20 @@ public static unsafe class Net
 
     [Native("::neko::user::resolve")]
     public static extern long Resolve(string name, out uint ip);
+
+    /// <summary>A NUL-terminated UTF-8 host name inside an array.</summary>
+    public static long Resolve(byte[] name, out uint ip)
+    {
+        ip = 0;
+        for (int i = 0; i < name.Length; i++) {
+            if (name[i] == 0) {
+                fixed (byte* p = name) {
+                    return Resolve(p, out ip);
+                }
+            }
+        }
+        return Process.ErrBadArgument;
+    }
 
     /// <summary>{address, netmask, gateway, DNS}; all 0 when there is no network.</summary>
     [Native("::neko::user::net_config")]
@@ -58,18 +81,7 @@ public static unsafe class Net
     }
 
     /// <summary>Writes all of <paramref name="length"/> bytes to fd (sockets may take less per call).</summary>
-    public static bool WriteAll(int fd, byte* data, long length)
-    {
-        while (length > 0)
-        {
-            long n = File.WriteBytes(fd, data, (ulong)length);
-            if (n <= 0)
-                return false;
-            data += n;
-            length -= n;
-        }
-        return true;
-    }
+    public static bool WriteAll(int fd, byte* data, long length) => File.WriteAll(fd, data, length) == 0;
 
-    public static bool WriteAll(int fd, string text) => WriteAll(fd, Str.Bytes(text), (long)Str.Length(text));
+    public static bool WriteAll(int fd, string text) => File.WriteText(fd, text) == 0;
 }

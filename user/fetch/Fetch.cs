@@ -5,59 +5,64 @@ using Nekotia.User;
 
 namespace FetchProgram;
 
-public static unsafe class Program
+public static class Program
 {
-    public static int Main(int argc, byte** argv)
+    public static int Main(string[] args)
     {
-        bool headers = argc > 2 && Str.Equals(argv[1], "-i");
-        if (argc != (headers ? 3 : 2))
+        bool headers = args.Length > 1 && Str.Equals(args[0], "-i");
+        if (args.Length != (headers ? 2 : 1))
         {
             Console.WriteLine("usage: fetch [-i] [http://]HOST[:PORT][/PATH]   (e.g. fetch 10.0.2.2:8000/)");
             return 2;
         }
-        byte* url = argv[headers ? 2 : 1];
-        if (Str.StartsWith(url, "http://"))
-            url += 7;
-        // host[:port][/path]
-        byte* host = stackalloc byte[128];
-        int n = 0;
-        while (*url != 0 && *url != ':' && *url != '/' && n < 127)
-            host[n++] = *url++;
-        host[n] = 0;
-        ushort port = 80;
-        if (*url == ':')
-        {
-            url++;
+        string input = args[headers ? 1 : 0];
+        byte[] url = new byte[Str.Length(input) + 1];
+        int length = Utf8.Copy(input, url);
+        int pos = Str.StartsWith(input, "http://") ? 7 : 0;
+        int startHost = pos;
+        while (pos < length && url[pos] != ':' && url[pos] != '/')
+            pos++;
+        int hostLength = pos - startHost;
+        byte[] host = new byte[hostLength + 1];
+        for (int i = 0; i < hostLength; i++)
+            host[i] = url[startHost + i];
+
+        int port = 80;
+        if (url[pos] == ':') {
+            pos++;
             port = 0;
-            while (*url >= '0' && *url <= '9')
-                port = (ushort)(port * 10 + (*url++ - '0'));
+            while (url[pos] >= '0' && url[pos] <= '9' && port <= ushort.MaxValue)
+                port = port * 10 + url[pos++] - '0';
         }
-        byte* path = *url == '/' ? url : Str.Bytes("/");
+        if (hostLength == 0 || port == 0 || port > ushort.MaxValue || (pos < length && url[pos] != '/'))
+            return Tool.Fail("fetch", input, Process.ErrBadArgument);
 
         uint ip = 0;
         long e = Net.Resolve(host, out ip);
         if (e < 0)
-            return Tool.Fail("fetch", host, e);
-        long fd = Net.Connect(ip, port);
+            return Tool.Fail("fetch", input, e);
+        int fd = Net.Connect(ip, (ushort)port);
         if (fd < 0)
-            return Tool.Fail("fetch", host, fd);
+            return Tool.Fail("fetch", input, fd);
 
-        Net.WriteAll((int)fd, "GET ");
-        Net.WriteAll((int)fd, path, (long)Str.Length(path));
-        Net.WriteAll((int)fd, " HTTP/1.0\r\nHost: ");
-        Net.WriteAll((int)fd, host, (long)Str.Length(host));
-        Net.WriteAll((int)fd, "\r\nUser-Agent: nekotia-fetch\r\nConnection: close\r\n\r\n");
+        Net.WriteAll(fd, "GET ");
+        if (pos == length)
+            Net.WriteAll(fd, "/");
+        else
+            File.WriteAll(fd, url, pos, length - pos);
+        Net.WriteAll(fd, " HTTP/1.0\r\nHost: ");
+        File.WriteAll(fd, host, hostLength);
+        Net.WriteAll(fd, "\r\nUser-Agent: nekotia-fetch\r\nConnection: close\r\n\r\n");
 
-        byte* buffer = (byte*)Memory.Alloc(8192);
+        byte[] buffer = new byte[8192];
         int matched = 0;          // how much of "\r\n\r\n" we have seen
         bool inBody = headers;
-        long body = 0;
         while (true)
         {
-            long got = File.ReadBytes((int)fd, buffer, 8192);
+            long got = File.ReadBytes(fd, buffer);
             if (got <= 0)
                 break;
-            long start = 0;
+            int start = 0;
             if (!inBody)
             {
                 while (start < got && matched < 4)
@@ -69,11 +74,10 @@ public static unsafe class Program
                     continue;
                 inBody = true;
             }
-            body += got - start;
-            if (!Net.WriteAll(1, buffer + start, got - start))
+            if (File.WriteAll(1, buffer, start, got - start) < 0)
                 break;
         }
-        File.Close((int)fd);
+        File.Close(fd);
         return 0;
     }
 }

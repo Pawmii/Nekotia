@@ -220,6 +220,27 @@ public static unsafe class Futex
 /// <summary>Sequentially consistent atomic operations on 64-bit integers.</summary>
 public static unsafe class Atomic
 {
+    public static long Add(ref long location, long value)
+    {
+        fixed (long* p = &location) {
+            return Add(p, value);
+        }
+    }
+
+    public static long Load(ref long location)
+    {
+        fixed (long* p = &location) {
+            return Load(p);
+        }
+    }
+
+    public static void Store(ref long location, long value)
+    {
+        fixed (long* p = &location) {
+            Store(p, value);
+        }
+    }
+
     /// <summary>Adds and returns the new value.</summary>
     [Native("::neko::user::atomic_add")]
     public static extern long Add(long* location, long value);

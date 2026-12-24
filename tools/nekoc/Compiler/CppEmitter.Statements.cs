@@ -111,6 +111,13 @@ sealed partial class CppEmitter
                 Try(w, ts);
                 break;
 
+            case ForEachStatementSyntax loop when _config.IsUser && TypeOf(loop.Expression) is IArrayTypeSymbol:
+                if (loop.Type is RefTypeSyntax)
+                    Unsupported(loop, "foreach by reference");
+                w.Line($"for ({Map(TypeOf(loop.Type), loop.Type)} {Symbols.Escape(loop.Identifier.Text)} : {Expr(loop.Expression)})");
+                Embedded(w, loop.Statement);
+                break;
+
             case ForEachStatementSyntax:
                 Unsupported(s, "foreach", "use `for i in a..b { }` in .neko files or a plain for loop");
                 break;
@@ -154,11 +161,22 @@ sealed partial class CppEmitter
             Unsupported(decl, "ref locals");
             return;
         }
+        if (_config.IsUser && TypeOf(decl.Type) is IArrayTypeSymbol array)
+        {
+            LocalArray(w, decl, array);
+            return;
+        }
         var type = Map(_model.GetTypeInfo(decl.Type).Type, decl.Type);
         var prefix = isConst ? "constexpr " : "";   // C# const locals are compile-time constants
         foreach (var v in decl.Variables)
         {
             var name = Symbols.Escape(v.Identifier.Text);
+            if (_config.IsUser && decl.Parent is FixedStatementSyntax &&
+                v.Initializer?.Value is { } init && TypeOf(init) is IArrayTypeSymbol)
+            {
+                w.Line($"{type} {name} = {Expr(init)}.begin();");
+                continue;
+            }
             // A local a try writes must survive the jump back to its catch (setjmp keeps memory only).
             var qualified = _model.GetDeclaredSymbol(v) is ILocalSymbol l && _volatileLocals.Contains(l) ? type + " volatile" : type;
             w.Line(v.Initializer is null

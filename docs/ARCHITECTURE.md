@@ -40,8 +40,9 @@ tar (ustar) build/user/bin/* + initrd/* ──► build/initrd.tar ──► /bo
 
 Ключевые решения:
 
-- **Один translation unit** для всего C#-кода: инлайнинг между модулями, шаблоны без явных инстанциаций,
-  простой порядок объявлений. При росте ядра — разбиение по файлам (фаза 1).
+- **Генерация C++**. Общий заголовок описывает типы ядра и платформы. Для x86-64 исходник
+  компилируется отдельно для ядра и для `platform.drv` с определением `NEKO_PLATFORM_MODULE`.
+  Пространство имён платформы задаёт `driverNamespace` в `nekotia.json`.
 - **Семантика C# важнее красоты C++**: неявные числовые преобразования, которые в C++ дали бы другой результат, становятся
   явными кастами; аргументы перегруженных методов приводятся к типам выбранной Roslyn'ом перегрузки.
 - **`#line`**: каждое C#-выражение-оператор помечается исходной строкой — clang-ошибки, `addr2line` и gdb работают в терминах C#.
@@ -68,8 +69,9 @@ src/host/                 host_main.cpp — платформа «Linux-проц�
    физическую память в HHDM, даёт 64 KiB стека и передаёт управление `kmain`.
 2. `kmain`: COM1 → base revision → своя GDT/TSS (IST для #DF/NMI/#MC) → IDT (256 векторов) → память (куча, фреймы) →
    framebuffer-консоль → ACPI (RSDP → XSDT → MADT) → APIC: 8259 замаскирован, LAPIC включён, таймер 1 кГц откалиброван
-   по PIT, линии IOAPIC замаскированы → `__init_array` → `neko_kernel_init()` (регистрация `[Irq]`) → `sti` →
-   `neko_kernel_main(&info)`.
+   по PIT, линии IOAPIC замаскированы → PCI → initrd → проверка и загрузка `platform.drv` →
+   `__init_array` → `neko_kernel_init()` (регистрация `[Irq]`) → `sti` → SMP → дисплей и ввод →
+   [загрузка драйверов из /lib/drivers](DRIVERS.md) → `neko_kernel_main(&info)`.
 3. Сгенерированный `neko_kernel_main` вызывает C#-метод с `[KernelEntry]`.
 
 ### Запуск служб ядра
@@ -389,7 +391,7 @@ string, корневым портом и TT для low/full speed за high-spee
 - **Накопитель** (8/6/0x50, Bulk-Only Transport): CBW → данные (до 64 КиБ за передачу, буфер выровнен) → CSW;
   SCSI INQUIRY, TEST UNIT READY (+ REQUEST SENSE), READ CAPACITY(10), READ(10)/WRITE(10), SYNCHRONIZE CACHE;
   при сбое транспорта — reset recovery. Регистрируется блочным устройством `usbN` (`block::add`), при
-  извлечении `block::remove` (дальше чтения дают `kErrIo`). `kernel/Drivers/Storage.neko` по уведомлению
+  извлечении `block::remove` (дальше чтения дают `kErrIo`). `drivers/platform/Storage.neko` по уведомлению
   `block::set_hotplug` монтирует FAT32 в `/media/usbN` и отмонтирует при извлечении.
 
 ### Сеть

@@ -4,33 +4,33 @@ using Nekotia.User;
 
 namespace LsProgram;
 
-public static unsafe class Program
+public static class Program
 {
-    public static int Main(int argc, byte** argv)
+    public static int Main(string[] args)
     {
-        if (argc < 2)
-            return List(Str.Bytes("."), false);
+        if (args.Length == 0)
+            return List(".", false);
         int status = 0;
-        for (int i = 1; i < argc; i++)
-            status |= List(argv[i], argc > 2);
+        foreach (string path in args)
+            status |= List(path, args.Length > 1);
         return status;
     }
 
-    static int List(byte* path, bool heading)
+    static int List(string path, bool heading)
     {
         FileStat st = default;
         long e = File.Stat(path, out st);
         if (e < 0)
-            return Fail(path, e);
+            return Tool.Fail("ls", path, e);
         if (st.Type != (byte)NodeType.Directory)
         {
             Console.Write(path);
             Console.WriteLine($"  {st.Size:size}");
             return 0;
         }
-        long fd = File.Open(path, File.Read);
+        int fd = File.Open(path, File.Read);
         if (fd < 0)
-            return Fail(path, fd);
+            return Tool.Fail("ls", path, fd);
         if (heading)
         {
             Console.Write(path);
@@ -38,24 +38,16 @@ public static unsafe class Program
         }
         DirEntry entry = default;
         uint n = 0;
-        for (uint i = 0; File.ReadDirectory((int)fd, i, out entry) == 1; i++)
+        for (uint i = 0; File.ReadDirectory(fd, i, out entry) == 1; i++)
         {
-            int width = (int)Str.Length(entry.Name);
             if (entry.Type == (byte)NodeType.Directory)
-            {
                 Console.Write(Ansi.Blue);
-                Console.Write(entry.Name);
+            else if (entry.Type == (byte)NodeType.Device)
+                Console.Write(Ansi.Yellow);
+            int width = Console.WriteName(ref entry);
+            if (entry.Type == (byte)NodeType.Directory) {
                 Console.Write("/");
                 width++;
-            }
-            else if (entry.Type == (byte)NodeType.Device)
-            {
-                Console.Write(Ansi.Yellow);
-                Console.Write(entry.Name);
-            }
-            else
-            {
-                Console.Write(entry.Name);
             }
             Console.Write(Ansi.Reset);
             for (int pad = width; pad < 20; pad++)
@@ -70,20 +62,9 @@ public static unsafe class Program
                 Console.WriteLine($"{entry.Size:size}");
             n++;
         }
-        File.Close((int)fd);
+        File.Close(fd);
         if (n == 0)
             Console.WriteLine(Ansi.Gray, "(empty)");
         return 0;
-    }
-
-    static int Fail(byte* path, long error)
-    {
-        Console.Write(Ansi.Red);
-        Console.Write("ls: ");
-        Console.Write(path);
-        Console.Write(": ");
-        Console.Write(Process.ErrorText(error));
-        Console.WriteLine(Ansi.Reset);
-        return 1;
     }
 }

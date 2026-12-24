@@ -101,7 +101,7 @@ public static unsafe class Program
         long e = File.CurrentDirectory(cwd, File.MaxPath);
         if (e < 0)
         {
-            Tool.Fail("pwd", null, e);
+            Tool.Fail("pwd", e);
             return;
         }
         Console.Write(cwd);
@@ -170,26 +170,26 @@ public static unsafe class Program
     }
 
     /// Opens `path` and puts it on `target` (0 or 1); returns the saved original fd, or -1 after an error.
-    static long Redirect(byte* path, int target, uint flags)
+    static int Redirect(byte* path, int target, uint flags)
     {
-        long fd = File.Open(path, flags);
+        int fd = File.Open(path, flags);
         if (fd < 0)
         {
             Tool.Fail("sh", path, fd);
             return -1;
         }
-        long saved = File.Duplicate(target);
-        File.Redirect((int)fd, target);
-        File.Close((int)fd);
+        int saved = File.Duplicate(target);
+        File.Redirect(fd, target);
+        File.Close(fd);
         return saved;
     }
 
-    static void Restore(long saved, int target)
+    static void Restore(int saved, int target)
     {
         if (saved < 0)
             return;
-        File.Redirect((int)saved, target);
-        File.Close((int)saved);
+        File.Redirect(saved, target);
+        File.Close(saved);
     }
 
     static void Run(byte* name, byte* args)
@@ -210,8 +210,8 @@ public static unsafe class Program
         }
         TrimEnd(args);
 
-        long savedOut = -1;
-        long savedIn = -1;
+        int savedOut = -1;
+        int savedIn = -1;
         if (_stdoutPath != null)
         {
             savedOut = Redirect(_stdoutPath, 1, File.Write | File.Create | (_append ? File.Append : File.Truncate));
@@ -290,8 +290,8 @@ public static unsafe class Program
 
         long* pids = stackalloc long[MaxStages];
         byte** names = stackalloc byte*[MaxStages];
-        long savedIn = File.Duplicate(0);
-        long savedOut = File.Duplicate(1);
+        int savedIn = File.Duplicate(0);
+        int savedOut = File.Duplicate(1);
         int previousRead = -1;
         bool ok = true;
         for (int i = 0; i < count; i++)
@@ -326,10 +326,10 @@ public static unsafe class Program
             if (ok)
             {
                 // stdin: the previous stage, or `< FILE`; stdout: the next stage, or `> FILE`.
-                long input = previousRead >= 0 ? previousRead : -1;
+                int input = previousRead >= 0 ? previousRead : -1;
                 if (_stdinPath != null)
                     input = File.Open(_stdinPath, File.Read);
-                long output = writeEnd >= 0 ? writeEnd : -1;
+                int output = writeEnd >= 0 ? writeEnd : -1;
                 if (_stdoutPath != null)
                     output = File.Open(_stdoutPath, File.Write | File.Create | (_append ? File.Append : File.Truncate));
                 if ((_stdinPath != null && input < 0) || (_stdoutPath != null && output < 0))
@@ -340,12 +340,12 @@ public static unsafe class Program
                 else
                 {
                     if (input >= 0)
-                        File.Redirect((int)input, 0);
+                        File.Redirect(input, 0);
                     if (output >= 0)
-                        File.Redirect((int)output, 1);
+                        File.Redirect(output, 1);
                     pids[i] = Process.Start(name, args);
-                    File.Redirect((int)savedIn, 0);
-                    File.Redirect((int)savedOut, 1);
+                    File.Redirect(savedIn, 0);
+                    File.Redirect(savedOut, 1);
                     if (pids[i] < 0)
                     {
                         Console.Write(Ansi.Red);
@@ -357,9 +357,9 @@ public static unsafe class Program
                     }
                 }
                 if (_stdinPath != null && input >= 0)
-                    File.Close((int)input);
+                    File.Close(input);
                 if (_stdoutPath != null && output >= 0)
-                    File.Close((int)output);
+                    File.Close(output);
             }
             // The children hold their own ends now: ours must go, or readers would never see the end.
             if (previousRead >= 0)
@@ -370,8 +370,8 @@ public static unsafe class Program
         }
         if (previousRead >= 0)
             File.Close(previousRead);
-        File.Close((int)savedIn);
-        File.Close((int)savedOut);
+        File.Close(savedIn);
+        File.Close(savedOut);
 
         for (int i = 0; i < count; i++)
         {

@@ -19,6 +19,7 @@ constexpr uint16_t kRegId = 0, kRegXres = 1, kRegYres = 2, kRegBpp = 3, kRegEnab
 struct Bochs {
     volatile uint16_t* mmio;  // DISPI registers in BAR 2 (index × 2), or nullptr: I/O ports
     uint32_t height;
+    display::Device previous;
 };
 
 Bochs g_bochs;
@@ -49,7 +50,7 @@ const display::Driver kDriver = {"bochs", nullptr, nullptr, owner_changed, flip,
 void probe_bochs(uint32_t pci_index) {
     const pci::Device* p = pci::get(pci_index);
     const display::Device* current = display::get(0);
-    if (!current || g_bochs.height) return;  // one card: the one that shows the console
+    if (!current || g_bochs.height || !str::equals(current->driver->name, "bootfb") || display::owned(0)) return;
     // DISPI registers: MMIO in BAR 2 when it is there (bochs-display, newer std-vga), else the VGA ports.
     if (p->bar_address[2] && p->bar_size[2] >= 0x600 && !(p->bar_flags[2] & pci::kBarIo)) {
         auto* regs = static_cast<uint8_t*>(pci::map_bar(pci_index, 2));
@@ -76,13 +77,21 @@ void probe_bochs(uint32_t pci_index) {
         // QEMU derives the virtual height from the video memory itself (writes may be ignored): enough is enough.
         if (read_reg(kRegVirtHeight) < yres * 2) buffers = 1;
     }
-    g_bochs.height = yres;
+    g_bochs.previous = *current;
     display::Device d = *current;
     d.driver = &kDriver;
     d.context = &g_bochs;
     d.buffers = buffers;
     d.refresh_hz = 60;
-    display::replace(0, d);
+    if (display::replace(0, d)) g_bochs.height = yres;
+}
+
+// Same scanout memory, no interrupts or DMA. fb_close has already flipped
+// back to buffer zero. Retire the last reference to our callbacks first.
+bool detach_bochs() {
+    const auto* current = display::get(0);
+    if (!current || current->driver != &kDriver) return true;
+    return display::replace(0, g_bochs.previous);
 }
 
 }  // namespace neko::drivers

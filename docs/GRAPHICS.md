@@ -128,8 +128,8 @@ make run-desktop    # сразу в рабочий стол (init=nekowm)
 | `Wheel` (4) | `y` — щелчки (положительные — вниз) |
 | `Absolute` (5) | `x, y` — 0…32767 (планшеты) |
 
-Источники: C#-драйвер клавиатуры (`kernel/Drivers/Keyboard.neko`, PS/2 и USB), C#-драйвер PS/2 мыши
-(`kernel/Drivers/Mouse.neko`), USB-мыши (`xhci.cpp`), virtio-input (`virtio_input.cpp`). Состояние кнопок у каждого
+Источники: C#-драйвер клавиатуры (`drivers/platform/Keyboard.neko`, PS/2 и USB), C#-драйвер PS/2 мыши
+(`drivers/platform/Mouse.neko`), USB-мыши (`xhci.cpp`), virtio-input (`virtio_input.cpp`). Состояние кнопок у каждого
 устройства своё, поэтому два указателя не отменяют нажатия друг друга. Последовательные движения в очереди
 склеиваются.
 
@@ -195,6 +195,7 @@ PS/2: у контроллера один выходной буфер на оба
 | `Canvas.cs` | программный растеризатор над любым буфером: заливки (в том числе полупрозрачные), рамки, градиенты, скруглённые прямоугольники со сглаживанием, мягкие тени, линии Брезенхема и сглаженные толстые линии, круги и кольца, треугольники, блиты (непрозрачные и с альфой), 1-битные маски с масштабом; всё с клипом |
 | `Font.cs` | PSF1/PSF2 с Unicode-таблицей (Terminus 8×16 из `/usr/share/fonts`, кириллица), UTF-8, измерение, обрезка с «…», центрирование, масштаб |
 | `Color.cs`, `Geometry.cs` | `Blend/Mix/Shade`; `Rect`, `Point`, `Damage` — набор изменённых прямоугольников со слиянием |
+| `Label.cs` | подпись до 255 байт UTF-8, вывод через `Draw`, `DrawClipped` и `DrawCentered` |
 | `Theme.cs` | общий вид: цвета, кнопка, поле, полоса, заголовок раздела |
 | `App.cs` | клиент: `Connect`, `CreateWindow`, `Present`/`Damage`, `Resize`, `SetTitle`, `Destroy`, `Next(out Message, timeout)` |
 | `PendingMessages.cs` | очередь отложенных сообщений для приложения и сервера |
@@ -206,12 +207,15 @@ PS/2: у контроллера один выходной буфер на оба
 
 ```csharp
 App.Connect();
-App.CreateWindow("Hello", 320, 120, 0, out Window w);
-Canvas* c = &w.Canvas;                       // пиксели окна — общая память с сервером
-c->Clear(Theme.Window);
-App.SystemFont->Draw(c, 16, 50, "Привет из ring 3", Theme.Text);
+Window w = default;
+App.CreateWindow("Hello", 320, 120, 0, out w);
+w.Canvas.Clear(Theme.Window);
+Label label = default;
+label.Write("Привет из ring 3");
+label.DrawCentered(ref w.Canvas, new Rect(0, 0, w.Width, w.Height), Theme.Text);
 App.Present(ref w);
-while (App.Next(out Message m, -1) > 0 && m.Type != Protocol.Close) { }
+Message m = default;
+while (App.Next(out m, -1) > 0 && m.Type != Protocol.Close) { }
 App.Destroy(ref w);
 ```
 

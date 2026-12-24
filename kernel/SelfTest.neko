@@ -81,6 +81,8 @@ public static unsafe class SelfTest
         Threads();
         PriorityInheritance();
         PciBus();
+        if (Kernel.IntegrationTests && !Kernel.Info->Hosted)
+            Check(DriverManager.SelfTest(), "signed drivers: tampering, wrong slot, unload, reload and ioctl");
         FileSystem();
         Disks();
         SoundOutput();

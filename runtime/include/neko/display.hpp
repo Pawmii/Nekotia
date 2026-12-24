@@ -118,7 +118,7 @@ bool owned(uint32_t index);       // someone draws on it (for the console: displ
 void init(const Framebuffer& fb);
 
 // A better driver for a display that is already registered (same memory, e.g. bochs over bootfb). Only while
-// nobody owns it. Returns false when the index is wrong or the display is taken.
+// no open file can still use its callbacks. Returns false if invalid or busy.
 bool replace(uint32_t index, const Device& d);
 const Device* get(uint32_t index);  // nullptr past the end (the description; do not keep it across replace)
 

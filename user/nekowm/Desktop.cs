@@ -78,9 +78,9 @@ public static unsafe class Desktop
     static bool _stats;    // nekowm -v: frame timings on stdout every 2 s
     static ulong _mhz;
 
-    public static int Main()
+    public static int Main(string[] args)
     {
-        _stats = Process.ArgCount() > 1 && Str.Equals(Process.Arg(1), "-v");
+        _stats = args.Length > 0 && Str.Equals(args[0], "-v");
         _mhz = CpuMhz();
         Output = Memory.New<Screen>();
         long r = Screen.Open(0, out *Output);
@@ -179,11 +179,11 @@ public static unsafe class Desktop
     static ulong CpuMhz()
     {
         byte* text = stackalloc byte[512];
-        long fd = File.Open("/proc/cpuinfo", File.Read);
+        int fd = File.Open("/proc/cpuinfo", File.Read);
         if (fd < 0)
             return 1000;
-        long n = File.ReadBytes((int)fd, text, 511);
-        File.Close((int)fd);
+        long n = File.ReadBytes(fd, text, 511);
+        File.Close(fd);
         text[n < 0 ? 0 : n] = 0;
         for (byte* p = text; *p != 0; p++) {
             if (Str.StartsWith(p, "cpu MHz:")) {
@@ -820,12 +820,12 @@ public static unsafe class Desktop
     static void LoadApps()
     {
         Apps = Memory.NewArray<AppEntry>(MaxApps);
-        long fd = File.Open("/etc/nekowm/apps", File.Read);
+        int fd = File.Open("/etc/nekowm/apps", File.Read);
         if (fd < 0)
             return;
         byte* text = (byte*)Memory.AllocZeroed(4096);
-        long n = File.ReadBytes((int)fd, text, 4095);
-        File.Close((int)fd);
+        long n = File.ReadBytes(fd, text, 4095);
+        File.Close(fd);
         if (n < 0)
             n = 0;
         byte* line = text;

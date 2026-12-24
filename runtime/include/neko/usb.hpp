@@ -1,7 +1,7 @@
 // USB (drivers/xhci.cpp): the xHCI host controller, hubs (USB 2 and 3, any depth), hot plug, HID
 // boot-protocol keyboards and mice, and mass storage (USB sticks: Bulk-Only Transport + SCSI, as block
 // devices usb0, usb1 … that the kernel mounts under /media). Key presses are turned into PS/2 scancodes
-// (set 1) and handed to the same keyboard driver that serves the PS/2 port (kernel/Drivers/Keyboard.neko),
+// (set 1) and handed to the same keyboard driver that serves the PS/2 port (drivers/platform/Keyboard.neko),
 // so layouts, Ctrl+C and the rest work unchanged.
 #pragma once
 
@@ -52,4 +52,18 @@ struct Stats {
 };
 Stats stats();
 
+}  // namespace neko::usb
+
+namespace neko::usb {
+// Published by xhci.drv on its first match. A controller with a published
+// backend is pinned, including during emergency keyboard polling.
+struct Backend {
+    decltype(&count) count_devices;
+    decltype(&info) device_info;
+    decltype(&set_keyboard_sink) keyboard;
+    decltype(&emergency_poll) poll;
+    decltype(&mouse) mouse_state;
+    decltype(&stats) statistics;
+};
+void install(const Backend* backend);
 }  // namespace neko::usb

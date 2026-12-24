@@ -43,6 +43,12 @@ public static unsafe class Str
     [Native("::neko::str::starts_with")]
     public static extern bool StartsWith(byte* s, string prefix);
 
+    public static bool StartsWith(string s, string prefix) => StartsWith(Bytes(s), prefix);
+
+    /// <summary>UTF-8 byte, or zero past the end of the string.</summary>
+    public static byte ByteAt(string text, int index) =>
+        index >= 0 && (nuint)index < Length(text) ? Bytes(text)[index] : (byte)0;
+
     /// <summary>The bytes of a string literal, for APIs that take <c>byte*</c>. Read-only: never write through it.</summary>
     [Native("::neko::str::bytes")]
     public static extern byte* Bytes(string s);

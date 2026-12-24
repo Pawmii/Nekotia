@@ -4,30 +4,28 @@ using Nekotia.User;
 
 namespace Hello;
 
-public static unsafe class Program
+public static class Program
 {
-    public static int Main(int argc, byte** argv)
+    public static int Main(string[] args)
     {
         Console.WriteLine(Ansi.Cyan, "Hello from ring 3!");
         Console.WriteLine($"I am a C# program running as process {Process.Id()}, {Time.UptimeMs()} ms after boot.");
 
-        Console.Write($"arguments: {argc - 1}");
-        for (int i = 1; i < argc; i++)
+        Console.Write($"arguments: {args.Length}");
+        for (int i = 0; i < args.Length; i++)
         {
-            Console.Write(i == 1 ? " — " : ", ");
-            Console.Write(argv[i]);
+            Console.Write(i == 0 ? " — " : ", ");
+            Console.Write(args[i]);
         }
         Console.WriteLine();
 
-        ulong* squares = Memory.NewArray<ulong>(10000);
+        ulong[] squares = new ulong[10000];
+        for (int i = 0; i < squares.Length; i++)
+            squares[i] = (ulong)i * (ulong)i;
         ulong sum = 0;
-        for (ulong i = 0; i < 10000; i++)
-        {
-            squares[i] = i * i;
-            sum += squares[i];
-        }
+        foreach (ulong square in squares)
+            sum += square;
         Console.WriteLine($"sum of 10000 squares: {sum} (my heap: {Memory.TotalBytes():size})");
-        Memory.Free(squares);
 
         Console.WriteLine($"sqrt(2) = {Maths.Sqrt(2.0)}, e = {Maths.Exp(1.0)}");
         return 0;
