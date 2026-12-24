@@ -23,6 +23,12 @@ bool check_fixture(uint64_t va) {
     // Guest fixture: first page RW, second page read-only, third reserved
     // but never realized. Actual VA validation/pin rollback uses real PMM.
     Lease candidate;
+    auto* process = proc::current();
+    // Actual private mapping: a protection request cannot change its
+    // ownership or cache type. These must perform no PTE change.
+    if (!process || vmm::space_protect(process->pml4, va, vmm::PageFlags::Shared) ||
+        vmm::space_protect(process->pml4, va, vmm::PageFlags::Uncached) ||
+        vmm::space_protect(process->pml4, va, vmm::PageFlags::WriteCombining)) return false;
     if (acquire_current(&consumer, va + 1, 1, Access::Read, candidate) != Result::Invalid || candidate.id ||
         acquire_current(&consumer, va, kMaxLeasePages + 1, Access::Read, candidate) != Result::Invalid || candidate.id)
         return false;

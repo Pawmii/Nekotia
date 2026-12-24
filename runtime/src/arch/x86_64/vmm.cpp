@@ -195,6 +195,18 @@ PinResult private_user_frame(uint64_t* t, uint64_t va, PinAccess access, uint64_
 
 void invalidate(uint64_t virt) { __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory"); }
 
+// The checked SMP request acknowledges this CPU on the premise that its
+// local invalidation has already finished. Pin execution to this same CPU
+// from the local flush through the entire checked acknowledgement, including
+// contention for the shootdown lock. A same-address-space scheduler switch
+// need not reload CR3. The SMP spin path services remote requests with IF
+// off, so concurrent invalidators can still acknowledge each other.
+void invalidate_user_checked(uint64_t virt, uint64_t pages, const char* failure) {
+    cpu::InterruptGuard same_cpu;
+    smp::tlb_flush_local(virt, pages);
+    if (!smp::tlb_shootdown_range_checked(virt, pages)) panic(failure);
+}
+
 uint64_t rdmsr(uint32_t msr) {
     uint32_t lo, hi;
     __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
@@ -652,9 +664,7 @@ uint64_t space_unmap(uint64_t* pml4, uint64_t virt) {
         phys = *pte & kAddress;
         *pte = 0;
     }
-    invalidate(virt);
-    if (!smp::tlb_shootdown_range_checked(virt, 1))
-        panic("vmm: private user unmap TLB acknowledgement failed");
+    invalidate_user_checked(virt, 1, "vmm: private user unmap TLB acknowledgement failed");
     return phys;
 }
 
@@ -680,11 +690,11 @@ uint64_t space_unmap_range(uint64_t* pml4, uint64_t virt, uint64_t pages, void (
             }
         }
         uint64_t start = virt + done * kPage;
-        smp::tlb_flush_local(start, n);
         // Owner-drop callbacks can return unpinned frames immediately. A
         // timeout MUST NOT let a stale TLB alias survive physical reuse.
-        if (!smp::tlb_shootdown_range_checked(start, n))
-            panic("vmm: user unmap range TLB acknowledgement failed");
+        // Until the complete checked acknowledgement, backing still has
+        // its mapping owner even if the PTE has been cleared.
+        invalidate_user_checked(start, n, "vmm: user unmap range TLB acknowledgement failed");
         for (uint64_t i = 0; i < n; ++i) {
             if (frames[i] == ~0ull) continue;
             ++mapped;
@@ -696,16 +706,24 @@ uint64_t space_unmap_range(uint64_t* pml4, uint64_t virt, uint64_t pages, void (
 }
 
 bool space_protect(uint64_t* pml4, uint64_t virt, PageFlags flags) {
+    constexpr uint32_t permission_flags = uint32_t(PageFlags::Write) |
+        uint32_t(PageFlags::Execute) | uint32_t(PageFlags::User);
+    // Protection may change access only, never the native mapping's owner
+    // or cache provenance. Shared/cache flag conversion would break the
+    // private owner-drop contract (and could create an invalid cache alias).
+    if (!pml4 || pml4 == g_pml4 || virt >= proc::kUserEnd ||
+        (uint32_t(flags) & ~permission_flags)) return false;
     {
         sync::ScopedLock vm_guard(g_vm_lock);
         uint64_t* pte = entry_in(pml4, virt & ~(kPage - 1), 0, false);
-        // Shared pages keep the rights they were mapped with (a read-only mapping must not become writable).
-        if (!pte || !(*pte & kPresent) || !(*pte & kUser) || (*pte & kForeign)) return false;
+        // Shared pages keep their original rights; private pages retain WB
+        // cache and their real tagged mapping owner across protection changes.
+        if (!pte || !(*pte & kPresent) || !(*pte & kUser) ||
+            (*pte & (kForeign | kWriteThrough | kCacheDisable | kPat4K | kGlobal)) ||
+            !pmm::user_backing::mapped(*pte & kAddress)) return false;
         *pte = (*pte & kAddress) | leaf_flags(flags | PageFlags::User, false);
     }
-    invalidate(virt);
-    if (!smp::tlb_shootdown_range_checked(virt, 1))
-        panic("vmm: user protection TLB acknowledgement failed");
+    invalidate_user_checked(virt, 1, "vmm: user protection TLB acknowledgement failed");
     return true;
 }
 
@@ -758,12 +776,20 @@ namespace neko::user_pin {
 namespace {
 using namespace neko::vmm;
 
+// An interrupt handler may be executing over an unrelated userspace thread.
+// Its interrupted process is NOT the caller. IF-off alone is not proof of
+// IRQ context (the native test/ordinary trusted thread locks also clear IF).
+bool interrupt_context() {
+    return !smp::g_percpu_ready || exc::state()->irq_depth != 0;
+}
+
 Result copy_current(const void* consumer, Lease lease, uint64_t offset,
                     const void* buffer, uint32_t bytes, bool write) {
     // These are trusted kernel buffers, never a user VA or arbitrary PFN.
     uint64_t ptr = reinterpret_cast<uint64_t>(buffer);
     if (!buffer || ptr < 0xffff800000000000ull || !bytes || bytes > kMaxCopyBytes ||
         bytes - 1 > ~uint64_t(0) - ptr) return Result::Invalid;
+    if (interrupt_context()) return Result::Denied;
     auto* process = proc::current();
     if (!process) return Result::Denied;
     sync::ScopedLock process_guard(process->lock);
@@ -810,6 +836,7 @@ Result acquire_current(const void* consumer, uint64_t address, uint32_t pages,
         pages > kMaxLeasePages || (access != Access::Read && access != Access::ReadWrite) ||
         address >= proc::kUserEnd || uint64_t(pages) * pmm::kPageSize > proc::kUserEnd - address)
         return Result::Invalid;
+    if (interrupt_context()) return Result::Denied;
     auto* process = proc::current();
     if (!process) return Result::Denied;
     // Allocate metadata before taking the process/VMM locks, since the
@@ -858,6 +885,7 @@ Result acquire_current(const void* consumer, uint64_t address, uint32_t pages,
 }
 
 Result inspect_current(const void* consumer, Lease lease, Info& out) {
+    if (interrupt_context()) return Result::Denied;
     auto* process = proc::current();
     if (!process) return Result::Denied;
     sync::ScopedLock process_guard(process->lock);
@@ -869,6 +897,7 @@ Result inspect_current(const void* consumer, Lease lease, Info& out) {
 }
 
 Result inspect_lifetime(const void* consumer, Lease lease, Info& out) {
+    if (interrupt_context()) return Result::Denied;
     sync::ScopedLock vm_guard(g_vm_lock);
     auto* pin = find_pin(consumer, lease);
     if (!pin) return Result::Stale;
@@ -887,6 +916,7 @@ Result copy_to_current(const void* consumer, Lease lease, uint64_t offset,
 }
 
 Result release(const void* consumer, Lease& lease, ReleaseInfo* out) {
+    if (interrupt_context()) return Result::Denied;
     if (out) *out = {};
     PinRecord* record = nullptr;
     uint32_t returned = 0;

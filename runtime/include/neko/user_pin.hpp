@@ -22,7 +22,9 @@ constexpr uint32_t kMaxGlobalPages = 4096;
 constexpr uint32_t kMaxCopyBytes = 4096;
 
 // `consumer` is a stable identity of the trusted kernel client, not a user
-// pointer. Acquire uses proc::current() only, captures the exact present
+// pointer. It must outlive all of its leases; no cookie reuse/module unload
+// while leases survive. All operations require thread context (not an ISR).
+// Acquire uses proc::current() only, captures the exact present
 // private WB mappings and their access at that instant, and rolls everything
 // back on failure. Realize anonymous pages by normal user access first.
 // An unmapped VA may be reused, but the lease remains on the old backing.
