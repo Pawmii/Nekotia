@@ -1116,6 +1116,33 @@ DMA или 3D. Отдельная raw-only проверка раннего failu
 `system.c` имеет явный флаг `runtime_proved: false`, не доказательство
 выполнения полного root или позднего unwind. Аппаратный запуск не требуется.
 
+**Изолированное actual native genesis framebuffer exclusion.** Срез
+`70dfb0c`, `make test-firmware-fb-exclusion`: отдельный one-CPU Q35 TCG
+VGA std профиль на тех же проверенных Limine boot-файлах, с минимальным
+kernel ISO без модулей. BIOS и UEFI фактически завершились status **1**;
+ровно 11 упорядоченных скалярных маркеров, без refusal/panic/обычного
+selftest или driver publication. Прежние firmware facts снова измерены:
+1280×800, pitch 5120, bpp32, bytes/rounded 4096000, старые supervisor RW
+NX0 PAT5 attribute1, coverage 488/512/0 в единицах 4K; BIOS map16/BTR7,
+UEFI map33/BTR7. Эти факты заново получены, не подставлены из C1.
+
+В BIOS проверены **64058** исходных usable RAM pages, **3** PMM zones,
+**64040** managed pages, **267** страниц live table ledger; в UEFI
+соответственно **51959**, **8**, **51938**, **275**. Реальные проверки
+подтвердили отсутствие пересечения framebuffer с PMM включая metadata
+prefixes, CPU-local fence и переход на новую root/global TLB, отсутствие
+native aliases и отказ путей mapping. Сохранена геометрия, `Screen` zero,
+нет fb0/console и display relation `Unknown`; итоговый точный маркер
+`Native mapping/writer never admitted; firmware geometry retained, no scanout or owner claim`.
+Архив `build/nvidia-experiments/firmware-fb-exclusion-70dfb0c/`.
+Это отсутствие native отображения/писателя с момента создания новой
+CPU paging environment в выделенной однопроцессорной VM, не отказ
+уже живого framebuffer writer или доказательство live retirement.
+CPU-local fence и audit текущего native root не доказывают историю
+firmware, действия SMM/других producers, глобальный drain, effective
+cache type, физический scanout/восстановление, владельца GPU или DMA.
+Код эксперимента не входит в рабочую сборку, новой аппаратной вехи RTX нет.
+
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
 `build/nvidia-owned-mmio/`; код fixture присутствует только с
