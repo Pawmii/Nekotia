@@ -448,6 +448,15 @@ def main():
         "vendor_contract": "kernel-open/nvidia/os-interface.c conditional absent-controller and non-GRID/non-VGPU/non-Device-VM branches; DMA-BUF feature flag and IMEX typed service availability",
         "availability": "native cgroup, GRID/CSP/vGPU/Device-VM, DMA-BUF and IMEX services absent; no resource, account, authorization, IRQ or DMA operation completed",
         "limitation": "conditional availability ABI only; actual dmem charge/uncharge, cgroup reference lifetime and real DMA/IMEX authorization still require ownership and service implementation; staged diagnostics do not initialize OBJSYS or memacct"})
+    cache_contract = {"os_flush_cpu_cache_all", "os_flush_user_cache"}
+    retained_cache = sorted(cache_contract & set(prelink) & set(final))
+    report["conditional_native_profiles"].append({
+        "profile": "native-x86-whole-cache-unsupported",
+        "retained_export_names": retained_cache,
+        "required_profile_exports_complete": set(retained_cache) == cache_contract,
+        "vendor_contract": "kernel-open/nvidia/os-interface.c non-AARCH64 status branch returns NV_ERR_NOT_SUPPORTED",
+        "availability": "exact unsupported status, no whole-cache execution; no I/O coherence or DMA grant claimed",
+        "limitation": "nv_dma_cache_invalidate is a distinct void ABI and remains unresolved until real mapping, cache and domain ownership; not a successful no-op or a replacement with WC SFENCE"})
     report.update(schema_version=1, roots=list(ROOTS),
                   vendor_artifact=a.vendor.name, module_provider_artifacts=[p.name for p in providers],
                   raw_pre_gc_provider_artifacts=[p.name for p in a.raw_provider],

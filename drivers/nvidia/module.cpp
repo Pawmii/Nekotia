@@ -30,6 +30,7 @@
 #include "acpi_namespace_os.h"
 #include "optional_platform_os.h"
 #include "trace_os.h"
+#include "cache_os.h"
 
 using namespace neko;
 
@@ -318,6 +319,9 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
         case 0xd041:
             if (arg) return proc::kErrBadArgument;
             return neko_nv_trace_check() ? 1 : proc::kErrIo;
+        case 0xd045:
+            if (arg) return proc::kErrBadArgument;
+            return neko_nv_cache_check() ? 1 : proc::kErrIo;
         default: return proc::kErrNotSupported;
     }
 }
