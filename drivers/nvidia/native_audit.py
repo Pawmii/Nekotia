@@ -238,6 +238,10 @@ COMPILED_REPLACEMENTS = {
                        ("threadStateGlobalAlloc", "threadStateGlobalFree", "neko_nv_thread_native_idle")),
     "os_stubs.o": ("os-stubs-native.o", "os_stubs.c",
                    ("osInitGetAcpiTable", "osGetAcpiTable")),
+    "op_event_log.o": ("oplog-native.o", "op_event_log.c",
+                       ("opEventLogConstruct", "opEventLogDestruct", "opEventLogAppend",
+                        "opevtlogRegisterBind", "neko_nv_oplog_native_idle",
+                        "neko_nv_oplog_native_empty", "neko_nv_oplog_native_object_size")),
     "rs_server.o": ("rs-server-native.o", "rs_server.c",
                     ("serverConstruct", "serverDestruct", "serverAllocClient", "serverFreeResourceTree",
                      "neko_nv_server_storage_cold", "neko_nv_server_storage_empty",
@@ -342,6 +346,38 @@ def gpu_lock_provenance(manifest, source_dir, raw_by_name):
             not all(nm(helper).get(n) == "T" for n in ("neko_nv_gpu_lock_boot_check", "neko_nv_gpu_lock_boot_clean",
                                                        "neko_nv_gpu_lock_alloc_fault"))):
         raise RuntimeError("unverified exact native global GPU-lock fixture/derivative")
+    return {obj.name: row}
+
+
+# Actual pinned singleton empty-storage derivative, not event delivery.
+OPLOG_BOOT_SOURCE = "src/kernel/diagnostics/op_event_log.c"
+OPLOG_BOOT_SHA = "e7f1d04005b56a6e0b206e036b1e36315c86eaa50c4d7b99edf425514b5b5aa0"
+
+
+def oplog_boot_provenance(manifest, source_dir, raw_by_name):
+    obj = raw_by_name.get("oplog-native.o")
+    helper = raw_by_name.get("oplog_boot.o")
+    if not obj and not helper:
+        if manifest:
+            raise RuntimeError("operational-event-log manifest without derivative providers")
+        return {}
+    if not obj or not helper or not manifest:
+        raise RuntimeError("actual operational-event-log derivative, fixture and provenance required")
+    data = json.loads(manifest.read_text())
+    rows = data.get("units", [])
+    if data.get("vendor_version") != "620.73.04" or data.get("generator_sha256") != hashlib.sha256(
+            (source_dir / "oplog_boot_patch.py").read_bytes()).hexdigest() or len(rows) != 1:
+        raise RuntimeError("unverified operational-event-log generator provenance")
+    row = rows[0]
+    if (manifest.resolve().parent.parent != obj.resolve().parent or
+            helper.resolve().parent != obj.resolve().parent or
+            row.get("generated") != "op_event_log.c" or row.get("original") != OPLOG_BOOT_SOURCE or
+            row.get("original_sha256") != OPLOG_BOOT_SHA or row.get("generated_sha256") != hashlib.sha256(
+                (manifest.parent / "op_event_log.c").read_bytes()).hexdigest() or not row.get("changes") or
+            not source_identity(helper, "oplog_boot.c") or
+            not all(nm(helper).get(n) == "T" for n in ("neko_nv_oplog_boot_check",
+                "neko_nv_oplog_boot_clean", "neko_nv_oplog_alloc_fault"))):
+        raise RuntimeError("unverified exact native operational-event-log fixture/derivative")
     return {obj.name: row}
 
 
@@ -646,7 +682,7 @@ def annotate_raw_link(raw_link, kernel):
 
 def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=None,
                gpu_lock_manifest=None, rmapi_cache_manifest=None, rmapi_lock_manifest=None,
-               osinit_registry_manifest=None, server_boot_manifest=None):
+               osinit_registry_manifest=None, server_boot_manifest=None, oplog_boot_manifest=None):
     raw_by_name = {p.name: p for p in raw}
     raw_names = set(raw_by_name)
     provenance = native_init_provenance(native_init_manifest, source_dir, raw_by_name)
@@ -655,6 +691,14 @@ def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=No
     provenance.update(rmapi_lock_provenance(rmapi_lock_manifest, source_dir, raw_by_name))
     provenance.update(osinit_registry_provenance(osinit_registry_manifest, source_dir, raw_by_name))
     provenance.update(server_boot_provenance(server_boot_manifest, source_dir, raw_by_name))
+    provenance.update(oplog_boot_provenance(oplog_boot_manifest, source_dir, raw_by_name))
+    if "oplog-native.o" in raw_names:
+        originals = [p for p in vendor_units if p.name == "op_event_log.o"]
+        if (len(originals) != 1 or not source_identity(originals[0], "op_event_log.c") or
+                not all(nm(originals[0]).get(n) == "T" for n in
+                        ("opEventLogConstruct", "opEventLogDestruct", "opEventLogAppend", "opevtlogRegisterBind")) or
+                "neko_nv_oplog_native_idle" in nm(originals[0])):
+            raise RuntimeError("expected exactly one actual original operational-event-log unit")
     if "rs-server-native.o" in raw_names:
         for name, source, exports, private in (
             ("rs_server.o", "rs_server.c", ("serverConstruct", "serverDestruct", "serverAllocClient",
@@ -848,6 +892,7 @@ def main():
     ap.add_argument("--rmapi-lock-manifest", type=Path)
     ap.add_argument("--osinit-registry-manifest", type=Path)
     ap.add_argument("--server-boot-manifest", type=Path)
+    ap.add_argument("--oplog-boot-manifest", type=Path)
     ap.add_argument("providers", type=Path, nargs="*")
     a = ap.parse_args()
     if a.self_test:
@@ -955,6 +1000,25 @@ def main():
              "_ZN4neko8user_pin7releaseEPKvRNS0_5LeaseEPNS0_11ReleaseInfoE")},
         "exact_vendor_cpu_pin_provider_raw_only": ("user_pages_os.o" in {p.name for p in raw_only}),
         "limitation": "actual native private realized user-page ownership and retained CPU-only backing lease; signed no-GPU integration diagnostic uses private aliases, exact vendor pin/unpin raw only, no NVIDIA RM registration/import authorization, DMA mapping, foreign process or arbitrary physical address"})
+    if any(p.name == "oplog-native.o" for p in a.raw_provider):
+        oplog_roots = {"opEventLogConstruct", "opEventLogDestruct",
+                       "neko_nv_oplog_native_idle", "neko_nv_oplog_native_empty",
+                       "neko_nv_oplog_native_object_size", "neko_nv_oplog_boot_check",
+                       "neko_nv_oplog_boot_clean"}
+        retained = sorted(oplog_roots & set(prelink) & set(final))
+        if set(retained) != oplog_roots:
+            raise RuntimeError("actual signed empty operational-event-log lifecycle incomplete")
+        event_operations = {"opEventLogAppend", "opevtlogAppendCperBytes", "opevtlogAppendEventGroup",
+                            "opevtlogClearSimulated", "opevtlogDetachBindsForEventBuffer",
+                            "opevtlogFindNextCper", "opevtlogGetRenderScratch", "opevtlogRegisterBind",
+                            "opevtlogTrySetKeepNewest", "opevtlogUnregisterBind"}
+        if event_operations & (set(prelink) | set(final)):
+            raise RuntimeError("actual event publication/bind/render retained in signed probe")
+        report["native_foundations"].append({
+            "facility": "pinned-empty-operational-event-log-singleton-storage",
+            "retained_private_lifecycle_symbols": retained,
+            "raw_replacement_source": OPLOG_BOOT_SOURCE,
+            "limitation": "actual original empty constructor/destructor, allocation refusal/rollback and cold restart; no event creation, binding, notifications, clients or OBJSYS"})
     if any(p.name == "rs-server-native.o" for p in a.raw_provider):
         server_roots = {"serverConstruct", "serverInitGlobalSharePolicies",
                         "neko_nv_server_storage_cold", "neko_nv_server_storage_empty",
@@ -1059,7 +1123,7 @@ def main():
         raw_inputs, replacements, raw_aliases, release_only = select_raw(
             vendor_units, a.raw_provider + raw_only, providers, a.source_dir, a.native_init_manifest,
             a.gpu_lock_manifest, a.rmapi_cache_manifest, a.rmapi_lock_manifest,
-            a.osinit_registry_manifest, a.server_boot_manifest)
+            a.osinit_registry_manifest, a.server_boot_manifest, a.oplog_boot_manifest)
         report["raw_combined_link"] = link_attempt(a.ld, a.out, raw_inputs, "raw-combined")
         report["raw_combined_link"]["vendor_unit_count"] = len(vendor_units)
         report["raw_combined_link"]["input_object_count"] = len(raw_inputs)
