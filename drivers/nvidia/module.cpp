@@ -7,6 +7,8 @@
 #include "pci.h"
 #include "irq.h"
 #include "gsp_stage.h"
+#include "mmio.h"
+#include "bindata.h"
 
 using namespace neko;
 
@@ -54,8 +56,18 @@ void probe(Adapter& adapter, const pci::Device& d) {
         term::write(" (PCI only)\n");
         return;
     }
-    auto* regs = static_cast<volatile uint32_t*>(vmm::map_mmio(d.bar_address[0], pmm::kPageSize));
-    if (!regs || !neko_nv_chip(regs[offset / sizeof(uint32_t)], &adapter.chip)) {
+    const void* mapped = neko_nv_mmio_probe_map(d.bar_address[0], pmm::kPageSize);
+    if (!mapped) {
+        term::write(" (BAR0 mapping unavailable)\n");
+        return;
+    }
+    auto* regs = static_cast<const volatile uint32_t*>(mapped);
+    const uint32_t boot = regs[offset / sizeof(uint32_t)];
+    if (!neko_nv_mmio_probe_unmap(mapped, pmm::kPageSize)) {
+        term::write(" (BAR0 unmap failed)\n");
+        return;
+    }
+    if (!neko_nv_chip(boot, &adapter.chip)) {
         term::write(" (unrecognized BOOT42)\n");
         return;
     }
@@ -121,6 +133,11 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
         }
         case 0xd027: return neko_nv_firmware_boot();
         case 0xd028: return neko_nv_user_copy_check(reinterpret_cast<void*>(arg)) ? 1 : proc::kErrBadAddress;
+        case 0xd029: return neko_nv_mmio_check() ? 1 : proc::kErrIo;
+        case 0xd02a: {
+            int result = neko_nv_bindata_stage_check();
+            return result < 0 ? proc::kErrIo : result;
+        }
         default: return proc::kErrNotSupported;
     }
 }

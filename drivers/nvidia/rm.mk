@@ -16,11 +16,12 @@ $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/pages.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/gsp.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/rm_start.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/pci.c))
+$(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/mmio.c))
 # coreInitializeRm -> sysConstruct -> threadStateGlobalAlloc. Retain only this
 # real prerequisite, not unresolved GPU/OBJSYS or full RM startup entry points.
 RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread_state.o tls.o map.o os_init.o system.o)
 PORT_OBJS := $(call BUILD_OBJECT_LIST,$(filter src/libraries/nvport/%.c,$(SRCS)))
-$(OUTPUTDIR)/neko-runtime.o: $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/gsp.o $(OUTPUTDIR)/nvassert.o $(OUTPUTDIR)/nvstatus.o $(OUTPUTDIR)/osapi.o $(OUTPUTDIR)/pci.o $(RM_THREAD_OBJS) $(PORT_OBJS) $(NEKO_NV)/rm.mk
+$(OUTPUTDIR)/neko-runtime.o: $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/gsp.o $(OUTPUTDIR)/nvassert.o $(OUTPUTDIR)/nvstatus.o $(OUTPUTDIR)/osapi.o $(OUTPUTDIR)/pci.o $(OUTPUTDIR)/mmio.o $(RM_THREAD_OBJS) $(PORT_OBJS) $(NEKO_NV)/rm.mk
 	$(LD) -r --gc-sections -u neko_nv_port_start -u neko_nv_port_stop -u neko_nv_port_check \
 		-u neko_nv_gsp_image_size -u nv_get_ctl_state -u neko_nv_pages_check -u nv_alloc_pages -u nv_free_pages \
 		-u nv_dma_map_alloc -u nv_dma_unmap_alloc -u nv_alloc_kernel_mapping -u nv_free_kernel_mapping \
@@ -33,5 +34,7 @@ $(OUTPUTDIR)/neko-runtime.o: $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDI
 		-u os_cond_acquire_rwlock_read -u os_cond_acquire_rwlock_write -u os_release_rwlock_read -u os_release_rwlock_write \
 		-u os_get_cpu_count -u os_get_cpu_number -u os_get_cpu_frequency -u os_is_efi_enabled \
 		-u os_memcpy_from_user -u os_memcpy_to_user -u neko_nv_user_copy_check \
-		-u neko_nv_gsp_stage -u neko_nv_gsp_stage_release -u neko_nv_gsp_stage_check -o $@ $(filter %.o,$^)
+		-u neko_nv_mmio_check_abi -u os_map_kernel_space -u os_unmap_kernel_space \
+		-u neko_nv_gsp_stage -u neko_nv_gsp_stage_release -u neko_nv_gsp_stage_check \
+		-u neko_nv_bindata_stage -u neko_nv_bindata_stage_release -u neko_nv_bindata_stage_size -u neko_nv_bindata_stage_check -o $@ $(filter %.o,$^)
 	llvm-objcopy --strip-unneeded $@
