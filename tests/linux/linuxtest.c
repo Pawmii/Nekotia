@@ -1184,6 +1184,201 @@ done:
     check(ok,"AF_UNIX accept protected output rolls back and later ordinary accept succeeds");
 }
 
+// Only genuine, process-owned eventfds/pipes below. Membership is keyed
+// by the registered numeric fd plus its open File description; neither
+// a duplicated live alias nor numeric-slot reuse is a new identity match.
+static int epoll_has_exact(int ep,uint64_t a,uint64_t b,unsigned count) {
+    struct epoll_event ready[4];
+    int n=epoll_wait(ep,ready,4,0);
+    if (n!=(int)count) return 0;
+    unsigned seen=0;
+    for (int i=0;i<n;++i) {
+        if (!(ready[i].events&EPOLLIN)) return 0;
+        if (ready[i].data.u64==a) { if (seen&1) return 0;seen|=1; }
+        else if (count==2 && ready[i].data.u64==b) { if (seen&2) return 0;seen|=2; }
+        else return 0;
+    }
+    return seen==(count==2?3u:count==1?1u:0u);
+}
+
+static int eventfd_value(int fd,uint64_t wanted) {
+    uint64_t got=0;
+    return read(fd,&got,sizeof(got))==(ssize_t)sizeof(got) && got==wanted;
+}
+
+static void epoll_file_identity(void) {
+    int ep=-1,ep_alias=-1,original=-1,alias=-1,replacement=-1,other=-1,regular=-1;
+    int pipefd[2]={-1,-1},ok=0;
+    char path[]="/tmp/neko-epoll-file-XXXXXX";
+    const char *stage="setup";
+    uint64_t one=1;
+    void (*previous)(int)=signal(SIGPIPE,SIG_IGN);
+    struct epoll_event ev={.events=EPOLLIN,.data.u64=11},out;
+    struct pollfd peek={.events=POLLIN};
+#define EP_REQUIRE(test,where) do { stage=(where); if (!(test)) goto done; } while (0)
+    EP_REQUIRE(previous!=SIG_ERR,"own SIGPIPE handling");
+    EP_REQUIRE((ep=epoll_create1(EPOLL_CLOEXEC))>=0 &&
+               (original=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK))>=0 &&
+               (alias=dup(original))>=0,"create actual ordinary epoll and target aliases");
+    EP_REQUIRE(epoll_ctl(ep,EPOLL_CTL_ADD,original,&ev)==0 &&
+               epoll_ctl(ep,EPOLL_CTL_ADD,original,&ev)==-1 && errno==EEXIST,"same numeric and File duplicate add");
+    ev.data.u64=12;
+    EP_REQUIRE(epoll_ctl(ep,EPOLL_CTL_ADD,alias,&ev)==0,"distinct numeric alias of same File");
+    EP_REQUIRE(write(alias,&one,sizeof(one))==(ssize_t)sizeof(one),"signal original actual eventfd");
+    peek.fd=ep;
+    EP_REQUIRE(poll(&peek,1,0)==1 && (peek.revents&POLLIN) &&
+               epoll_has_exact(ep,11,12,2) && eventfd_value(alias,1),"real epoll File poll readiness, both alias keys");
+    peek.revents=0;
+    EP_REQUIRE(poll(&peek,1,0)==0 && epoll_has_exact(ep,0,0,0),"drain watched event");
+
+    int old_number=original;
+    EP_REQUIRE(close(original)==0,"close original numeric slot; alias still live");original=-1;
+    replacement=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
+    EP_REQUIRE(replacement==old_number,"reuse same slot with our distinct new eventfd");
+    ev.data.u64=21;
+    EP_REQUIRE(epoll_ctl(ep,EPOLL_CTL_MOD,replacement,&ev)==-1 && errno==ENOENT &&
+               epoll_ctl(ep,EPOLL_CTL_DEL,replacement,NULL)==-1 && errno==ENOENT,
+               "different File cannot modify or delete old watch");
+    EP_REQUIRE(epoll_ctl(ep,EPOLL_CTL_ADD,replacement,&ev)==0,"separate new File at same numeric key");
+    EP_REQUIRE(write(alias,&one,sizeof(one))==(ssize_t)sizeof(one) &&
+               epoll_has_exact(ep,11,12,2) && eventfd_value(alias,1),"held alias keeps original membership alive");
+    EP_REQUIRE(write(replacement,&one,sizeof(one))==(ssize_t)sizeof(one) &&
+               epoll_has_exact(ep,21,0,1) && eventfd_value(replacement,1),"separate replacement readiness");
+    EP_REQUIRE(epoll_ctl(ep,EPOLL_CTL_DEL,alias,NULL)==0 &&
+               epoll_ctl(ep,EPOLL_CTL_DEL,alias,NULL)==-1 && errno==ENOENT,"delete only exact alias watch");
+    EP_REQUIRE(write(alias,&one,sizeof(one))==(ssize_t)sizeof(one) &&
+               epoll_has_exact(ep,11,0,1),"old numeric registration still reports actual old File");
+    // Close the *last* live File alias while ready. The registration
+    // disappears automatically, rather than retaining it or reporting
+    // readiness of the numeric replacement.
+    EP_REQUIRE(close(alias)==0,"final alias close");alias=-1;
+    EP_REQUIRE(epoll_has_exact(ep,0,0,0),"last actual File close retired old watch");
+    EP_REQUIRE(write(replacement,&one,sizeof(one))==(ssize_t)sizeof(one) &&
+               epoll_has_exact(ep,21,0,1) && eventfd_value(replacement,1),"replacement still independently watched");
+
+    ev.events=EPOLLIN|EPOLLONESHOT;ev.data.u64=31;
+    EP_REQUIRE(epoll_ctl(ep,EPOLL_CTL_MOD,replacement,&ev)==0 &&
+               write(replacement,&one,sizeof(one))==(ssize_t)sizeof(one) &&
+               epoll_has_exact(ep,31,0,1),"oneshot readiness");
+    peek.revents=0;
+    EP_REQUIRE(epoll_has_exact(ep,0,0,0) && poll(&peek,1,0)==0,"oneshot disarms without draining target");
+    ev.data.u64=32;
+    EP_REQUIRE(epoll_ctl(ep,EPOLL_CTL_MOD,replacement,&ev)==0 &&
+               epoll_has_exact(ep,32,0,1) && eventfd_value(replacement,1),"MOD rearm with fresh user data");
+
+    ev.events=EPOLLIN;ev.data.u64=41;
+    EP_REQUIRE(epoll_ctl(ep,EPOLL_CTL_MOD,replacement,&ev)==0 && (ep_alias=dup(ep))>=0,"actual epoll duplicate");
+    EP_REQUIRE(epoll_ctl(ep,EPOLL_CTL_ADD,ep_alias,&ev)==-1 && errno==EINVAL,"self watch through alias refused");
+    EP_REQUIRE((other=epoll_create1(EPOLL_CLOEXEC))>=0 &&
+               epoll_ctl(ep,EPOLL_CTL_ADD,other,&ev)==-1 && errno==EPERM,"nested epoll unsupported");
+    EP_REQUIRE((regular=mkstemp(path))>=0 &&
+               epoll_ctl(ep,EPOLL_CTL_ADD,regular,&ev)==-1 && errno==EPERM,"nonpollable own regular File refused");
+    EP_REQUIRE(epoll_wait(ep,&out,0,0)==-1 && errno==EINVAL,"invalid maxevents");
+    EP_REQUIRE(close(ep)==0,"retain duplicated epoll File");ep=-1;
+    // A real child inherits the still-live epoll File and target. It
+    // observes genuine readiness through the same registration; no
+    // unrelated or fabricated event data.
+    pid_t child=fork();
+    EP_REQUIRE(child>=0,"fork inherited own epoll");
+    if (!child) {
+        int child_ok=write(replacement,&one,sizeof(one))==(ssize_t)sizeof(one) &&
+                     epoll_has_exact(ep_alias,41,0,1);
+        _exit(child_ok?0:81);
+    }
+    EP_REQUIRE(wait_fixture(child,0) && epoll_has_exact(ep_alias,41,0,1) &&
+               eventfd_value(replacement,1),"fork inherited actual shared watch");
+    EP_REQUIRE(close(ep_alias)==0,"last epoll close");ep_alias=-1;
+    EP_REQUIRE(write(replacement,&one,sizeof(one))==(ssize_t)sizeof(one) &&
+               eventfd_value(replacement,1),"watched target remains usable after epoll close");
+
+    // A watched read endpoint must actually close when its only live fd
+    // closes. The remaining ordinary writer then sees EPIPE, proving that
+    // readiness membership does not retain the read File indefinitely.
+    ev.data.u64=51;
+    EP_REQUIRE(pipe2(pipefd,O_CLOEXEC|O_NONBLOCK)==0 &&
+               epoll_ctl(other,EPOLL_CTL_ADD,pipefd[0],&ev)==0,"watch sole own pipe reader");
+    EP_REQUIRE(close(pipefd[0])==0,"close last reader");pipefd[0]=-1;
+    EP_REQUIRE(write(pipefd[1],"x",1)==-1 && errno==EPIPE &&
+               epoll_has_exact(other,0,0,0),"last-close retirement: no strong watcher leak/false readiness");
+    ok=1;
+done:
+    if (!ok) printf("  epoll own File lifecycle: %s (errno %d)\n",stage,errno);
+    if (ep>=0) close(ep);
+    if (ep_alias>=0) close(ep_alias);
+    if (original>=0) close(original);
+    if (alias>=0) close(alias);
+    if (replacement>=0) close(replacement);
+    if (other>=0) close(other);
+    if (regular>=0) { close(regular);unlink(path); }
+    if (pipefd[0]>=0) close(pipefd[0]);
+    if (pipefd[1]>=0) close(pipefd[1]);
+    if (previous!=SIG_ERR) signal(SIGPIPE,previous);
+#undef EP_REQUIRE
+    check(ok,"epoll own File identity, alias/reuse, fork, oneshot, real readiness and last-close lifetime");
+}
+
+struct empty_epoll_waiter { int ep,ret,error; uint64_t tag; uint32_t events; atomic_uint started; };
+static void *empty_epoll_wait(void *arg) {
+    struct empty_epoll_waiter *w=arg;
+    struct epoll_event out={0};
+    atomic_store_explicit(&w->started,1,memory_order_release);
+    w->ret=epoll_wait(w->ep,&out,1,3000);
+    w->error=w->ret<0?errno:0;
+    w->tag=out.data.u64;w->events=out.events;
+    return NULL;
+}
+
+static void epoll_live_wait(void) {
+    int ep=epoll_create1(EPOLL_CLOEXEC),target=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK);
+    if (ep<0 || target<0) { check(0,"epoll empty waiter fixture");goto done; }
+    struct empty_epoll_waiter w={.ep=ep,.started=0};
+    pthread_t worker;
+    if (pthread_create(&worker,NULL,empty_epoll_wait,&w)) { check(0,"start epoll waiter");goto done; }
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME,&deadline);deadline.tv_sec+=5;
+    int ok=1;
+    while (!atomic_load_explicit(&w.started,memory_order_acquire)) {
+        struct timespec now;clock_gettime(CLOCK_REALTIME,&now);
+        if (now.tv_sec>=deadline.tv_sec) { ok=0;break; }
+        sched_yield();
+    }
+    // Give the real empty wait a scheduling opportunity before ADD and
+    // signaling, without requiring a particular CPU migration/interleave.
+    usleep(20000);
+    struct epoll_event ev={.events=EPOLLIN,.data.u64=61},out={0};
+    uint64_t one=1;
+    ok=ok && epoll_ctl(ep,EPOLL_CTL_ADD,target,&ev)==0 &&
+       write(target,&one,sizeof(one))==(ssize_t)sizeof(one);
+    int joined=pthread_timedjoin_np(worker,NULL,&deadline);
+    if (joined) { printf("  FAIL epoll waiter join %d\n",joined);fflush(stdout);_Exit(1); }
+    ok=ok && w.ret==1 && w.tag==61 && (w.events&EPOLLIN) && eventfd_value(target,1);
+    check(ok,"empty epoll wait wakes on actual ADD and eventfd notification");
+    if (!ok) printf("  epoll waiter returned %d (errno %d)\n",w.ret,w.error);
+    check(epoll_ctl(ep,EPOLL_CTL_DEL,target,NULL)==0,"remove actual wake fixture");
+    struct timespec before,after;
+    clock_gettime(CLOCK_MONOTONIC,&before);
+    int result=epoll_wait(ep,&out,1,50);
+    clock_gettime(CLOCK_MONOTONIC,&after);
+    long elapsed=(after.tv_sec-before.tv_sec)*1000+(after.tv_nsec-before.tv_nsec)/1000000;
+    check(result==0 && elapsed>=45 && elapsed<1000,"empty epoll finite timeout without false readiness");
+
+    struct sigaction action={0},prior;
+    action.sa_handler=on_usr1;sigemptyset(&action.sa_mask);
+    int installed=sigaction(SIGUSR1,&action,&prior)==0;
+    if (!installed) { check(0,"epoll interrupt signal fixture");goto done; }
+    got_signal=0;
+    struct interrupter it={.fd=-1,.write_after=0};
+    if (!pthread_create(&worker,NULL,interrupt_later,&it)) {
+        errno=0;result=epoll_wait(ep,&out,1,1000);
+        int saved=errno;pthread_join(worker,NULL);
+        check(result==-1 && saved==EINTR && got_signal==SIGUSR1,"empty epoll wait interrupted by own signal");
+    } else check(0,"start epoll interrupt helper");
+    sigaction(SIGUSR1,&prior,NULL);
+done:
+    if (ep>=0) close(ep);
+    if (target>=0) close(target);
+}
+
 static void processes(void) {
     int global = 5;
     pid_t pid = fork();
@@ -1277,6 +1472,10 @@ int main(int argc, char** argv) {
     owned_accept_transaction();
     if (failed==ordinary_before) puts("linuxtest: ordinary pair/SCM/accept output rollback and actual successful transfer verified");
     event_objects();
+    int epoll_before=failed;
+    epoll_file_identity();
+    epoll_live_wait();
+    if (failed==epoll_before) puts("linuxtest: native epoll own File identity, weak last-close, fork, oneshot and real wait notifications verified");
     shared_map_rejections();
     shared_map_inheritance();
     shared_map_exit();
