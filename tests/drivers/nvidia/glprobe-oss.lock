@@ -1,0 +1,7 @@
+# Debian bookworm 12.15 signed Packages.xz; loader/runtime glibc2.36 compatible.
+libegl-dev 1.6.0-1 0ec9bffb024527dfb61eaeae44966e2b5b3114b3dc315b4117b0df95b1c96ef8 pool/main/libg/libglvnd/libegl-dev_1.6.0-1_amd64.deb
+libegl1 1.6.0-1 fe4d8b39f6e6fe1a32ab1efd85893553eaa9cf3866aa668ccf355f585b37d523 pool/main/libg/libglvnd/libegl1_1.6.0-1_amd64.deb
+libgl-dev 1.6.0-1 ebc12df48ae53924e114d9358ef3da4306d7ef8f7179300af52f1faef8b5db3e pool/main/libg/libglvnd/libgl-dev_1.6.0-1_amd64.deb
+libglvnd0 1.6.0-1 b6da5b153dd62d8b5e5fbe25242db1fc05c068707c365db49abda8c2427c75f8 pool/main/libg/libglvnd/libglvnd0_1.6.0-1_amd64.deb
+libopengl-dev 1.6.0-1 43d5cd7de2f591e27f95996f8484767f46b0bbc1b8a0ac58cc64987b99fb9369 pool/main/libg/libglvnd/libopengl-dev_1.6.0-1_amd64.deb
+libopengl0 1.6.0-1 dc71cb5aaddeb8b09b3d63b8426fd651d8c79ad55b23dbe640c1abbc94c85013 pool/main/libg/libglvnd/libopengl0_1.6.0-1_amd64.deb

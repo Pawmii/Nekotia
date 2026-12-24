@@ -270,6 +270,34 @@ nvidia-private-overlay:
 $(BUILD)/initrd.tar: nvidia-private-overlay
 endif
 
+# Separate user-owned EGL/Vulkan stack. Existing Vulkan image and pins remain untouched.
+.PHONY: nvidia-gl-userspace
+nvidia-gl-userspace:
+	@test -d build/nvidia-gl-userspace-input/root && test -f build/nvidia-gl-userspace-trust.json || { echo "Provide authorized EGL/Vulkan files and independent build/nvidia-gl-userspace-trust.json" >&2; exit 1; }
+	umask 077; $(MAKE) NVIDIA=1 BUILD=build/nvidia-gl-userspace NV_PRIVATE_GL_STACK=1 build/nvidia-gl-userspace/drivers/nvidia.sys iso
+
+ifeq ($(NV_PRIVATE_GL_STACK),1)
+ifneq ($(NVIDIA):$(BUILD),1:build/nvidia-gl-userspace)
+$(error NV_PRIVATE_GL_STACK requires the isolated nvidia-gl-userspace build)
+endif
+ifneq ($(filter 1,$(NV_PRIVATE_STACK) $(NV_DMAR_SMOKE) $(NV_HEADLESS_SMOKE) $(NV_LOADER_SMOKE)),)
+$(error NV_PRIVATE_GL_STACK cannot combine with another special boot profile)
+endif
+ifneq ($(strip $(NV_FW_REJECTION)),)
+$(error NV_PRIVATE_GL_STACK cannot include rejection firmware fixtures)
+endif
+ifeq ($(filter iso,$(MAKECMDGOALS)),)
+$(error NV_PRIVATE_GL_STACK is for the ordinary private ISO only)
+endif
+ifneq ($(filter-out iso $(BUILD)/drivers/nvidia.sys,$(MAKECMDGOALS)),)
+$(error NV_PRIVATE_GL_STACK cannot build a test ISO or unrelated target)
+endif
+.PHONY: nvidia-private-gl-overlay
+nvidia-private-gl-overlay:
+	python3 -I scripts/nvidia-userspace.py --with-gl
+$(BUILD)/initrd.tar: nvidia-private-gl-overlay
+endif
+
 # Real, unmodified open glibc/loader; no vendor ICD. Independent of all regular ISO targets.
 .PHONY: test-vulkan-loader test-nvidia-intel-iommu
 test-vulkan-loader:
@@ -399,6 +427,7 @@ $(BUILD)/initrd.tar: $(DRIVER_FILES) $(DRIVER_LICENSES) $(NV_FIRMWARE) $(USER_BI
 	$(if $(filter 1,$(NV_HEADLESS_SMOKE)),mkdir -p $(BUILD)/initrd_root/etc && printf 'Headless PCI fixture only\n' > $(BUILD)/initrd_root/etc/nvidia-headless-reservation-test)
 	tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf $@ -C $(BUILD)/initrd_root .
 	$(if $(filter 1,$(NV_PRIVATE_STACK)),tar --concatenate --file=$@ build/nvidia-userspace-overlay.tar)
+	$(if $(filter 1,$(NV_PRIVATE_GL_STACK)),tar --concatenate --file=$@ build/nvidia-gl-userspace-overlay.tar)
 	$(if $(filter 1,$(NV_LOADER_SMOKE)),tar --concatenate --file=$@ build/vkprobe-oss/guest-overlay.tar)
 	@echo "initrd: $@ ($$(du -h $@ | cut -f1), $$(tar -tf $@ | wc -l) entries)"
 

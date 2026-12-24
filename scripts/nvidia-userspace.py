@@ -21,6 +21,13 @@ STAGE = Path("build/nvidia-userspace-input/root")
 TRUST = Path("build/nvidia-userspace-trust.json")
 OVERLAY = "nvidia-userspace-overlay.tar"
 PROBE = "/bin/vkprobe"
+GL_STAGE = Path("build/nvidia-gl-userspace-input/root")
+GL_TRUST = Path("build/nvidia-gl-userspace-trust.json")
+GL_OVERLAY = "nvidia-gl-userspace-overlay.tar"
+GL_PROBE = "/bin/glprobe"
+EGL_JSON = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
+GL_DSOS = ("libEGL.so.1", "libOpenGL.so.0", "libGLdispatch.so.0",
+           "libEGL_nvidia.so.0", "libnvidia-eglcore.so."+RELEASE)
 INTERP = "/lib64/ld-linux-x86-64.so.2"
 LOADER = "/lib64/libvulkan.so.1"
 LIBC = "/lib64/libc.so.6"
@@ -52,7 +59,7 @@ def libdir(raw):
     require(directory in ("/lib64", "/usr/lib", "/lib/x86_64-linux-gnu"), "unsupported guest library directory")
     return directory
 
-def inventory(raw):
+def inventory(raw, with_gl=False):
     manifest = json_object(raw)
     directory = libdir(raw)
     require(set(manifest) in ({"driver_version", "sha256"}, {"driver_version", "sha256", "library_directory"}) and manifest["driver_version"] == RELEASE,
@@ -60,13 +67,16 @@ def inventory(raw):
     files = manifest["sha256"]
     require(isinstance(files, dict) and 6 <= len(files) <= 128, "expected 6..128 manifest entries")
     for name, pin in files.items():
-        require(isinstance(name, str) and (name in (PROBE, ICD, INTERP, NOTICE) or NOTICES.fullmatch(name) or
+        require(isinstance(name, str) and (name in (PROBE, ICD, INTERP, NOTICE) or (with_gl and name in (GL_PROBE, EGL_JSON)) or NOTICES.fullmatch(name) or
                 name.startswith(directory + "/") and LIBNAME.fullmatch(name[len(directory)+1:]) and
                 len(name[len(directory)+1:]) <= 63 and name.split("/")[-1] != INTERP.split("/")[-1]),
                 f"path outside the staging profile: {name!r}")
         require(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin), f"invalid SHA-256: {name}")
     for path in (PROBE, INTERP, directory+"/libvulkan.so.1", directory+"/libc.so.6", ICD, NOTICE):
         require(path in files, f"missing required path: {path}")
+    if with_gl:
+        for path in (GL_PROBE, EGL_JSON, *(directory+"/"+dso for dso in GL_DSOS)):
+            require(path in files, f"missing required EGL path: {path}")
     return files
 
 def open_dir(parent, name):
@@ -164,32 +174,77 @@ def icd_target(raw, directory="/lib64"):
     require(isinstance(path, str) and path in (NAMES | {directory + "/" + x for x in NAMES}), "unexpected ICD library_path")
     return directory + "/" + path.split("/")[-1]
 
+def egl_target(raw, directory):
+    doc = json_object(raw)
+    require(set(doc)=={"file_format_version","ICD"} and doc["file_format_version"]=="1.0.0" and
+            doc["ICD"]=={"library_path":"libEGL_nvidia.so.0"}, "unexpected EGL vendor manifest")
+    return directory+"/libEGL_nvidia.so.0"
+
+def gnu_versions(data, name):
+    definitions, required = set(), {}
+    mode, library = "", None
+    for line in readelf(data, ["--version-info"]).splitlines():
+        if line.startswith("Version "):
+            mode = "def" if "definition section" in line else "need" if "needs section" in line else ""
+            library = None
+        if mode == "def":
+            m = re.search(r"Name: (\S+)", line)
+            if m: definitions.add(m[1])
+        elif mode == "need":
+            m = re.search(r"File: (\S+)", line)
+            if m:
+                library = m[1]
+                require(LIBNAME.fullmatch(library), f"{name}: unsafe GNU version provider")
+                required.setdefault(library,set())
+            m = re.search(r"Name: (\S+)", line)
+            if m:
+                require(library is not None, f"{name}: malformed GNU version requirement")
+                required[library].add(m[1])
+    require(all(required.values()), f"{name}: empty GNU version requirement")
+    return definitions, required
+
+def check_versions(records, directory):
+    for path, (_, deps) in records.items():
+        for lib, labels in deps.items():
+            target = provider(lib,directory)
+            require(target in records and labels <= records[target][0],
+                    f"{path}: unresolved GNU version requirement from {lib}")
+
 def add_file(tar, path, data):
     info = tarfile.TarInfo("." + path)
     info.size = len(data)
-    info.mode = 0o444 if path in (ICD, NOTICE) or NOTICES.fullmatch(path) else 0o555
+    info.mode = 0o444 if path in (ICD, EGL_JSON, NOTICE) or NOTICES.fullmatch(path) else 0o555
     tar.addfile(info, io.BytesIO(data))
 
-def pack(raw_manifest, root, out):
-    pins = inventory(raw_manifest)
+def pack(raw_manifest, root, out, with_gl=False):
+    pins = inventory(raw_manifest,with_gl)
     directory = libdir(raw_manifest)
     loader, libc = directory+"/libvulkan.so.1", directory+"/libc.so.6"
     require(set(tree(root)) == set(pins), "staged files differ from the trusted SHA-256 inventory")
-    records, target = {}, None
+    records, target, egl, version_info = {}, None, None, {}
     with tarfile.open(fileobj=out, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for path, pin in sorted(pins.items()):
-            data = read_regular(root, path[1:], 65536 if path == ICD else 1048576 if path == NOTICE or NOTICES.fullmatch(path) else MAX_BLOB)
+            data = read_regular(root, path[1:], 65536 if path in (ICD,EGL_JSON) else 1048576 if path == NOTICE or NOTICES.fullmatch(path) else MAX_BLOB)
             require(hashlib.sha256(data).hexdigest() == pin, f"SHA-256 mismatch: {path}")
             if path == ICD:
                 target = icd_target(data, directory)
+            elif path == EGL_JSON:
+                egl = egl_target(data,directory)
             elif path == NOTICE or NOTICES.fullmatch(path):
                 require(data.strip() and b"\0" not in data, f"empty or binary license: {path}")
             else:
-                elf = inspect_elf(data, path, path in (loader, libc) or path.split("/")[-1] in NAMES)
+                exported = path in (loader, libc) or path.split("/")[-1] in NAMES or (
+                    with_gl and path.split("/")[-1] in GL_DSOS)
+                elf = inspect_elf(data, path, exported)
                 records[path] = elf
+                if with_gl:
+                    version_info[path] = gnu_versions(data,path)
                 kind, interp, soname, deps, _ = elf
                 if path == PROBE:
                     require(interp == [INTERP] and "libvulkan.so.1" in deps, "vkprobe requires glibc interpreter and Vulkan loader")
+                elif path == GL_PROBE:
+                    require(interp == [INTERP] and {"libEGL.so.1","libOpenGL.so.0","libvulkan.so.1"} <= set(deps),
+                            "glprobe requires glibc, EGL/OpenGL and Vulkan UUID identity loader")
                 else:
                     require(kind == 3 and (not interp or interp == [INTERP]) and soname == [path.split("/")[-1]],
                             f"{path}: wrong ELF type, interpreter or SONAME (stage by SONAME)")
@@ -214,30 +269,47 @@ def pack(raw_manifest, root, out):
                 linked.add(path)
                 todo.extend(provider(n, directory) for n in records[path][3])
         require(linked.intersection(versions), "no release-specific NVIDIA SONAME in the ICD's DT_NEEDED closure")
+        if with_gl:
+            require(egl in records and "__egl_Main" in records[egl][4], "missing NVIDIA EGL vendor entry")
+            egl_loader = directory+"/libEGL.so.1"
+            gl_loader = directory+"/libOpenGL.so.0"
+            require({"eglGetProcAddress","eglInitialize","eglCreateContext","eglCreatePbufferSurface"} <= records[egl_loader][4],
+                    "missing EGL loader exports")
+            require({"glCompileShader","glDrawArrays","glReadPixels","glClientWaitSync"} <= records[gl_loader][4],
+                    "missing OpenGL dispatch exports")
+            require("libGLdispatch.so.0" in records[egl_loader][3] and "libGLdispatch.so.0" in records[gl_loader][3],
+                    "EGL/OpenGL must use the staged GLVND dispatch")
+            require(directory+"/libnvidia-eglcore.so."+RELEASE in versions and
+                    any(provider(x,directory) in versions for x in records[egl][3]),
+                    "EGL vendor must link to matching versioned NVIDIA support")
+            check_versions(version_info,directory)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="validate supplied files without publishing an overlay")
+    parser.add_argument("--with-gl", action="store_true", help="separate opt-in EGL + Vulkan private image")
     args = parser.parse_args()
+    stage, trust, overlay = (GL_STAGE,GL_TRUST,GL_OVERLAY) if args.with_gl else (STAGE,TRUST,OVERLAY)
     anchor = os.open(PROJECT, os.O_DIRECTORY | os.O_RDONLY)
     try:
-        with walk_fd(anchor, STAGE.parts) as root, walk_fd(anchor, ["build"]) as outdir:
-            manifest = read_regular(anchor, TRUST.as_posix(), 65536)
+        with walk_fd(anchor, stage.parts) as root, walk_fd(anchor, ["build"]) as outdir:
+            manifest = read_regular(anchor, trust.as_posix(), 65536)
             # Temporary and final file are private, in the same already-open project build directory.
             tmpdir = f"/proc/self/fd/{outdir}"
             with tempfile.NamedTemporaryFile(dir=tmpdir) as tmp:
-                pack(manifest, root, tmp)
+                pack(manifest, root, tmp,args.with_gl)
                 tmp.flush()
                 if not args.check:
                     # Atomically replace by hardlink+rename; never follow a pre-existing output symlink.
                     link = Path(tmp.name).name + ".publish"
                     os.link(tmp.name, link, dst_dir_fd=outdir)
                     try:
-                        os.replace(link, OVERLAY, src_dir_fd=outdir, dst_dir_fd=outdir)
+                        os.replace(link, overlay, src_dir_fd=outdir, dst_dir_fd=outdir)
                     finally:
                         try: os.unlink(link, dir_fd=outdir)
                         except FileNotFoundError: pass
-        print("verified user-pinned x86-64 Vulkan staging; not a GPU execution test")
+        print("verified user-pinned x86-64 Vulkan"+("/EGL/OpenGL" if args.with_gl else "")+" staging; not a GPU execution test")
     finally:
         os.close(anchor)
 
@@ -245,4 +317,5 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as e:
-        sys.exit(f"nvidia-userspace: {e}; provide {STAGE} and independently trusted {TRUST}")
+        stage, trust = (GL_STAGE,GL_TRUST) if "--with-gl" in sys.argv else (STAGE,TRUST)
+        sys.exit(f"nvidia-userspace: {e}; provide {stage} and independently trusted {trust}")

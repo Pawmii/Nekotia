@@ -72,6 +72,24 @@ class OfflineTests(unittest.TestCase):
         finally:
             os.close(root)
 
+    def test_separate_gl_profile_and_manifest(self):
+        files={p:"0"*64 for p in (s.PROBE,s.ICD,s.INTERP,s.NOTICE,s.LIBC,s.LOADER,
+                                  s.GL_PROBE,s.EGL_JSON,*( "/lib64/"+d for d in s.GL_DSOS))}
+        manifest={"driver_version":s.RELEASE,"sha256":files}
+        with self.assertRaises(ValueError): s.inventory(json.dumps(manifest))
+        self.assertEqual(s.inventory(json.dumps(manifest),True),files)
+        del files[s.EGL_JSON]
+        with self.assertRaises(ValueError): s.inventory(json.dumps(manifest),True)
+        egl={"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0"}}
+        self.assertEqual(s.egl_target(json.dumps(egl),"/lib64"),"/lib64/libEGL_nvidia.so.0")
+        egl["ICD"]["library_path"]="libEGL_mesa.so.0"
+        with self.assertRaises(ValueError): s.egl_target(json.dumps(egl),"/lib64")
+        s.check_versions({"/bin/test":(set(),{"libc.so.6":{"GLIBC_2.34"}}),
+                          "/lib64/libc.so.6":({"GLIBC_2.34"},{})},"/lib64")
+        with self.assertRaises(ValueError):
+            s.check_versions({"/bin/test":(set(),{"libc.so.6":{"GLIBC_2.38"}}),
+                              "/lib64/libc.so.6":({"GLIBC_2.34"},{})},"/lib64")
+
     def test_manifest_and_no_path_escapes(self):
         body = {"driver_version":s.RELEASE,"sha256":{p:"0"*64 for p in (s.PROBE,s.ICD,s.INTERP,s.LIBC,s.LOADER,s.NOTICE)}}
         for bad in ("/lib64/../evil.so", "/lib64/branch/a.so", "/etc/shadow"):
