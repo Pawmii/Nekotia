@@ -21,6 +21,7 @@
 #include "dma_topology.h"
 #include "process_os.h"
 #include "screen_os.h"
+#include "platform_os.h"
 
 using namespace neko;
 
@@ -231,6 +232,7 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
                     return proc::kErrIo;
             return 1;
         case 0xd034: return neko_nv_hal_check() ? 1 : proc::kErrIo;
+        case 0xd035: return neko_nv_platform_check() ? 1 : proc::kErrIo;
         default: return proc::kErrNotSupported;
     }
 }
