@@ -246,7 +246,9 @@
 - [x] Воспроизводимая открытая сборка `vkprobe` с glibc и настоящим Vulkan loader, ELF со строгой проверкой GA106 и readback
 - [x] [RTX 3060: ручная проверка](docs/NVIDIA.md#проверка-на-rtx-3060) — на физической карте подтверждены PCI `10de:2504`, BOOT42 GA106 `0x176` и файловая маска прошивок 3; не запуск GSP/3D
 - [x] Native private user-page pin: фактические QEMU BIOS/UEFI проверки защиты/fork/unmap/exit/exec, отказ shared mapping и отдельный двухпоточный private VM тест; не GPU DMA/import
-- [x] Native FD refs: в BIOS/UEFI проверены same-File reuse, fork, неудачный/успешный exec и CLOEXEC; точный откат не закрывает другой слот. Не выдача capability; транзакции полномочий, epoll и mmap ещё требуют реализации/проверки
+- [x] Native FD refs: в BIOS/UEFI проверены same-File reuse, fork, неудачный/успешный exec и CLOEXEC; точный откат не закрывает другой слот. Не выдача capability; транзакции полномочий, epoll и GPU mmap остаются отдельными задачами
+- [x] Native shared mapping lease: реально пройдены rollback второй страницы, close/fork/failed exec/unmap, независимый буфер по прежнему VA, busy shrink до последней lease, exit/exec и SMP; 12 BIOS/UEFI прогонов без ошибок, не GPU DMA/import
+- [x] Возврат защищённых capability root metadata и повторная регистрация vendor children в четырёх NVIDIA-гостях, не выдача полномочий
 - [x] Раздельный raw-аудит: глобальный 57, runtime extended 59 (2 будущих gate), per-device 168 (ещё 109 сверх extended); промежуточные объекты не выполняются
 - [ ] Запустить полный RM на карте, обработать настоящий GPU IRQ, подтвердить готовность GSP и проверить буфер в VRAM
 - [x] Гостевой glibc 2.36 + Vulkan loader 1.3.239: настоящий клиент достиг `main` и правильно сообщил
