@@ -26,6 +26,7 @@
 #include "caps_os.h"
 #include "sys_platform.h"
 #include "rng_os.h"
+#include "memory_stats_os.h"
 
 using namespace neko;
 
@@ -277,6 +278,9 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             int result = neko_nv_rng_check();
             return result < 0 ? proc::kErrIo : result;
         }
+        case 0xd03d:
+            if (arg) return proc::kErrBadArgument;
+            return neko_nv_memory_stats_check() ? 1 : proc::kErrIo;
         default: return proc::kErrNotSupported;
     }
 }
