@@ -6,6 +6,8 @@
 #include "os-interface.h"
 #include "rm_start.h"
 #include "bridge.h"
+#include "port.h"
+#include "native_init_patch.h"
 
 extern THREAD_STATE_DB threadStateDatabase;
 static NvBool started;
@@ -39,30 +41,18 @@ NvBool NV_API_CALL os_is_isr(void)
 
 int neko_nv_thread_state_start(void)
 {
-    if (started || !portIsInitialized() || assertion_count)
+    if (started || !portIsInitialized() || assertion_count || !neko_nv_thread_native_idle())
         return 0;
 
-    // The upstream threadStateGlobalAlloc asserts rather than propagates its
-    // tlsInitialize status. Take a separately checked reference first, so the
-    // nested initialization cannot fail.
-    if (tlsInitialize() != NV_OK)
+    // The version-pinned native derivative owns its real TLS reference
+    // and actual DB allocations, and propagates/rolls back failures itself.
+    if (threadStateGlobalAlloc() != NV_OK)
         return 0;
 
-    NV_STATUS status = threadStateGlobalAlloc();
-    if (status != NV_OK)
-    {
-        // In pinned 620.73.04 the failed global allocator unwinds its own
-        // allocations but does not release TLS, and may leave stale pointers
-        // in the unpublished database. Do not call GlobalFree on that state.
-        tlsShutdown();
-        tlsShutdown();
-        portMemSet(&threadStateDatabase, 0, sizeof(threadStateDatabase));
-        return 0;
-    }
-
-    check_id = tlsEntryAlloc();
     started = NV_TRUE;
-    if (!check_id || check_id == (NvU64)TLS_ERROR_VAL || assertion_count)
+    check_id = tlsEntryAlloc();
+    if (!check_id || check_id == (NvU64)TLS_ERROR_VAL || assertion_count ||
+        !neko_nv_thread_native_ready() || !neko_nv_tls_native_ready())
     {
         neko_nv_thread_state_stop();
         return 0;
@@ -74,16 +64,234 @@ void neko_nv_thread_state_stop(void)
 {
     if (!started)
         return;
-    threadStateGlobalFree(); // releases its own TLS reference
-    tlsShutdown();           // release our independently checked reference
-    portMemSet(&threadStateDatabase, 0, sizeof(threadStateDatabase));
+    threadStateGlobalFree(); // actual DB owns/releases exactly its real TLS ref
     started = NV_FALSE;
     check_id = 0;
+}
+
+// Only the prepublication integration fixture can arm an exact one-shot
+// allocation-site failure. Nothing in the global allocator is overridden.
+// A different thread, IRQ, site or ordinal cannot consume this test fault.
+static NvU64 fault_thread;
+static NvU32 fault_site, fault_ordinal, fault_hits;
+static NvBool faults_verified;
+static NvU32 verified_cases;
+
+int neko_nv_init_alloc_fault(uint32_t site, uint32_t ordinal)
+{
+    NvU64 owner = __atomic_load_n(&fault_thread, __ATOMIC_ACQUIRE);
+    if (!owner || owner != neko_nv_thread() || os_is_isr() ||
+        site != fault_site || ordinal != fault_ordinal || fault_hits)
+        return 0;
+    ++fault_hits;
+    return 1;
+}
+
+static int arm_fault(NvU32 site, NvU32 ordinal)
+{
+    if (__atomic_load_n(&fault_thread, __ATOMIC_ACQUIRE) || started ||
+        !neko_nv_init_fixture_allowed() || !neko_nv_can_sleep())
+        return 0;
+    NvU64 thread = neko_nv_thread();
+    if (!thread) return 0;
+    fault_site = site;
+    fault_ordinal = ordinal;
+    fault_hits = 0;
+    __atomic_store_n(&fault_thread, thread, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static int disarm_fault(void)
+{
+    __atomic_store_n(&fault_thread, 0, __ATOMIC_RELEASE);
+    int hit = fault_hits == 1;
+    fault_site = fault_ordinal = fault_hits = 0;
+    return hit;
+}
+
+static int tls_live_refs(NvU32 expected)
+{
+    return neko_nv_tls_native_refs() == expected &&
+           (expected ? neko_nv_tls_native_ready() : neko_nv_tls_native_idle());
+}
+
+#if !PORT_IS_FUNC_SUPPORTED(portMemExTrackingGetActiveStats)
+#error "native TLS failure fixture requires genuine vendor active allocation counters"
+#endif
+static int allocation_snapshot(PORT_MEM_TRACK_ALLOCATOR_STATS *out)
+{
+    return portMemExTrackingGetActiveStats(NULL, out) == NV_OK;
+}
+
+static int same_allocations(const PORT_MEM_TRACK_ALLOCATOR_STATS *before)
+{
+    PORT_MEM_TRACK_ALLOCATOR_STATS now;
+    return allocation_snapshot(&now) && now.numAllocations == before->numAllocations &&
+        now.allocatedSize == before->allocatedSize && now.usefulSize == before->usefulSize &&
+        now.metaSize == before->metaSize;
+}
+
+static int check_actual_tls_slot(void)
+{
+    NvU64 id = tlsEntryAlloc();
+    if (!id || id == (NvU64)TLS_ERROR_VAL) return 0;
+    char token;
+    NvP64 *entry = tlsEntryAcquire(id);
+    if (!entry) return 0;
+    int ok = *entry == NvP64_NULL;
+    *entry = &token;
+    ok &= tlsEntryGet(id) == &token;
+    ok &= tlsEntryRelease(id) == 0 && tlsEntryGet(id) == NvP64_NULL;
+    return ok;
+}
+
+static int check_tls_failure(NvU32 site, NV_STATUS expected)
+{
+    PORT_MEM_TRACK_ALLOCATOR_STATS baseline;
+    if (!neko_nv_tls_native_idle() || !neko_nv_thread_native_idle() ||
+        !allocation_snapshot(&baseline) || !arm_fault(site, 0))
+        return 0;
+    NV_STATUS status = tlsInitialize();
+    int hit = disarm_fault();
+    if (status != expected || !hit || !neko_nv_tls_native_idle() || !same_allocations(&baseline))
+    {
+        // If injection missed and the actual library successfully owns a
+        // single well-formed ref, release that ref. Never destroy an
+        // unverified partial object or attempt to mask an invariant failure.
+        if (status == NV_OK && tls_live_refs(1)) tlsShutdown();
+        return 0;
+    }
+    if (tlsInitialize() != NV_OK || !tls_live_refs(1))
+        return 0;
+    int ok = check_actual_tls_slot();
+    tlsShutdown();
+    return ok && neko_nv_tls_native_idle() && neko_nv_thread_native_idle() &&
+           same_allocations(&baseline);
+}
+
+static int try_real_db_cycle(NvU32 existing_tls, NvU32 *cpu_count)
+{
+    PORT_MEM_TRACK_ALLOCATOR_STATS baseline;
+    if (!tls_live_refs(existing_tls) || !neko_nv_thread_native_idle() ||
+        !allocation_snapshot(&baseline) || threadStateGlobalAlloc() != NV_OK)
+        return 0;
+    if (!neko_nv_thread_native_ready() || !tls_live_refs(existing_tls + 1))
+        return 0; // uncertain ownership: do not blindly destroy
+    NvU32 n = threadStateDatabase.maxCPUs;
+    int ok = n >= 32 && n <= 256;
+    for (NvU32 i = 0; ok && i < n; ++i)
+        ok &= threadStateDatabase.pIsrlocklessThreadNode[i].ppIsrThreadStateGpu != NULL;
+    if (cpu_count && ok) *cpu_count = n;
+    // A duplicate request must not overwrite the actual singleton or take
+    // another TLS ref. The real allocation remains intact for its owner.
+    ok &= threadStateGlobalAlloc() == NV_ERR_STATE_IN_USE &&
+          neko_nv_thread_native_ready() && tls_live_refs(existing_tls + 1);
+    threadStateGlobalFree();
+    ok &= neko_nv_thread_native_idle() && tls_live_refs(existing_tls);
+    threadStateGlobalFree(); // now no owned object/ref; must be harmless
+    return ok && neko_nv_thread_native_idle() && tls_live_refs(existing_tls) &&
+           same_allocations(&baseline);
+}
+
+static int check_db_failure(NvU32 site, NvU32 ordinal, NV_STATUS expected,
+                           NvBool external_tls)
+{
+    PORT_MEM_TRACK_ALLOCATOR_STATS baseline, owner;
+    if (!neko_nv_tls_native_idle() || !neko_nv_thread_native_idle() ||
+        !allocation_snapshot(&baseline)) return 0;
+    const NvU32 existing = external_tls ? 1 : 0;
+    if (external_tls && (tlsInitialize() != NV_OK || !tls_live_refs(1))) return 0;
+    if (!allocation_snapshot(&owner) || !arm_fault(site, ordinal))
+    {
+        if (external_tls) tlsShutdown();
+        return 0;
+    }
+
+    NV_STATUS status = threadStateGlobalAlloc();
+    int hit = disarm_fault();
+    int ok = status == expected && hit && neko_nv_thread_native_idle() &&
+             tls_live_refs(existing) && same_allocations(&owner);
+    if (!ok)
+    {
+        // Unexpected success owns actual initialized resources; only free
+        // with genuine complete state and exact ref ownership observed.
+        if (status == NV_OK && neko_nv_thread_native_ready() && tls_live_refs(existing + 1))
+            threadStateGlobalFree();
+        if (external_tls && neko_nv_thread_native_idle() && tls_live_refs(1))
+            tlsShutdown();
+        return 0;
+    }
+
+    threadStateGlobalFree(); // exact failed-init rollback must not consume external TLS
+    ok = neko_nv_thread_native_idle() && tls_live_refs(existing) &&
+         same_allocations(&owner) && try_real_db_cycle(existing, NULL);
+    if (external_tls && neko_nv_thread_native_idle() && tls_live_refs(1))
+        tlsShutdown(); // independent fixture owner only
+    return ok && neko_nv_thread_native_idle() && neko_nv_tls_native_idle() &&
+           same_allocations(&baseline);
+}
+
+int neko_nv_thread_init_failure_check(void)
+{
+    if (!neko_nv_init_fixture_allowed() || !neko_nv_can_sleep() || started ||
+        !portIsInitialized() || assertion_count ||
+        !neko_nv_tls_native_idle() || !neko_nv_thread_native_idle())
+        return 0;
+    faults_verified = NV_FALSE;
+    verified_cases = 0;
+
+    // Measure the actual number of per-CPU allocations from a real cold
+    // successful constructor. No synthetic CPU topology or fake OBJSYS.
+    NvU32 cpus = 0;
+    if (!try_real_db_cycle(0, &cpus) || !cpus) return 0;
+
+    if (!check_tls_failure(NEKO_NV_INIT_TLS_ALLOCATOR, NV_ERR_NO_MEMORY)) return 0;
+    ++verified_cases;
+    if (!check_tls_failure(NEKO_NV_INIT_TLS_PASSIVE_LOCK, NV_ERR_INSUFFICIENT_RESOURCES)) return 0;
+    ++verified_cases;
+    if (!check_tls_failure(NEKO_NV_INIT_TLS_ISR_LOCK, NV_ERR_INSUFFICIENT_RESOURCES)) return 0;
+    ++verified_cases;
+
+    // Propagate the real TLS failure from the global constructor itself;
+    // no external owner, then fail its own lock allocation with cold TLS.
+    if (!check_db_failure(NEKO_NV_INIT_TLS_ISR_LOCK, 0, NV_ERR_INSUFFICIENT_RESOURCES, NV_FALSE)) return 0;
+    ++verified_cases;
+    if (!check_db_failure(NEKO_NV_INIT_THREAD_SPIN, 0, NV_ERR_INSUFFICIENT_RESOURCES, NV_FALSE)) return 0;
+    ++verified_cases;
+    // The remaining failures exercise unwinding while a separately held
+    // real TLS reference must survive both failure and repeated GlobalFree.
+    if (!check_db_failure(NEKO_NV_INIT_THREAD_DEFERRED, 0, NV_ERR_NO_MEMORY, NV_TRUE)) return 0;
+    ++verified_cases;
+    if (!check_db_failure(NEKO_NV_INIT_THREAD_CPU_ARRAY, 0, NV_ERR_NO_MEMORY, NV_TRUE)) return 0;
+    ++verified_cases;
+    for (NvU32 i = 0; i < cpus; ++i)
+    {
+        if (!check_db_failure(NEKO_NV_INIT_THREAD_CPU_NODE, i, NV_ERR_NO_MEMORY, NV_TRUE)) return 0;
+        ++verified_cases;
+    }
+    faults_verified = !assertion_count && neko_nv_tls_native_idle() &&
+                      neko_nv_thread_native_idle() && portIsInitialized() &&
+                      verified_cases == cpus + 7;
+    if (faults_verified)
+    {
+        neko_nv_log("[nvidia] actual pinned TLS/thread-state allocation failures, rollback and restart passed (cases ");
+        neko_nv_log_number(verified_cases);
+        neko_nv_log("); no OBJSYS\n");
+    }
+    return faults_verified;
+}
+
+int neko_nv_thread_init_failure_status(void)
+{
+    return faults_verified && verified_cases >= 39 && started && !assertion_count &&
+           !__atomic_load_n(&fault_thread, __ATOMIC_ACQUIRE) &&
+           neko_nv_thread_native_ready() && neko_nv_tls_native_ready();
 }
 
 int neko_nv_thread_state_check(void)
 {
     if (!started || assertion_count || os_is_isr() || !os_semaphore_may_sleep() ||
+        !neko_nv_thread_native_ready() || !neko_nv_tls_native_ready() ||
         !threadStateDatabase.spinlock ||
         !threadStateDatabase.ppISRDeferredIntHandlerThreadNode ||
         !threadStateDatabase.pIsrlocklessThreadNode ||

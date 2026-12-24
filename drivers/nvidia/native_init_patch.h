@@ -1,0 +1,32 @@
+#pragma once
+#include <stdint.h>
+
+// Native 620.73.04 derivative: the real allocation routines are unchanged
+// except their error ownership and a narrowly scoped integration test hook.
+// Hook returns zero outside the private prepublication owner thread.
+enum NekoNvInitAllocationSite {
+    NEKO_NV_INIT_TLS_ALLOCATOR = 1,
+    NEKO_NV_INIT_TLS_PASSIVE_LOCK,
+    NEKO_NV_INIT_TLS_ISR_LOCK,
+    NEKO_NV_INIT_THREAD_SPIN,
+    NEKO_NV_INIT_THREAD_DEFERRED,
+    NEKO_NV_INIT_THREAD_CPU_ARRAY,
+    NEKO_NV_INIT_THREAD_CPU_NODE
+};
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+int neko_nv_init_alloc_fault(uint32_t site, uint32_t ordinal);
+int neko_nv_init_fixture_allowed(void);
+
+// Read-only, actual internal state from the pinned generated units.
+// No pointer or object identity is ever copied to userspace.
+uint32_t neko_nv_tls_native_refs(void);
+int neko_nv_tls_native_ready(void);
+int neko_nv_tls_native_idle(void);
+int neko_nv_thread_native_ready(void);
+int neko_nv_thread_native_idle(void);
+#ifdef __cplusplus
+}
+#endif

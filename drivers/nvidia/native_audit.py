@@ -214,7 +214,52 @@ COMPILED_REPLACEMENTS = {
                      ("_kgspFwContainerGetSection", "_kgspFwContainerVerifyVersion")),
     "nvlog_printf.o": ("nvlog-printf-native.o", "nvlog_printf.c",
                        ("neko_nv_vendor_dbg_printf", "neko_nv_vendor_dbg_vprintf")),
+    "tls.o": ("tls-native.o", "tls.c",
+              ("tlsInitialize", "tlsShutdown", "neko_nv_tls_native_refs", "neko_nv_tls_native_idle")),
+    "thread_state.o": ("thread-state-native.o", "thread_state.c",
+                       ("threadStateGlobalAlloc", "threadStateGlobalFree", "neko_nv_thread_native_idle")),
 }
+
+# Exact verified input and generated source provenance for the two native
+# failure-unwind derivatives. Original aggregate remains an independent
+# comparison; raw closure selects only one genuine compiled unit per source.
+NATIVE_INIT_HASHES = {
+    "tls-native.o": ("tls.c", "src/libraries/tls/tls.c",
+        "93616683de4ac1c51d458c7c3f25f7ecee3ddae06e3c22e2bae7a84fd61c8f9c"),
+    "thread-state-native.o": ("thread_state.c", "src/kernel/core/thread_state.c",
+        "bf8738910a40463632d1ffb42d63689318152858e228ca9376b6d3ddbba569de"),
+}
+
+
+def native_init_provenance(manifest, source_dir, raw_by_name):
+    selected = set(raw_by_name) & set(NATIVE_INIT_HASHES)
+    if not selected:
+        if manifest:
+            raise RuntimeError("pinned derivative manifest without derivative providers")
+        return {}
+    if selected != set(NATIVE_INIT_HASHES) or not manifest:
+        raise RuntimeError("both verified native TLS/thread-state derivatives and provenance required")
+    data = json.loads(manifest.read_text())
+    if data.get("vendor_version") != "620.73.04" or data.get("generator_sha256") != hashlib.sha256(
+            (source_dir / "native_init_patch.py").read_bytes()).hexdigest():
+        raise RuntimeError("unverified native init generator provenance")
+    records = data.get("units", [])
+    if len(records) != len(NATIVE_INIT_HASHES):
+        raise RuntimeError("incomplete native init unit provenance")
+    result = {}
+    for obj, (generated, original, pinned) in NATIVE_INIT_HASHES.items():
+        matches = [r for r in records if r.get("generated") == generated]
+        if len(matches) != 1:
+            raise RuntimeError(f"ambiguous native derivative provenance: {generated}")
+        row = matches[0]
+        artifact = raw_by_name[obj]
+        if manifest.resolve().parent.parent != artifact.resolve().parent or row.get("original") != original or \
+           row.get("original_sha256") != pinned or row.get("generated_sha256") != hashlib.sha256(
+               (manifest.parent / generated).read_bytes()).hexdigest() or not row.get("changes"):
+            raise RuntimeError(f"unverified native derivative source: {obj}")
+        result[obj] = row
+    return result
+
 
 
 def source_identity(path, filename):
@@ -342,9 +387,10 @@ def annotate_raw_link(raw_link, kernel):
         name for name in missing if name.startswith(("__x86_indirect_thunk_", "__x86_return_thunk")))
 
 
-def select_raw(vendor_units, raw, providers, source_dir):
+def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=None):
     raw_by_name = {p.name: p for p in raw}
     raw_names = set(raw_by_name)
+    provenance = native_init_provenance(native_init_manifest, source_dir, raw_by_name)
     selected, replacements = [], []
     release_only = []
     # Full native closure uses the ordinary upstream assertion implementation
@@ -365,8 +411,11 @@ def select_raw(vendor_units, raw, providers, source_dir):
             defs = nm(obj)
             if not source_identity(obj, filename) or not all(defs.get(name) == "T" for name in symbols):
                 raise RuntimeError(f"unverified selected native provider {alternative}")
-            replacements.append({"vendor_unit": p.name, "replacement_object": alternative,
-                                 "original_compiled_source": filename, "exact_exported_entry_names": list(symbols)})
+            row = {"vendor_unit": p.name, "replacement_object": alternative,
+                   "original_compiled_source": filename, "exact_exported_entry_names": list(symbols)}
+            if alternative in provenance:
+                row["version_pinned_native_derivative"] = provenance[alternative]
+            replacements.append(row)
             continue
 
         replacement = SOURCE_REPLACEMENTS.get(p.name)
@@ -447,6 +496,7 @@ def main():
                     help="measure additional actual pinned device/IRQ/client roots without affecting startup or release scope")
     ap.add_argument("--vendor-manifest", type=Path)
     ap.add_argument("--source-dir", type=Path)
+    ap.add_argument("--native-init-manifest", type=Path)
     ap.add_argument("providers", type=Path, nargs="*")
     a = ap.parse_args()
     if a.self_test:
@@ -544,7 +594,7 @@ def main():
         if not vendor_units or any(not p.is_file() for p in vendor_units):
             raise RuntimeError("native upstream object manifest missing or incomplete")
         raw_inputs, replacements, raw_aliases, release_only = select_raw(
-            vendor_units, a.raw_provider + raw_only, providers, a.source_dir)
+            vendor_units, a.raw_provider + raw_only, providers, a.source_dir, a.native_init_manifest)
         report["raw_combined_link"] = link_attempt(a.ld, a.out, raw_inputs, "raw-combined")
         report["raw_combined_link"]["vendor_unit_count"] = len(vendor_units)
         report["raw_combined_link"]["input_object_count"] = len(raw_inputs)

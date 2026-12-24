@@ -91,7 +91,7 @@ $(MOD)/MBEDTLS.LICENSE: $(MOD)/nvidia.port.o
 $(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o &: $(NV_ROOT)/.ready drivers/nvidia/rm.mk $(NEKO_MBEDTLS_ARCHIVE) \
         drivers/nvidia/bridge.c drivers/nvidia/bridge.h drivers/nvidia/port.c drivers/nvidia/port.h \
         drivers/nvidia/gsp.c drivers/nvidia/pages.c drivers/nvidia/pages.h \
-        drivers/nvidia/rm_start.c drivers/nvidia/rm_start.h drivers/nvidia/rm_start_hal.c drivers/nvidia/rm_start_hal.h drivers/nvidia/pci.c drivers/nvidia/pci.h drivers/nvidia/gsp_stage.h \
+        drivers/nvidia/rm_start.c drivers/nvidia/rm_start.h drivers/nvidia/native_init_patch.py drivers/nvidia/native_init_patch.h drivers/nvidia/rm_start_hal.c drivers/nvidia/rm_start_hal.h drivers/nvidia/pci.c drivers/nvidia/pci.h drivers/nvidia/gsp_stage.h \
         drivers/nvidia/mmio.c drivers/nvidia/mmio.h drivers/nvidia/bindata.h \
         drivers/nvidia/log.h drivers/nvidia/log_format.c drivers/nvidia/log_sink.c drivers/nvidia/log_boot.c \
         drivers/nvidia/registry_boot.c drivers/nvidia/registry_boot.h \
@@ -179,7 +179,7 @@ $(MOD)/nvidia.temp_file_os.o: drivers/nvidia/temp_file_os.cpp drivers/nvidia/tem
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
-$(MOD)/nvidia.o: drivers/nvidia/module.cpp runtime/include/neko/user_pin.hpp runtime/include/neko/capability.hpp drivers/nvidia/temp_file_os.h drivers/nvidia/device_facts_os.h drivers/nvidia/cache_os.h drivers/nvidia/trace_os.h drivers/nvidia/optional_platform_os.h drivers/nvidia/acpi_namespace_os.h drivers/nvidia/memory_stats_os.h drivers/nvidia/rng_os.h drivers/nvidia/sys_platform.h drivers/nvidia/caps_os.h drivers/nvidia/cc_platform.h drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/rm_start_hal.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h drivers/nvidia/spdm_os.h drivers/nvidia/spdm_x509_os.h drivers/nvidia/dma_topology.h drivers/nvidia/process_os.h drivers/nvidia/screen_os.h drivers/nvidia/platform_os.h
+$(MOD)/nvidia.o: drivers/nvidia/module.cpp runtime/include/neko/user_pin.hpp runtime/include/neko/capability.hpp drivers/nvidia/temp_file_os.h drivers/nvidia/device_facts_os.h drivers/nvidia/cache_os.h drivers/nvidia/trace_os.h drivers/nvidia/optional_platform_os.h drivers/nvidia/acpi_namespace_os.h drivers/nvidia/memory_stats_os.h drivers/nvidia/rng_os.h drivers/nvidia/sys_platform.h drivers/nvidia/caps_os.h drivers/nvidia/cc_platform.h drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/native_init_patch.h drivers/nvidia/rm_start_hal.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h drivers/nvidia/spdm_os.h drivers/nvidia/spdm_x509_os.h drivers/nvidia/dma_topology.h drivers/nvidia/process_os.h drivers/nvidia/screen_os.h drivers/nvidia/platform_os.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
@@ -212,16 +212,17 @@ $(NV_NATIVE_AUDIT)/nvidia.rm_work_os.o: drivers/nvidia/rm_work_os.cpp drivers/nv
 
 # Original adapter C objects prior to the release links' section GC. Keep
 # these separate from vendor source units and from actual retained exports.
-NV_RAW_ADAPTERS := $(addprefix $(NV_RM)/_out/neko/,bridge.o osapi-native.o kernel-gsp-native.o nvlog-printf-native.o nvassert-early.o log_format.o log_sink.o port.o pages.o gsp.o rm_start.o rm_start_hal.o log_boot.o registry_boot.o pci.o mmio.o adapter_state.o nvlink_os.o process_os.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o optional_platform_os.o trace_os.o cache_os.o device_facts_os.o temp_file_os.o spdm_os.o spdm_x509_os.o mbedtls-aes.o mbedtls-block_cipher.o mbedtls-gcm.o mbedtls-md.o mbedtls-sha256.o mbedtls-sha512.o mbedtls-hkdf.o mbedtls-constant_time.o mbedtls-platform_util.o mbedtls-asn1parse.o mbedtls-base64.o mbedtls-asn1write.o mbedtls-x509.o mbedtls-x509_crt.o mbedtls-oid.o mbedtls-pk.o mbedtls-pkparse.o mbedtls-pk_wrap.o mbedtls-pk_ecc.o mbedtls-bignum.o mbedtls-bignum_core.o mbedtls-bignum_mod.o mbedtls-bignum_mod_raw.o mbedtls-rsa.o mbedtls-rsa_alt_helpers.o mbedtls-ecp.o mbedtls-ecp_curves.o mbedtls-ecp_curves_new.o mbedtls-ecdsa.o)
+NV_RAW_ADAPTERS := $(addprefix $(NV_RM)/_out/neko/,bridge.o osapi-native.o kernel-gsp-native.o nvlog-printf-native.o nvassert-early.o log_format.o log_sink.o port.o pages.o gsp.o rm_start.o tls-native.o thread-state-native.o rm_start_hal.o log_boot.o registry_boot.o pci.o mmio.o adapter_state.o nvlink_os.o process_os.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o optional_platform_os.o trace_os.o cache_os.o device_facts_os.o temp_file_os.o spdm_os.o spdm_x509_os.o mbedtls-aes.o mbedtls-block_cipher.o mbedtls-gcm.o mbedtls-md.o mbedtls-sha256.o mbedtls-sha512.o mbedtls-hkdf.o mbedtls-constant_time.o mbedtls-platform_util.o mbedtls-asn1parse.o mbedtls-base64.o mbedtls-asn1write.o mbedtls-x509.o mbedtls-x509_crt.o mbedtls-oid.o mbedtls-pk.o mbedtls-pkparse.o mbedtls-pk_wrap.o mbedtls-pk_ecc.o mbedtls-bignum.o mbedtls-bignum_core.o mbedtls-bignum_mod.o mbedtls-bignum_mod_raw.o mbedtls-rsa.o mbedtls-rsa_alt_helpers.o mbedtls-ecp.o mbedtls-ecp_curves.o mbedtls-ecp_curves_new.o mbedtls-ecdsa.o)
 .PHONY: audit-native-rm
 audit-native-rm: $(MOD)/nvidia.sys $(MOD)/nvidia.prelink $(NV_ROOT)/.ready $(NV_NATIVE_AUDIT)/nvidia.rm_work_os.o
 	@mkdir -p $(NV_NATIVE_VENDOR)
 	$(MAKE) -C $(NV_RM) -f Makefile -f $(NV_LOCAL)/audit_native.mk NV_BUILD_HOST=nekotia \
 		NEKO_NV=$(NV_LOCAL) NV_AUTO_DEPEND=0 OUTPUTDIR=$(NV_NATIVE_VENDOR) OUTPUTDIR_ABSOLUTE=$(NV_NATIVE_VENDOR) audit-native-startup
+	python3 -I drivers/nvidia/native_init_patch.py --source $(NV_RM) --out $(NV_RM)/_out/neko/native-init-src --verify
 	python3 -I drivers/nvidia/native_audit.py --self-test
 	python3 -I drivers/nvidia/native_audit.py --ld $(LD) --out $(NV_NATIVE_AUDIT) \
 		--vendor $(NV_NATIVE_VENDOR)/startup-native.audit.o --vendor-manifest $(NV_NATIVE_VENDOR)/vendor-native.objects \
-		--source-dir $(NV_LOCAL) --prelink $(MOD)/nvidia.prelink \
+		--source-dir $(NV_LOCAL) --native-init-manifest $(NV_RM)/_out/neko/native-init-src/manifest.json --prelink $(MOD)/nvidia.prelink \
 		--final $(MOD)/nvidia.elf --kernel-ld $(MOD)/kernel.ld \
 		$(foreach obj,$(NV_RAW_ADAPTERS),--raw-provider $(obj)) \
 		$(foreach obj,$(NV_RAW_ONLY_WORK),--raw-only-provider $(obj)) \

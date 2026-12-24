@@ -188,6 +188,13 @@ bool check_base_resource_handoff() {
               neko_nv_port_base_check() && neko_nv_caps_root_check();
     }
     if (ok) {
+        // Actual pinned TLS/DB allocation failures and cold retries on the
+        // same root-only private thread, before any NvLog or control lock.
+        ok = neko_nv_thread_init_failure_check() &&
+             neko_nv_port_base_check() && neko_nv_caps_root_check() &&
+             neko_nv_log_vendor_absent() && neko_nv_control_events_absent();
+    }
+    if (ok) {
         // Actual NvLog/TLS reference and DBG lock, before any global
         // thread-state database. Check actual nested reference and lock
         // identity, and distinct native sink + root ownership.
@@ -307,6 +314,17 @@ void probe(Adapter& adapter, const pci::Device& d) {
     }
 }
 } // namespace
+
+extern "C" int neko_nv_init_fixture_allowed() {
+    // Real private root-only integration phase, never published control,
+    // no process or IRQ using another thread's fixture.
+    return sysinfo::integration_test_requested() &&
+           published_stage == PublishedStage::NotPublished &&
+           !proc::current() && !neko_nv_in_irq() &&
+           !resources.thread_state && !resources.vendor_log &&
+           neko_nv_port_base_check() && neko_nv_caps_root_check() &&
+           neko_nv_log_vendor_absent() && neko_nv_control_events_absent();
+}
 
 int64_t driver_load() {
     term::write("[nvidia] Open RM ");
@@ -520,6 +538,10 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             return base_fixture_passed && neko_nv_port_base_check() &&
                    neko_nv_control_events_check() && neko_nv_log_vendor_state_check() &&
                    neko_nv_caps_handoff_status() ? 1 : proc::kErrIo;
+        case 0xd04e:
+            if (arg) return proc::kErrBadArgument;
+            if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
+            return neko_nv_thread_init_failure_status() ? 1 : proc::kErrIo;
         default: return proc::kErrNotSupported;
     }
 }
