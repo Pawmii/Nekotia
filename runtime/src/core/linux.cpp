@@ -794,8 +794,10 @@ int64_t net_install(uint32_t number, uint64_t a, uint64_t b, SocketView* replace
     t->socket_install = &request;
     int64_t result = net_call(number, a, b);
     t->socket_install = nullptr;
-    if (result < 0) return result;
-    if (!request.used || !installed.file || uint64_t(result) != installed.fd) return kErrIo;
+    if (result < 0 || !request.used || !installed.file || uint64_t(result) != installed.fd) {
+        if (installed.file) fd_close_exact(installed);
+        return result < 0 ? result : kErrIo;
+    }
     return result;
 }
 
@@ -943,7 +945,7 @@ int64_t unix_message(uint64_t fd, uint64_t msg, uint64_t flags, bool sending) {
         r = unix::send_message(fd, buffer, total, fds, nfds, block);
         if (r == kErrBrokenPipe && !(flags & 0x4000)) signal(self()->pid, kSigPipe);  // unless MSG_NOSIGNAL
     } else {
-        uint32_t capacity = m.control_length > sizeof(CmsgHeader) ? uint32_t((m.control_length - sizeof(CmsgHeader)) / 4) : 0;
+        uint32_t capacity = m.control && m.control_length > sizeof(CmsgHeader) ? uint32_t((m.control_length - sizeof(CmsgHeader)) / 4) : 0;
         if (capacity > unix::kMaxFilesPerMessage) capacity = unix::kMaxFilesPerMessage;
         FdRef received[unix::kMaxFilesPerMessage];
         uint32_t nfds = 0;
@@ -1040,8 +1042,12 @@ int64_t do_listen(uint64_t fd) {
 
 int64_t do_accept(uint64_t fd, uint64_t addr, uint64_t length_ptr, uint64_t flags) {
     if (unix::is_unix(fd)) {
-        int64_t r = unix::accept(fd, uint32_t(flags), !nonblocking(fd));
-        if (r >= 0) unix_address_out(addr, length_ptr, "", 0);
+        FdRef accepted;
+        int64_t r = unix::accept(fd, uint32_t(flags), !nonblocking(fd), accepted);
+        if (r >= 0) {
+            int64_t e = unix_address_out(addr, length_ptr, "", 0);
+            if (e < 0) { fd_close_exact(accepted); return e; }
+        }
         return r == kErrBusy ? -EAGAIN : ret(r);
     }
     SocketView s(fd);

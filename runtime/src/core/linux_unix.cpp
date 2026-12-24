@@ -107,7 +107,7 @@ uint32_t end_poll(void* context, uint32_t);
 
 void end_release(void* context) {
     auto* e = static_cast<End*>(context);
-    End* to_free[3] = {};
+    End* to_free[kBacklog + 3] = {};
     uint32_t n = 0;
     {
         sync::ScopedLock guard(g_lock);
@@ -375,7 +375,7 @@ int64_t connect(uint64_t fd, const char* name, uint32_t length, bool block) {
     return 0;
 }
 
-int64_t accept(uint64_t fd, uint32_t flags, bool block) {
+int64_t accept(uint64_t fd, uint32_t flags, bool block, FdRef& accepted) {
     FdRef held;
     End* l = end_of(fd, held);
     if (!l) return kErrBadFd;
@@ -394,15 +394,12 @@ int64_t accept(uint64_t fd, uint32_t flags, bool block) {
     }
     vfs::File* f = vfs::open_object("unix-socket", &kOps, s, vfs::kRead | vfs::kWrite);  // takes the backlog's reference
     if (!f) {
-        sync::ScopedLock guard(g_lock);
-        s->closed = true;
-        if (s->peer) {
-            s->peer->peer_gone = true;
-            wake(s->peer);
-        }
+        // Transfer from backlog was already committed, but open_object
+        // failure does not own/release the End. Drop that real reference.
+        end_release(s);
         return kErrNoMemory;
     }
-    return sys::install(f, 0, sys::linux_fd_flags(flags));
+    return sys::install(f, 0, sys::linux_fd_flags(flags), {}, &accepted);
 }
 
 int64_t shutdown(uint64_t fd, int how) {

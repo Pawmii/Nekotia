@@ -23,7 +23,7 @@ int64_t pair(int type, uint32_t flags, proc::FdRef& a, proc::FdRef& b);  // atom
 int64_t bind(uint64_t fd, const char* name, uint32_t length);
 int64_t listen(uint64_t fd);
 int64_t connect(uint64_t fd, const char* name, uint32_t length, bool block);
-int64_t accept(uint64_t fd, uint32_t flags, bool block);
+int64_t accept(uint64_t fd, uint32_t flags, bool block, proc::FdRef& accepted);
 int64_t shutdown(uint64_t fd, int how);
 int64_t send_message(uint64_t fd, const uint8_t* data, uint64_t length, const int32_t* fds, uint32_t nfds, bool block);
 int64_t receive_message(uint64_t fd, uint8_t* data, uint64_t length, proc::FdRef* received, uint32_t& nfds, uint32_t capacity,

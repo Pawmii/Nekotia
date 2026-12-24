@@ -278,12 +278,8 @@ uint32_t epoll_poll(void* context, uint32_t) {  // an epoll fd is readable when 
 }
 
 template <typename T>
-T* object(uint64_t fd, const vfs::DeviceOps* ops) {
-    vfs::File* f = sys::take(fd);
-    if (!f) return nullptr;
-    auto* o = static_cast<T*>(vfs::object_context(f, ops));
-    vfs::close(f);
-    return o;
+T* object(uint64_t fd, const vfs::DeviceOps* ops, FdRef& held) {
+    return fd_acquire(fd, held) ? static_cast<T*>(vfs::object_context(held.file, ops)) : nullptr;
 }
 
 int64_t install(const char* name, const vfs::DeviceOps* ops, void* context, uint32_t vflags, uint32_t linux_flags) {
@@ -314,7 +310,8 @@ int64_t timerfd_create(int clock, uint32_t flags) {
 
 int64_t timerfd_settime(uint64_t fd, bool absolute, uint64_t value_ms, uint64_t interval_ms, uint64_t& old_value_ms,
                         uint64_t& old_interval_ms) {
-    auto* t = object<TimerFd>(fd, &kTimerFdOps);
+    FdRef held;
+    auto* t = object<TimerFd>(fd, &kTimerFdOps, held);
     if (!t) return kErrBadFd;
     sync::ScopedLock guard(t->lock);
     uint64_t now = now_of(t);
@@ -329,7 +326,8 @@ int64_t timerfd_settime(uint64_t fd, bool absolute, uint64_t value_ms, uint64_t 
 }
 
 int64_t timerfd_gettime(uint64_t fd, uint64_t& value_ms, uint64_t& interval_ms) {
-    auto* t = object<TimerFd>(fd, &kTimerFdOps);
+    FdRef held;
+    auto* t = object<TimerFd>(fd, &kTimerFdOps, held);
     if (!t) return kErrBadFd;
     sync::ScopedLock guard(t->lock);
     uint64_t now = now_of(t);
@@ -342,12 +340,16 @@ uint64_t poll_timeout_cap(vfs::File* f, uint64_t timeout_ms) {
     auto* t = static_cast<TimerFd*>(vfs::object_context(f, &kTimerFdOps));
     if (!t) {
         if (auto* ep = static_cast<Epoll*>(vfs::object_context(f, &kEpollOps))) {  // an epoll: its timers count too
-            sync::ScopedLock guard(ep->lock);
-            for (uint32_t i = 0; i < ep->count; ++i) {
-                vfs::File* g = sys::take(uint64_t(ep->list[i].fd));
-                if (!g) continue;
-                auto* tt = static_cast<TimerFd*>(vfs::object_context(g, &kTimerFdOps));
-                vfs::close(g);
+            Interest list[kMaxInterest];
+            uint32_t n;
+            {
+                sync::ScopedLock guard(ep->lock);
+                n = ep->count;
+                mem::copy(list, ep->list, n * sizeof(Interest));
+            }
+            for (uint32_t i = 0; i < n; ++i) {
+                FdRef timer;
+                auto* tt = object<TimerFd>(uint64_t(list[i].fd), &kTimerFdOps, timer);
                 if (!tt) continue;
                 sync::ScopedLock tg(tt->lock);
                 if (!tt->next_ms) continue;
@@ -375,7 +377,8 @@ int64_t memfd_create(uint32_t flags) {
 }
 
 bool memfd_truncate(uint64_t fd, uint64_t size, int64_t& result) {
-    auto* m = object<Memfd>(fd, &kMemfdOps);
+    FdRef held;
+    auto* m = object<Memfd>(fd, &kMemfdOps, held);
     if (!m) return false;
     if (size > kMaxMemfd) {
         result = kErrNoMemory;
@@ -401,6 +404,7 @@ bool memfd_truncate(uint64_t fd, uint64_t size, int64_t& result) {
 bool memfd_size_of(vfs::File* f, uint64_t& size) {
     auto* m = static_cast<Memfd*>(vfs::object_context(f, &kMemfdOps));
     if (!m) return false;
+    sync::ScopedLock guard(m->lock);
     size = m->size;
     return true;
 }
@@ -412,11 +416,11 @@ int64_t epoll_create(uint32_t flags) {
 }
 
 int64_t epoll_ctl(uint64_t epfd, int op, int32_t fd, uint32_t events, uint64_t data) {
-    auto* ep = object<Epoll>(epfd, &kEpollOps);
+    FdRef held;
+    auto* ep = object<Epoll>(epfd, &kEpollOps, held);
     if (!ep) return kErrBadFd;
-    vfs::File* f = sys::take(uint64_t(fd));
-    if (!f) return kErrBadFd;
-    vfs::close(f);
+    FdRef target;
+    if (!fd_acquire(uint64_t(fd), target)) return kErrBadFd;
     if (uint64_t(fd) == epfd) return kErrBadArgument;
     sync::ScopedLock guard(ep->lock);
     Interest* found = nullptr;
@@ -443,7 +447,8 @@ int64_t epoll_ctl(uint64_t epfd, int op, int32_t fd, uint32_t events, uint64_t d
 }
 
 int64_t epoll_wait(uint64_t epfd, EpollEvent* out, uint32_t max, uint64_t timeout_ms) {
-    auto* ep = object<Epoll>(epfd, &kEpollOps);
+    FdRef held;
+    auto* ep = object<Epoll>(epfd, &kEpollOps, held);
     if (!ep) return kErrBadFd;
     if (max == 0) return kErrBadArgument;
     Interest list[kMaxInterest];
