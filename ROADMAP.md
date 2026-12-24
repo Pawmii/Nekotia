@@ -258,7 +258,9 @@
 - [x] Нативные слабые epoll File-наблюдения: alias/reuse, точный ADD/MOD/DEL, last close, fork/dup, oneshot и реальное уведомление ожидания; 14 BIOS/UEFI прогонов, не полный Linux epoll/GPU event
 - [x] Обычные eventfd/timerfd: истинные atomic credits, неблокирующее переполнение, competing reader и rearm/interrupt, включая bounded rearm предельного конечного deadline; реальные 16 BIOS/UEFI прогонов, не GPU events
 - [x] Immutable native MCFG vendor size/copy ABI на действительной совместимой Q35 таблице (stock/FW/DMAR шесть гостевых прогонов), не PCI config access или DMA
-- [x] Раздельный raw-аудит: глобальный 56, runtime extended 58 (2 будущих gate), per-device 128 (126 ABI + 2 gate, ещё 70 сверх extended); промежуточные объекты не выполняются
+- [x] Native CPU RAM ниже 4GiB: whole-compound/scatter retirement и реальный mixed Q35 512M low/1024M total, оба BIOS/UEFI d055=2 с usable/free high RAM; штатные low-only d055=1, не DMA или VRAM
+- [x] Native AML/I2C/runtime PM/suspend notifier явно недоступны и проверены без операции питания или I2C; обычный poll корректно перепроверяет фактический timer cap и исходный timeout, 18 реальных гостевых прогонов
+- [x] Раздельный raw-аудит: глобальный 56, runtime extended 58 (2 будущих gate), per-device 118 (116 ABI + 2 gate, ещё 60 сверх extended); промежуточные объекты не выполняются
 - [ ] Запустить полный RM на карте, обработать настоящий GPU IRQ, подтвердить готовность GSP и проверить буфер в VRAM
 - [x] Гостевой glibc 2.36 + Vulkan loader 1.3.239: настоящий клиент достиг `main` и правильно сообщил
       об отсутствии ICD и в BIOS, и в UEFI (не аппаратный Vulkan)

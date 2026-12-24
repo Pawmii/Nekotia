@@ -152,6 +152,8 @@ NVIDIA на GPU, запуск GSP, передача данных по DMA и Vul
 | `0xd052` (только интеграционный nvtest) | Реальный жизненный цикл анонимных ControlState и точная идентичность защищённого опубликованного control node. Не RM-клиент, не выдача полномочий |
 | `0xd053` (только интеграционный nvtest) | 11 реальных отказов выделения pinned NvLog/DBG startup, остановка/rollback/retry до публикации и проверка текущего состояния. Не OBJSYS |
 | `0xd054` (только интеграционный nvtest) | Совместимая проверенная immutable native MCFG: 1 — точный size/copy ABI и отказы неверных запросов, 0 — фактическая недоступность/несовместимость. Не раскрывает пользователю таблицу/адрес и не даёт PCI config access или DMA |
+| `0xd055` (только интеграционный nvtest) | Реальная ниже-4GiB private CPU RAM whole-compound/scatter и строгий retirement: 1 — проверено с отсутствующей usable high RAM, 2 — те же проверки при фактической usable high RAM. Не PFN/token, VRAM или DMA grant |
+| `0xd056` (только интеграционный nvtest) | Точная фактическая недоступность нативных AML/I2C adapter registration/runtime PM/suspend notifier сервисов; 1 означает проверку отсутствия сервисов и отказов, не состояние физического устройства или выполненный power transition |
 
 В четырёх прошедших штатных BIOS/UEFI прогонах без прошивок и с ними
 (243/0 каждый) были фактически проверены защищённые метаданные capabilities,
@@ -825,6 +827,42 @@ deadline перепроверяется, не фабрикуется истеч�
 на доступ к PCI конфигурации и не готовая DMA-область. Физическая веха
 полного RM/владения/DMA/GSP остаётся впереди.
 
+**Реальная смешанная CPU RAM и ограничения обычного poll.** Срез
+`3f2df3f`: все **18** BIOS/UEFI прогонов полноценной матрицы зелёные.
+NVIDIA stock/с прошивками/Intel DMAR/mixed RAM — восемь по 243/0;
+обычный профиль и writable MMIO — четыре по 239/0;
+Vulkan/EGL loader-only и compositor IPC-only — шесть по 240/0.
+
+`0xd055` реально проверил bounded native PMM index, цельный округлённый
+compound ниже 4 GiB (включая padding), независимый scatter CPU RAM
+и strict alias/frame retirement, а также фактический отказ выделения
+для незарегистрированного состояния. В шести stock/FW/DMAR NVIDIA
+гостях результат **1**, usable high RAM и free RAM на/выше 4 GiB
+отсутствовали. Это не подтверждение поведения в смешанной памяти.
+Для её отдельной проверки `make test-nvidia-mixed-ram` использует
+изолированный `build/nvidia-mixed-ram/`, реальный QEMU q35 с
+`max-ram-below-4g=512M` и 1024 MiB общей RAM, не изменяя обычные
+флаги. В обоих фактических BIOS/UEFI прогонах `0xd055 = 2`,
+native markers:
+`native below-4GiB CPU RAM whole-compound and scatter verified; usable high RAM present; no DMA grant`
+и `real PMM free RAM at/above 4GiB present after low-RAM check`.
+Гость не получил физические адреса, token, VRAM или DMA-доступ.
+
+Во всех восьми NVIDIA-гостях `0xd056` подтвердил реальные
+недоступные native AML/I2C/runtime PM/suspend notifier контракты
+(`actual native I2C registration, runtime PM and suspend notifier services unavailable; no power or I2C operations performed`),
+а не отсутствие реального физического устройства или успешное питание.
+
+Во всех 18 прогонах `linuxtest` проверил обычный конечный/бесконечный
+poll собственного disarmed таймера при фактическом коротком rearm,
+сохранение изначального конечного пользовательского timeout при
+перевооружении дальше старого device cap, отсутствие преждевременной
+готовности при events=0/OUT/PRI на реальном unread timer и
+готовность epollfd после действительного rearm. Маркер:
+`ordinary poll actual timer rearm, retained overall deadline, unrequested readiness and epollfd verified`.
+Это не полная Linux poll/ppoll семантика, GPU event/IRQ или результат 3D.
+Физический RM/DMA/GSP этап всё ещё не готов.
+
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
 `build/nvidia-owned-mmio/`; код fixture присутствует только с
@@ -988,23 +1026,23 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `1aaa467`). В `build/nvidia/audit/native/native.json` сравнивайте именно
+  `3f2df3f`). В `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
-  | Область аудита | Внешних имён до учёта ядра | После 125 экспортов ядра |
+  | Область аудита | Внешних имён до учёта ядра | После 130 экспортов ядра |
   |---|---:|---:|
-  | `raw_combined_link`: глобальные startup/driver roots | 181 | **56** |
-  | `raw_runtime_extended_link`: расширенный runtime/очередь | 183 | **58** |
-  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 253 | **128** |
+  | `raw_combined_link`: глобальные startup/driver roots | 186 | **56** |
+  | `raw_runtime_extended_link`: расширенный runtime/очередь | 188 | **58** |
+  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 248 | **118** |
 
   Расширенный набор добавляет два **явных будущих условия интеграции**
   `neko_nv_full_rm_work_ready` и `neko_nv_full_rm_device_work_ready`, а не
   два готовых обработчика; число реальных отсутствующих vendor/native ABI
   осталось 56. Среди этих 56 — 38 device ownership/runtime, 11 desktop/client,
-  7 optional feature contracts. Путь устройства требует ещё 70 имён сверх
-  расширенного набора (126 vendor/native ABI + те же 2 будущих условия;
-  дополнительные 70 требуют анализа мест вызова).
+  7 optional feature contracts. Путь устройства требует ещё 60 имён сверх
+  расширенного набора (116 vendor/native ABI + те же 2 будущих условия;
+  дополнительные 60 требуют анализа мест вызова).
   Это три разные области анализа; 56 нельзя выдавать за число недостающих
   функций всей RTX-инициализации. Все три промежуточных raw-объекта —
   **не поставляемые драйверы**, не подписываются и не исполняют эти вызовы.
