@@ -9,6 +9,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+struct process_info {
+    uint32_t pid, flags, flat_pid_namespace, administrator, access_mask, euid, euid_available, reserved;
+    char name[24];
+};
+_Static_assert(sizeof(struct process_info)==56,"process snapshot ABI");
+#define PID_ARG(cmd, fd) (((unsigned long)(cmd) << 32) | (uint32_t)(fd))
+
 struct version { unsigned cmd, reply; char string[64]; };
 #define CHECK_VERSION _IOWR('F', 210, struct version)
 #define CHECK(expr) do { if (!(expr)) { printf("nvtest line %d: %s (errno %d)\n", __LINE__, #expr, errno); return 1; } } while (0)
@@ -50,15 +57,43 @@ int main(int argc, char **argv) {
     CHECK(close(fd) == 0 &&
           ioctl(control, 0xd02f, (unsigned long)fd) == -1 && errno == EBADF);
     CHECK(mmap(NULL,4096,PROT_READ,MAP_SHARED,alias,0) == MAP_FAILED && errno == EOPNOTSUPP);
+    // Real native PID tokens belong to the open file, not an integer fd slot.
+    pid_t mine = getpid();
+    CHECK(ioctl(control, 0xd031, PID_ARG(1,alias)) == -1 && errno == ENOENT);
+    CHECK(ioctl(control, 0xd031, PID_ARG(0,alias)) == mine);
+    CHECK(ioctl(control, 0xd031, PID_ARG(0,alias)) == -1 && errno == EBUSY);
+    CHECK(ioctl(control, 0xd031, PID_ARG(1,independent)) == -1 && errno == ENOENT);
+    struct process_info pi;
+    memset(&pi, 0xff, sizeof(pi));
+    CHECK(ioctl(control, 0xd032, &pi) == 1);
+    CHECK(pi.pid == (uint32_t)mine && pi.flags == 0 && pi.flat_pid_namespace == 1 &&
+          !pi.administrator && !pi.access_mask && pi.euid == UINT32_MAX &&
+          !pi.euid_available && !pi.reserved && memchr(pi.name, 0, sizeof(pi.name)));
+    const char *base = strrchr(pi.name,'/');
+    CHECK(!strcmp(base ? base+1 : pi.name,"nvtest"));
+    static const struct process_info readonly_pi;
+    CHECK(ioctl(control, 0xd032, NULL) == -1 && errno == EFAULT);
+    CHECK(ioctl(control, 0xd032, &readonly_pi) == -1 && errno == EFAULT);
     pid_t child = fork();
     CHECK(child >= 0);
     if (!child) {
         struct version query = {.cmd = '2'};
-        _exit(ioctl(alias, CHECK_VERSION, &query) == 0 &&
+        _exit(ioctl(control, 0xd031, PID_ARG(1,alias)) == mine &&
+              ioctl(control, 0xd031, PID_ARG(0,independent)) == getpid() &&
+              ioctl(alias, CHECK_VERSION, &query) == 0 &&
               ioctl(control, 0xd02f, (unsigned long)alias) == 4 ? 0 : 1);
     }
     int child_status;
     CHECK(waitpid(child,&child_status,0) == child && WIFEXITED(child_status) && !WEXITSTATUS(child_status));
+    // After wait/reap, lookup returns only the retained numeric identity.
+    CHECK(ioctl(control, 0xd031, PID_ARG(1,independent)) == child);
+    CHECK(ioctl(control, 0xd031, PID_ARG(1,alias)) == mine);
+    CHECK(ioctl(control, 0xd031, PID_ARG(2,independent)) == 0);
+    CHECK(ioctl(control, 0xd031, PID_ARG(2,independent)) == -1 && errno == ENOENT);
+    CHECK(ioctl(control, 0xd031, PID_ARG(1,independent)) == -1 && errno == ENOENT);
+    CHECK(ioctl(control, 0xd031, PID_ARG(3,alias)) == -1 && errno == EINVAL);
+    CHECK(ioctl(control, 0xd031, PID_ARG(1,control)) == -1 && errno == EBADF);
+    CHECK(ioctl(control, 0xd031, PID_ARG(1,-1)) == -1 && errno == EBADF);
     CHECK(ioctl(control, 0xd02f, (unsigned long)alias) == 4);
     CHECK(ioctl(control, 0xd02f, (unsigned long)independent) == 0);
     v.cmd = '2';
@@ -66,11 +101,13 @@ int main(int argc, char **argv) {
     CHECK(ioctl(control, 0xd02f, (unsigned long)independent) == 1);
     CHECK(close(alias) == 0 && close(independent) == 0);
     int fresh = open("/dev/nvidiactl", O_RDONLY);
-    CHECK(fresh >= 0 && ioctl(control, 0xd02f, (unsigned long)fresh) == 0 && close(fresh) == 0);
+    CHECK(fresh >= 0 && ioctl(control, 0xd02f, (unsigned long)fresh) == 0);
+    CHECK(ioctl(control, 0xd031, PID_ARG(1,fresh)) == -1 && errno == ENOENT && close(fresh) == 0);
     CHECK(ioctl(control, 0xd02f, (unsigned long)control) == -1 && errno == EBADF);
     int write_only = open("/dev/nvidiactl", O_WRONLY);
     CHECK(write_only >= 0 && ioctl(control, 0xd02f, (unsigned long)write_only) == -1 &&
-          errno == EBADF && close(write_only) == 0);
+          errno == EBADF);
+    CHECK(ioctl(control, 0xd031, PID_ARG(0,write_only)) == -1 && errno == EBADF && close(write_only) == 0);
     fd = control;
     int count = ioctl(fd, 0xd001, 0UL);
     CHECK(count >= 0);
