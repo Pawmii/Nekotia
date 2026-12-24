@@ -125,7 +125,7 @@ void end_release(void* context) {
             if (unref_locked(s)) to_free[n++] = s;
         }
         e->backlog_count = 0;
-        if (e->type == 2 && e->peer) {  // a datagram socket's default destination: only a reference
+        if (e->type == 2 && e->peer && e->peer->peer != e) {  // unilateral datagram destination
             if (unref_locked(e->peer)) to_free[n++] = e->peer;
             e->peer = nullptr;
         }
@@ -252,20 +252,12 @@ int64_t end_write(void* context, uint64_t, const void* buffer, uint64_t length) 
     return send(static_cast<End*>(context), static_cast<const uint8_t*>(buffer), length, true, nullptr);
 }
 
-End* end_of(uint64_t fd) {
-    vfs::File* f = sys::take(fd);
-    if (!f) return nullptr;
-    auto* e = static_cast<End*>(vfs::object_context(f, &kOps));
-    vfs::close(f);
-    return e;  // alive: the fd still holds the object
+End* end_of(uint64_t fd, FdRef& held) {
+    return fd_acquire(fd, held) ? static_cast<End*>(vfs::object_context(held.file, &kOps)) : nullptr;
 }
 
-int64_t install_end(End* e, uint32_t flags) {
-    vfs::File* f = vfs::open_object("unix-socket", &kOps, e, vfs::kRead | vfs::kWrite);
-    if (!f) return kErrNoMemory;
-    int64_t fd = sys::install(f, 0);
-    if (fd >= 0) set_fd_flags(fd, flags);
-    return fd;
+vfs::File* open_end(End* e) {
+    return vfs::open_object("unix-socket", &kOps, e, vfs::kRead | vfs::kWrite);
 }
 
 bool same_name(End* e, const char* name, uint32_t length) {
@@ -274,17 +266,18 @@ bool same_name(End* e, const char* name, uint32_t length) {
 
 }  // namespace
 
-bool is_unix(uint64_t fd) { return end_of(fd) != nullptr; }
+bool is_unix(uint64_t fd) { FdRef held; return end_of(fd, held) != nullptr; }
 
 int64_t create(int type, uint32_t flags) {
     End* e = new_end(type);
     if (!e) return kErrNoMemory;
-    int64_t fd = install_end(e, flags);
-    if (fd < 0) free_end(e);
-    return fd;
+    vfs::File* f = open_end(e);
+    if (!f) { free_end(e); return kErrNoMemory; }
+    // If install fails, the File's release owns cleanup, not the caller.
+    return sys::install(f, 0, sys::linux_fd_flags(flags));
 }
 
-int64_t pair(int type, uint32_t flags, int32_t fds[2]) {
+int64_t pair(int type, uint32_t flags, FdRef& a_ref, FdRef& b_ref) {
     End* a = new_end(type);
     End* b = new_end(type);
     if (!a || !b) {
@@ -292,26 +285,18 @@ int64_t pair(int type, uint32_t flags, int32_t fds[2]) {
         if (b) free_end(b);
         return kErrNoMemory;
     }
+    vfs::File* fa = open_end(a);
+    if (!fa) { free_end(a); free_end(b); return kErrNoMemory; }
+    vfs::File* fb = open_end(b);
+    if (!fb) { vfs::close(fa); free_end(b); return kErrNoMemory; }
     a->peer = b, b->peer = a;
-    a->refs = b->refs = 2;  // the object and the peer's pointer
-    int64_t fa = install_end(a, flags);
-    if (fa < 0) {
-        a->refs = 1;  // only the peer pointer of b keeps nothing now
-        free_end(a);
-        free_end(b);
-        return fa;
-    }
-    int64_t fb = install_end(b, flags);
-    if (fb < 0) {
-        sys::sys_close(uint64_t(fa));
-        return fb;
-    }
-    fds[0] = int32_t(fa), fds[1] = int32_t(fb);
-    return 0;
+    a->refs = b->refs = 2; // both actual File objects and mutual peer references
+    return sys::install_pair(fa, fb, sys::linux_fd_flags(flags), a_ref, b_ref);
 }
 
 int64_t bind(uint64_t fd, const char* name, uint32_t length) {
-    End* e = end_of(fd);
+    FdRef held;
+    End* e = end_of(fd, held);
     if (!e) return kErrBadFd;
     if (length == 0 || length > kMaxName) return kErrBadArgument;
     sync::ScopedLock guard(g_lock);
@@ -330,7 +315,8 @@ int64_t bind(uint64_t fd, const char* name, uint32_t length) {
 }
 
 int64_t listen(uint64_t fd) {
-    End* e = end_of(fd);
+    FdRef held;
+    End* e = end_of(fd, held);
     if (!e) return kErrBadFd;
     if (e->type == 2) return kErrNotSupported;
     sync::ScopedLock guard(g_lock);
@@ -339,7 +325,8 @@ int64_t listen(uint64_t fd) {
 }
 
 int64_t connect(uint64_t fd, const char* name, uint32_t length, bool block) {
-    End* e = end_of(fd);
+    FdRef held;
+    End* e = end_of(fd, held);
     if (!e) return kErrBadFd;
     End* server = new_end(e->type);
     if (!server) return kErrNoMemory;
@@ -389,7 +376,8 @@ int64_t connect(uint64_t fd, const char* name, uint32_t length, bool block) {
 }
 
 int64_t accept(uint64_t fd, uint32_t flags, bool block) {
-    End* l = end_of(fd);
+    FdRef held;
+    End* l = end_of(fd, held);
     if (!l) return kErrBadFd;
     End* s;
     {
@@ -414,13 +402,12 @@ int64_t accept(uint64_t fd, uint32_t flags, bool block) {
         }
         return kErrNoMemory;
     }
-    int64_t r = sys::install(f, 0);
-    if (r >= 0) set_fd_flags(r, flags);
-    return r;
+    return sys::install(f, 0, sys::linux_fd_flags(flags));
 }
 
 int64_t shutdown(uint64_t fd, int how) {
-    End* e = end_of(fd);
+    FdRef held;
+    End* e = end_of(fd, held);
     if (!e) return kErrBadFd;
     sync::ScopedLock guard(g_lock);
     if (how >= 1) {  // no more writing: the peer reads to the end
@@ -434,7 +421,8 @@ int64_t shutdown(uint64_t fd, int how) {
 }
 
 int64_t send_message(uint64_t fd, const uint8_t* data, uint64_t length, const int32_t* fds, uint32_t nfds, bool block) {
-    End* e = end_of(fd);
+    FdRef held;
+    End* e = end_of(fd, held);
     if (!e) return kErrBadFd;
     Passed files{};
     for (uint32_t i = 0; i < nfds && i < kMaxFilesPerMessage; ++i) {
@@ -450,28 +438,28 @@ int64_t send_message(uint64_t fd, const uint8_t* data, uint64_t length, const in
     return r;
 }
 
-int64_t receive_message(uint64_t fd, uint8_t* data, uint64_t length, int32_t* fds, uint32_t& nfds, uint32_t capacity,
+int64_t receive_message(uint64_t fd, uint8_t* data, uint64_t length, FdRef* received, uint32_t& nfds, uint32_t capacity,
                         uint32_t fd_flags, bool block, bool peek) {
-    End* e = end_of(fd);
+    FdRef held;
+    End* e = end_of(fd, held);
     if (!e) return kErrBadFd;
     Passed files{};
     int64_t r = receive(e, data, length, block, &files, peek);
     nfds = 0;
     for (uint32_t i = 0; i < files.count; ++i) {
-        if (nfds >= capacity) {  // no room in the control buffer: the file is closed (MSG_CTRUNC)
+        if (r < 0 || !received || nfds >= capacity) {  // no room or receive failure
             vfs::close(files.files[i]);
             continue;
         }
-        int64_t n = sys::install(files.files[i], 0);
-        if (n < 0) continue;
-        set_fd_flags(n, fd_flags);
-        fds[nfds++] = int32_t(n);
+        int64_t n = sys::install(files.files[i], 0, sys::linux_fd_flags(fd_flags), {}, &received[nfds]);
+        if (n >= 0) ++nfds;
     }
     return r;
 }
 
 bool peer_credentials(uint64_t fd, uint32_t& pid) {
-    End* e = end_of(fd);
+    FdRef held;
+    End* e = end_of(fd, held);
     if (!e) return false;
     sync::ScopedLock guard(g_lock);
     pid = e->peer ? e->peer->owner_pid : 0;
@@ -479,7 +467,8 @@ bool peer_credentials(uint64_t fd, uint32_t& pid) {
 }
 
 bool name_of(uint64_t fd, bool peer, char* out, uint32_t& length) {
-    End* e = end_of(fd);
+    FdRef held;
+    End* e = end_of(fd, held);
     if (!e) return false;
     sync::ScopedLock guard(g_lock);
     End* x = peer ? e->peer : e;

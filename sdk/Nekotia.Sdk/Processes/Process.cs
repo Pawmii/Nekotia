@@ -149,6 +149,10 @@ public static unsafe class UserFiles
     [Native("::neko::proc::install_file")]
     public static extern long Install(Nekotia.IO.OpenFile* file);
 
+    /// <summary>Publishes a completed native network socket with actual peer metadata. Linux flags/replacement, when applicable, are supplied only by the trusted native syscall dispatcher.</summary>
+    [Native("::neko::proc::install_socket_file")]
+    public static extern long InstallSocket(Nekotia.IO.OpenFile* file, byte kind, uint ip, ushort port, bool connected);
+
     /// <summary>The socket context behind descriptor <paramref name="fd"/>, null if it is not a socket.</summary>
     [Native("::neko::proc::socket_of")]
     public static extern void* SocketOf(long fd);

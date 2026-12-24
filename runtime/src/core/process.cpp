@@ -1309,6 +1309,19 @@ void FdRef::reset() {
     vfs::close(held);
 }
 
+void FdRef::take_from(FdRef& source) {
+    if (&source == this) return;
+    reset();
+    file = source.file;
+    subject = source.subject;
+    image = source.image;
+    generation = source.generation;
+    fd = source.fd;
+    source.file = nullptr;
+    source.subject = source.image = source.generation = 0;
+    source.fd = 0;
+}
+
 bool fd_acquire(uint64_t fd, FdRef& out) {
     Process* p = current();
     if (!p || fd >= kMaxFiles || out.file) return false;
@@ -1988,8 +2001,57 @@ int64_t install_file(vfs::File* f) {
     return install(f, 0);
 }
 
+int64_t install_socket_file(vfs::File* f, uint8_t kind, uint32_t ip, uint16_t port, bool connected) {
+    if (!f) return kErrNoMemory;
+    sched::Thread* t = sched::current();
+    SocketInstallRequest* req = t ? t->socket_install : nullptr;
+    if (!req) return install_file(f);
+    if (req->used || !req->installed || req->installed->file ||
+        (kind != 3 && kind != 4) || !vfs::socket_context(f)) {
+        vfs::close(f);
+        return kErrBadArgument;
+    }
+    req->used = true;
+    Process::LinuxSocket socket{kind, uint8_t(connected), port, ip};
+    if (!req->replace)
+        return sys::install(f, 0, req->flags, socket, req->installed);
+
+    Process* p = current();
+    int64_t result = kErrBadFd;
+    vfs::File* old = nullptr;
+    if (p) {
+        sync::ScopedLock guard(p->lock);
+        if (ref_matches_locked(p, *req->replace)) {
+            result = kErrLimit;
+            if (slot_can_publish(p)) {
+                vfs::File* held = vfs::try_dup(f);
+                if (held) {
+                    uint32_t fd = req->replace->fd;
+                    old = p->files[fd];
+                    publish_slot(p, fd, f, p->fd_flags[fd], socket);
+                    record_ref_locked(p, fd, held, *req->installed);
+                    result = fd;
+                }
+            }
+        }
+    }
+    // Replacement is atomic; the old File and any failed incoming File
+    // are closed outside the slot lock, with their real native callbacks.
+    vfs::close(old);
+    if (result < 0) vfs::close(f);
+    return result;
+}
+
 void* socket_of(int64_t fd) {
     if (fd < 0 || !current()) return nullptr;
+    sched::Thread* t = sched::current();
+    SocketInstallRequest* req = t ? t->socket_install : nullptr;
+    if (req && req->input) {
+        // Actual held listening File through blocking accept, never a
+        // different descriptor that appeared while the backend was called.
+        if (uint64_t(fd) != req->input->fd || !fd_matches_current(*req->input)) return nullptr;
+        return vfs::socket_context(req->input->file);
+    }
     vfs::File* f = take(uint64_t(fd));
     void* context = vfs::socket_context(f);
     vfs::close(f);

@@ -292,9 +292,7 @@ int64_t install(const char* name, const vfs::DeviceOps* ops, void* context, uint
         heap::free(context);
         return kErrNoMemory;
     }
-    int64_t fd = sys::install(f, 0);
-    if (fd >= 0) set_fd_flags(fd, linux_flags);
-    return fd;
+    return sys::install(f, 0, sys::linux_fd_flags(linux_flags));
 }
 
 }  // namespace
@@ -373,9 +371,7 @@ int64_t memfd_create(uint32_t flags) {
         heap::free(m);
         return kErrNoMemory;
     }
-    int64_t fd = sys::install(f, 0);
-    if (fd >= 0) set_fd_flags(fd, (flags & 1) ? 0x80000 : 0);  // MFD_CLOEXEC
-    return fd;
+    return sys::install(f, 0, flags & 1 ? sys::kFdCloexec : 0); // MFD_CLOEXEC
 }
 
 bool memfd_truncate(uint64_t fd, uint64_t size, int64_t& result) {

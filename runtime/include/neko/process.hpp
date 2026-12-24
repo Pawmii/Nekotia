@@ -282,6 +282,7 @@ struct FdRef {
     FdRef& operator=(const FdRef&) = delete;
     ~FdRef();
     void reset();
+    void take_from(FdRef& source); // transfers one owned reference; no copy
     vfs::File* file = nullptr;
     uint64_t subject = 0, image = 0, generation = 0;
     uint32_t fd = 0;
@@ -293,6 +294,10 @@ int64_t fd_dup_cloexec(const FdRef& source, FdRef& out);
 
 // File descriptors of the calling process, for system calls written in C#.
 int64_t install_file(vfs::File* f);  // the new fd (closes f when the table is full)
+// TCP/UDP backend's actual completed socket File and peer state. A private
+// native Linux request may supply exact replacement or initial fd flags.
+// Native C# syscall installs otherwise retain their previous ordinary behavior.
+int64_t install_socket_file(vfs::File* f, uint8_t kind, uint32_t ip, uint16_t port, bool connected);
 void* socket_of(int64_t fd);         // vfs::socket_context of that fd, nullptr if it is not a socket
 
 // Register state saved by the syscall entry (syscall.S): the same order as crash::CpuState

@@ -28,6 +28,7 @@ struct RawLock {
 
 namespace neko::proc {
 struct Process;
+struct SocketInstallRequest;
 }
 
 namespace neko::sched {
@@ -67,6 +68,9 @@ struct Thread {
     bool timed;           // on the timed list
     bool timed_out;       // the last block_until ended by its deadline
     uint32_t sig_blocked; // signals not delivered to this thread now (the one whose handler runs)
+    // Stack-owned private native request while a synchronous Linux socket
+    // handler calls the C# network backend. Never inherited by other threads.
+    proc::SocketInstallRequest* socket_install;
 };
 
 using Entry = void (*)(uint64_t arg);

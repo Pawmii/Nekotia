@@ -178,9 +178,13 @@ uint64_t ms_of(const Timespec& t) { return uint64_t(t.sec) * 1000 + uint64_t(t.n
 
 // ---------------------------------------------------------------- files
 
-constexpr uint32_t kNonBlock = 1, kCloexec = 2;
+constexpr uint8_t kNonBlock = sys::kFdNonBlock, kCloexec = sys::kFdCloexec;
 
-bool nonblocking(uint64_t fd) { return fd < kMaxFiles && (self()->fd_flags[fd] & kNonBlock); }
+bool nonblocking(uint64_t fd) {
+    FdRef ref;
+    uint8_t flags = 0;
+    return fd_acquire(fd, ref) && sys::fd_snapshot(ref, &flags, nullptr, nullptr) && (flags & kNonBlock);
+}
 
 // The file at fd is not ready for `what` and the fd is non-blocking.
 bool would_block(uint64_t fd, uint32_t what) {
@@ -248,9 +252,8 @@ int64_t do_open(int64_t dirfd, uint64_t path, uint64_t flags) {
             return -ENOTDIR;
         }
     }
-    int64_t fd = sys::install(f, 0);
+    int64_t fd = sys::install(f, 0, sys::linux_fd_flags(uint32_t(flags)));
     if (fd < 0) return ret(fd);
-    self()->fd_flags[fd] = uint8_t(((flags & 0x800) ? kNonBlock : 0) | ((flags & 0x80000) ? kCloexec : 0));
 #if defined(NEKO_VKPROBE_VM_TRACE)
     if (trace_vkloader()) {
         serial::write("[vkvm] open "); serial::write(p);
@@ -357,15 +360,16 @@ int64_t do_fstat(uint64_t fd, uint64_t out) {
 }
 
 int64_t do_getdents64(uint64_t fd, uint64_t buffer, uint64_t length) {
-    vfs::File* f = take(fd);
-    if (!f) return -EBADF;
-    Process* p = self();
+    FdRef ref;
+    if (!fd_acquire(fd, ref)) return -EBADF;
     uint8_t out[1024];
     uint64_t used = 0, total = 0;
     int64_t result = 0;
     for (;;) {
         vfs::DirEntry e;
-        int64_t r = vfs::readdir(f, p->dir_index[fd], e);
+        uint32_t index;
+        if (!sys::fd_snapshot(ref, nullptr, &index, nullptr)) { result = -EBADF; break; }
+        int64_t r = vfs::readdir(ref.file, index, e);
         if (r < 0) {
             result = ret(r);
             break;
@@ -387,17 +391,16 @@ int64_t do_getdents64(uint64_t fd, uint64_t buffer, uint64_t length) {
         }
         uint8_t* d = out + used;
         mem::set(d, 0, reclen);
-        uint64_t ino = p->dir_index[fd] + 2, off = p->dir_index[fd] + 1;
+        uint64_t ino = uint64_t(index) + 2, off = uint64_t(index) + 1;
         uint16_t rl = uint16_t(reclen);
         mem::copy(d, &ino, 8);
         mem::copy(d + 8, &off, 8);
         mem::copy(d + 16, &rl, 2);
         d[18] = e.type == vfs::Type::Directory ? 4 : e.type == vfs::Type::Device ? 2 : 8;
         mem::copy(d + 19, e.name, name);
+        if (!sys::fd_advance_dir(ref, index)) { result = -EBADF; break; }
         used += reclen;
-        ++p->dir_index[fd];
     }
-    vfs::close(f);
     if (result < 0) return result;
     if (used && !copy_to_user(reinterpret_cast<uint8_t*>(buffer) + total, out, used)) return -EFAULT;
     return int64_t(total + used);
@@ -456,8 +459,9 @@ int64_t do_pread(uint64_t fd, uint64_t buffer, uint64_t length, int64_t offset, 
 // ---- terminal ioctls on /dev/console; device requests (display, audio) passed through.
 // Linux takes an unsigned int command. musl may sign-extend _IOWR values into RSI.
 int64_t do_ioctl(uint64_t fd, uint32_t request, uint64_t arg) {
-    vfs::File* f = take(fd);
-    if (!f) return -EBADF;
+    FdRef ref;
+    if (!fd_acquire(fd, ref)) return -EBADF;
+    vfs::File* f = ref.file;
     bool console = is_console(f);
     bool socket = vfs::socket_context(f) != nullptr;
     vfs::Stat st;
@@ -493,11 +497,7 @@ int64_t do_ioctl(uint64_t fd, uint32_t request, uint64_t arg) {
         case 0x5421: {  // FIONBIO
             int32_t on = 0;
             if (!get(arg, on)) r = -EFAULT;
-            else {
-                if (on) self()->fd_flags[fd] |= kNonBlock;
-                else self()->fd_flags[fd] &= ~kNonBlock;
-                r = 0;
-            }
+            else r = sys::fd_update_flags(ref, kNonBlock, on ? kNonBlock : 0) ? 0 : -EBADF;
             break;
         }
         case 0x541B:  // FIONREAD: "something" when readable
@@ -506,43 +506,28 @@ int64_t do_ioctl(uint64_t fd, uint32_t request, uint64_t arg) {
         default:
             if (device && !console && !socket) r = ret(vfs::control(f, request, arg));
     }
-    vfs::close(f);
     return r;
 }
 
 int64_t do_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg) {
-    Process* p = self();
-    if (fd >= kMaxFiles) return -EBADF;
-    vfs::File* f = take(fd);
-    if (!f) return -EBADF;
-    uint32_t vflags = vfs::flags(f);
-    vfs::close(f);
+    if (cmd == 0 || cmd == 1030) { // F_DUPFD / F_DUPFD_CLOEXEC
+        if (arg >= kMaxFiles) return -EINVAL;
+        return ret(sys::duplicate(fd, uint32_t(arg), cmd == 1030 ? kCloexec : 0));
+    }
+    FdRef ref;
+    if (!fd_acquire(fd, ref)) return -EBADF;
+    uint8_t flags = 0;
+    if (!sys::fd_snapshot(ref, &flags, nullptr, nullptr)) return -EBADF;
     switch (cmd) {
-        case 0:      // F_DUPFD
-        case 1030: { // F_DUPFD_CLOEXEC
-            if (arg >= kMaxFiles) return -EINVAL;
-            vfs::File* g = take(fd);
-            int64_t n = sys::install(g, uint32_t(arg));
-            if (n < 0) return ret(n);
-            p->fd_flags[n] = cmd == 1030 ? kCloexec : 0;
-            p->sockets[n] = p->sockets[fd];
-            return n;
-        }
-        case 1: return (p->fd_flags[fd] & kCloexec) ? 1 : 0;  // F_GETFD
-        case 2:                                                // F_SETFD
-            if (arg & 1) p->fd_flags[fd] |= kCloexec;
-            else p->fd_flags[fd] &= ~kCloexec;
-            return 0;
-        case 3: {  // F_GETFL
+        case 1: return (flags & kCloexec) ? 1 : 0; // F_GETFD
+        case 2: return sys::fd_update_flags(ref, kCloexec, arg & 1 ? kCloexec : 0) ? 0 : -EBADF;
+        case 3: { // F_GETFL
+            uint32_t vflags = vfs::flags(ref.file);
             uint64_t access = (vflags & vfs::kRead) && (vflags & vfs::kWrite) ? 2 : (vflags & vfs::kWrite) ? 1 : 0;
-            return int64_t(access | ((p->fd_flags[fd] & kNonBlock) ? 0x800 : 0) | ((vflags & vfs::kAppend) ? 0x400 : 0));
+            return int64_t(access | ((flags & kNonBlock) ? 0x800 : 0) | ((vflags & vfs::kAppend) ? 0x400 : 0));
         }
-        case 4:  // F_SETFL
-            if (arg & 0x800) p->fd_flags[fd] |= kNonBlock;
-            else p->fd_flags[fd] &= ~kNonBlock;
-            return 0;
-        case 5: case 6: case 7:  // F_GETLK / F_SETLK / F_SETLKW: no locks, nobody else to fight with
-            return 0;
+        case 4: return sys::fd_update_flags(ref, kNonBlock, arg & 0x800 ? kNonBlock : 0) ? 0 : -EBADF;
+        case 5: case 6: case 7: return 0; // F_GETLK / F_SETLK / F_SETLKW
     }
     return -EINVAL;
 }
@@ -781,24 +766,42 @@ int64_t net_call(uint32_t number, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0
     return h ? h(a, b, c, d, e, 0) : kErrNoSyscall;
 }
 
-Process::LinuxSocket* socket_of(uint64_t fd) {
-    if (fd >= kMaxFiles) return nullptr;
-    Process::LinuxSocket* s = &self()->sockets[fd];
-    return s->kind ? s : nullptr;
+struct SocketView {
+    FdRef ref;
+    Process::LinuxSocket state{};
+    explicit SocketView(uint64_t fd) {
+        if (fd_acquire(fd, ref)) refresh();
+    }
+    bool refresh() {
+        state = {};
+        return sys::fd_snapshot(ref, nullptr, nullptr, &state) && state.kind;
+    }
+    explicit operator bool() const { return state.kind != 0; }
+    Process::LinuxSocket* operator->() { return &state; }
+};
+
+// The Linux caller supplies flags or an exact held replacement identity;
+// C# creates the actual File, then completes directly into this request.
+// No temporary numeric fd or post-publication metadata write is needed.
+int64_t net_install(uint32_t number, uint64_t a, uint64_t b, SocketView* replace,
+                    const FdRef* input, uint8_t flags, FdRef& installed) {
+    sched::Thread* t = sched::current();
+    if (!t || t->socket_install) return kErrBusy;
+    SocketInstallRequest request{replace ? &replace->ref : nullptr, input, &installed, flags, false};
+    t->socket_install = &request;
+    int64_t result = net_call(number, a, b);
+    t->socket_install = nullptr;
+    if (result < 0) return result;
+    if (!request.used || !installed.file || uint64_t(result) != installed.fd) return kErrIo;
+    return result;
 }
 
-// Puts a socket the C# stack made (fd `made`) in place of `fd`, keeping fd's Linux flags.
-int64_t replace_socket(uint64_t fd, int64_t made, uint8_t kind) {
+int64_t replace_socket(SocketView& socket, uint32_t number, uint64_t a, uint64_t b = 0) {
+    FdRef installed;
+    int64_t made = net_install(number, a, b, &socket, nullptr, 0, installed);
     if (made < 0) return made;
-    Process* p = self();
-    uint8_t flags = p->fd_flags[fd];
-    Process::LinuxSocket s = p->sockets[fd];
-    sys::sys_dup2(uint64_t(made), fd);
-    sys::sys_close(uint64_t(made));
-    p->fd_flags[fd] = flags;
-    s.kind = kind;
-    p->sockets[fd] = s;
-    return 0;
+    socket.ref.take_from(installed);
+    return socket.refresh() ? 0 : kErrBadFd;
 }
 
 bool read_address(uint64_t user, uint64_t length, uint32_t& ip, uint16_t& port) {
@@ -831,22 +834,17 @@ int64_t do_socket(uint64_t domain, uint64_t type, uint64_t protocol) {
     if (kind != 1 && kind != 2) return -EPROTONOSUPPORT;
     vfs::File* f = vfs::open_object("socket", &kPendingSocketOps, nullptr, vfs::kRead | vfs::kWrite);
     if (!f) return -ENOMEM;
-    int64_t fd = sys::install(f, 0);
-    if (fd < 0) return ret(fd);
-    Process* p = self();
-    p->fd_flags[fd] = uint8_t(((type & 0x800) ? kNonBlock : 0) | ((type & 0x80000) ? kCloexec : 0));
-    p->sockets[fd] = {};
-    p->sockets[fd].kind = kind == 1 ? kTcpNew : kUdpNew;
-    return fd;
+    Process::LinuxSocket socket{};
+    socket.kind = kind == 1 ? kTcpNew : kUdpNew;
+    return ret(sys::install(f, 0, sys::linux_fd_flags(uint32_t(type)), socket));
 }
 
 // A UDP socket that has a real C# socket behind it (bound to `port`, 0 = any).
-int64_t ensure_udp(uint64_t fd, uint16_t port) {
-    Process::LinuxSocket* s = socket_of(fd);
+int64_t ensure_udp(SocketView& s, uint16_t port) {
     if (!s) return -ENOTSOCK;
     if (s->kind == kUdp) return 0;
     if (s->kind != kUdpNew) return -EINVAL;
-    return ret(replace_socket(fd, net_call(43, port), kUdp));
+    return ret(replace_socket(s, 43, port));
 }
 
 // ---- AF_UNIX (linux_unix.cpp): the name in a sockaddr_un, messages with SCM_RIGHTS
@@ -933,10 +931,10 @@ int64_t unix_message(uint64_t fd, uint64_t msg, uint64_t flags, bool sending) {
     } else {
         uint32_t capacity = m.control_length > sizeof(CmsgHeader) ? uint32_t((m.control_length - sizeof(CmsgHeader)) / 4) : 0;
         if (capacity > unix::kMaxFilesPerMessage) capacity = unix::kMaxFilesPerMessage;
-        int32_t fds[unix::kMaxFilesPerMessage];
+        FdRef received[unix::kMaxFilesPerMessage];
         uint32_t nfds = 0;
         uint32_t fd_flags = (flags & 0x40000000) ? 0x80000 : 0;  // MSG_CMSG_CLOEXEC
-        r = unix::receive_message(fd, buffer, total, fds, nfds, capacity, fd_flags, block, flags & 2);
+        r = unix::receive_message(fd, buffer, total, received, nfds, capacity, fd_flags, block, flags & 2);
         if (r >= 0) {
             uint64_t at = 0;
             for (uint64_t i = 0; i < m.iov_count && at < uint64_t(r); ++i) {
@@ -950,20 +948,21 @@ int64_t unix_message(uint64_t fd, uint64_t msg, uint64_t flags, bool sending) {
                 at += n;
             }
             uint64_t control_used = 0;
-            if (nfds && m.control) {
+            if (r >= 0 && nfds && m.control) {
                 CmsgHeader h{sizeof(CmsgHeader) + nfds * 4, 1, 1};
-                put(m.control, h);
-                copy_to_user(reinterpret_cast<void*>(m.control + sizeof(CmsgHeader)), fds, nfds * 4);
+                int32_t fds[unix::kMaxFilesPerMessage];
+                for (uint32_t i = 0; i < nfds; ++i) fds[i] = int32_t(received[i].fd);
+                if (!put(m.control, h) ||
+                    !copy_to_user(reinterpret_cast<void*>(m.control + sizeof(CmsgHeader)), fds, nfds * 4))
+                    r = -EFAULT;
                 control_used = (h.length + 7) & ~7ull;
             }
-            put(msg + 40, control_used);  // msg_controllen
             int32_t no_flags = 0;
-            put(msg + 48, no_flags);
-            if (m.name) {
-                uint32_t two = 2;
-                put(msg + 8, two);
-            }
+            if (r >= 0 && (!put(msg + 40, control_used) || !put(msg + 48, no_flags) ||
+                (m.name && !put(msg + 8, uint32_t(2))))) r = -EFAULT;
         }
+        if (r < 0)
+            for (uint32_t i = 0; i < nfds; ++i) fd_close_exact(received[i]);
     }
     heap::free(buffer);
     return r < 0 ? (r == kErrBusy ? -EAGAIN : ret(r)) : r;
@@ -977,24 +976,20 @@ int64_t do_connect(uint64_t fd, uint64_t addr, uint64_t length) {
         int64_t r = unix::connect(fd, name, n, !nonblocking(fd));
         return r == kErrNotFound ? -ECONNREFUSED : r == kErrBusy ? -EAGAIN : ret(r);
     }
-    Process::LinuxSocket* s = socket_of(fd);
+    SocketView s(fd);
     if (!s) return -ENOTSOCK;
     uint32_t ip;
     uint16_t port;
     if (!read_address(addr, length, ip, port)) return -EAFNOSUPPORT;
     if (s->kind == kUdpNew || s->kind == kUdp) {  // only remembers where send() goes
-        if (int64_t e = ensure_udp(fd, 0)) return e;
-        s = socket_of(fd);
+        if (int64_t e = ensure_udp(s, 0)) return e;
         s->ip = ip, s->port = port, s->connected = 1;
-        return 0;
+        return sys::fd_update_socket(s.ref, s.state) ? 0 : -EBADF;
     }
     if (s->kind != kTcpNew) return -EINVAL;  // EISCONN
     // Blocking even for O_NONBLOCK sockets: the connection is up (or refused) when this returns.
-    int64_t made = net_call(40, ip, port);
-    if (made < 0) return made == kErrInterrupted ? -EINTR : -ECONNREFUSED;
-    replace_socket(fd, made, kTcp);
-    s = socket_of(fd);
-    s->ip = ip, s->port = port, s->connected = 1;
+    int64_t made = replace_socket(s, 40, ip, port);
+    if (made < 0) return made == kErrInterrupted ? -EINTR : made == kErrBadFd ? -EBADF : -ECONNREFUSED;
     return 0;
 }
 
@@ -1006,26 +1001,24 @@ int64_t do_bind(uint64_t fd, uint64_t addr, uint64_t length) {
         int64_t r = unix::bind(fd, name, n);
         return r == kErrExists ? -98 /* EADDRINUSE */ : ret(r);
     }
-    Process::LinuxSocket* s = socket_of(fd);
+    SocketView s(fd);
     if (!s) return -ENOTSOCK;
     uint32_t ip;
     uint16_t port;
     if (!read_address(addr, length, ip, port)) return -EAFNOSUPPORT;
-    if (s->kind == kUdpNew) return ensure_udp(fd, port);
+    if (s->kind == kUdpNew) return ensure_udp(s, port);
     s->port = port;
-    return 0;
+    return sys::fd_update_socket(s.ref, s.state) ? 0 : -EBADF;
 }
 
 int64_t do_listen(uint64_t fd) {
     if (unix::is_unix(fd)) return ret(unix::listen(fd));
-    Process::LinuxSocket* s = socket_of(fd);
+    SocketView s(fd);
     if (!s) return -ENOTSOCK;
     if (s->kind != kTcpNew) return -EINVAL;
     uint16_t port = s->port;
-    int64_t made = net_call(41, port);
-    if (made < 0) return -EBUSY;
-    replace_socket(fd, made, kTcp);
-    return 0;
+    int64_t made = replace_socket(s, 41, port);
+    return made < 0 ? (made == kErrBadFd ? -EBADF : -EBUSY) : 0;
 }
 
 int64_t do_accept(uint64_t fd, uint64_t addr, uint64_t length_ptr, uint64_t flags) {
@@ -1034,27 +1027,21 @@ int64_t do_accept(uint64_t fd, uint64_t addr, uint64_t length_ptr, uint64_t flag
         if (r >= 0) unix_address_out(addr, length_ptr, "", 0);
         return r == kErrBusy ? -EAGAIN : ret(r);
     }
-    Process::LinuxSocket* s = socket_of(fd);
+    SocketView s(fd);
     if (!s || s->kind != kTcp) return -EINVAL;
     if (would_block(fd, vfs::kPollIn)) return -EAGAIN;
     uint32_t capacity = 0;
     if (addr && (!length_ptr || !get(length_ptr, capacity))) return -EFAULT;
-    // The C# call writes {ip, port} (8 bytes) to user memory: straight into the caller's buffer.
-    bool peer = addr && capacity >= 8;
-    int64_t made = net_call(42, fd, peer ? addr : 0);
+    // Native backend supplies actual accepted peer data at publication.
+    // No user-memory round trip for descriptor flags or socket metadata.
+    FdRef accepted;
+    int64_t made = net_install(42, fd, 0, nullptr, &s.ref, sys::linux_fd_flags(uint32_t(flags)), accepted);
     if (made < 0) return ret(made);
-    Process* p = self();
-    p->fd_flags[made] = uint8_t(((flags & 0x800) ? kNonBlock : 0) | ((flags & 0x80000) ? kCloexec : 0));
-    p->sockets[made] = {};
-    p->sockets[made].kind = kTcp;
-    p->sockets[made].connected = 1;
-    if (peer) {
-        uint32_t raw[2];
-        if (copy_from_user(raw, reinterpret_cast<void*>(addr), 8)) {
-            p->sockets[made].ip = raw[0];
-            p->sockets[made].port = uint16_t(raw[1]);
-            write_address(addr, length_ptr, raw[0], uint16_t(raw[1]));
-        }
+    Process::LinuxSocket peer{};
+    if (!sys::fd_snapshot(accepted, nullptr, nullptr, &peer)) return -EBADF;
+    if (addr && capacity >= 8) {
+        int64_t e = write_address(addr, length_ptr, peer.ip, peer.port);
+        if (e < 0) { fd_close_exact(accepted); return e; }
     }
     return made;
 }
@@ -1087,12 +1074,11 @@ int64_t unix_simple(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t flag
 }
 
 int64_t do_sendto(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t addr, uint64_t addr_length) {
-    Process::LinuxSocket* s = socket_of(fd);
+    SocketView s(fd);
     if (!s) return do_write(fd, buffer, length);  // send() on something else
     if (s->kind == kTcp) return do_write(fd, buffer, length);
     if (s->kind == kTcpNew) return -ENOTCONN;
-    if (int64_t e = ensure_udp(fd, 0)) return e;
-    s = socket_of(fd);
+    if (int64_t e = ensure_udp(s, 0)) return e;
     uint32_t ip = s->ip;
     uint16_t port = s->port;
     if (addr && !read_address(addr, addr_length, ip, port)) return -EAFNOSUPPORT;
@@ -1101,7 +1087,7 @@ int64_t do_sendto(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t addr, 
 }
 
 int64_t do_recvfrom(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t addr, uint64_t length_ptr) {
-    Process::LinuxSocket* s = socket_of(fd);
+    SocketView s(fd);
     bool dontwait = flags & 0x40;
     if (!s || s->kind == kTcp) {
         if (dontwait && !nonblocking(fd)) {
@@ -1116,7 +1102,7 @@ int64_t do_recvfrom(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t flag
         return r;
     }
     if (s->kind == kTcpNew) return -ENOTCONN;
-    if (int64_t e = ensure_udp(fd, 0)) return e;
+    if (int64_t e = ensure_udp(s, 0)) return e;
     if (would_block(fd, vfs::kPollIn)) return -EAGAIN;
     if (dontwait) {
         vfs::File* f = take(fd);
@@ -1179,7 +1165,7 @@ int64_t do_sockopt(uint64_t fd, uint64_t level, uint64_t name, uint64_t value, u
         uint32_t four = 4;
         return put(value, v) && put(length_ptr, four) ? 0 : -EFAULT;
     }
-    Process::LinuxSocket* s = socket_of(fd);
+    SocketView s(fd);
     if (!s) return -ENOTSOCK;
     if (!value || !length_ptr) return 0;
     int32_t v = 0;
@@ -1196,7 +1182,7 @@ int64_t do_sockname(uint64_t fd, uint64_t addr, uint64_t length_ptr, bool peer) 
         unix::name_of(fd, peer, name, n);
         return unix_address_out(addr, length_ptr, name, n);
     }
-    Process::LinuxSocket* s = socket_of(fd);
+    SocketView s(fd);
     if (!s) return -ENOTSOCK;
     if (peer && !s->connected) return -ENOTCONN;
     return write_address(addr, length_ptr, peer ? s->ip : 0, peer ? s->port : 0);
@@ -1596,48 +1582,19 @@ int64_t remove_op(const char* p) { return vfs::remove(p); }
 int64_t chdir_op(const char* p) { return vfs::chdir(p); }
 
 int64_t do_pipe(uint64_t out, uint64_t flags) {
-    int32_t fds[2];
-    int64_t r = sys::sys_pipe(out);
-    if (r < 0) return ret(r);
-    if (!copy_from_user(fds, reinterpret_cast<void*>(out), 8)) return -EFAULT;
-    Process* p = self();
-    uint8_t f = uint8_t(((flags & 0x800) ? kNonBlock : 0) | ((flags & 0x80000) ? kCloexec : 0));
-    p->fd_flags[fds[0]] = p->fd_flags[fds[1]] = f;
-    return 0;
+    return ret(sys::sys_pipe(out, sys::linux_fd_flags(uint32_t(flags))));
 }
 
 int64_t do_dup3(uint64_t fd, uint64_t target, uint64_t flags) {
     if (fd == target) return -EINVAL;
-    int64_t r = sys::sys_dup2(fd, target);
-    if (r < 0) return ret(r);
-    Process* p = self();
-    p->fd_flags[target] = (flags & 0x80000) ? kCloexec : 0;
-    p->sockets[target] = p->sockets[fd];
-    return r;
+    return ret(sys::duplicate_to(fd, target, sys::linux_fd_flags(uint32_t(flags)) & kCloexec));
 }
 
-int64_t do_dup(uint64_t fd) {
-    int64_t r = sys::sys_dup(fd);
-    if (r >= 0) self()->sockets[r] = self()->sockets[fd];
-    return ret(r);
-}
+int64_t do_dup(uint64_t fd) { return ret(sys::sys_dup(fd)); }
 
-int64_t do_dup2(uint64_t fd, uint64_t target) {
-    int64_t r = sys::sys_dup2(fd, target);
-    if (r >= 0 && fd != target) self()->sockets[target] = self()->sockets[fd];
-    return ret(r);
-}
+int64_t do_dup2(uint64_t fd, uint64_t target) { return ret(sys::sys_dup2(fd, target)); }
 
-int64_t do_close(uint64_t fd) {
-    int64_t r = sys::sys_close(fd);
-    if (r == 0) {
-        Process* p = self();
-        p->fd_flags[fd] = 0;
-        p->dir_index[fd] = 0;
-        p->sockets[fd] = {};
-    }
-    return ret(r);
-}
+int64_t do_close(uint64_t fd) { return ret(sys::sys_close(fd)); }
 
 int64_t do_sleep(uint64_t request, uint64_t remaining) {
     Timespec t;
@@ -1661,11 +1618,6 @@ int64_t do_clock_sleep(uint64_t clock, uint64_t flags, uint64_t request, uint64_
 }
 
 }  // namespace
-
-void set_fd_flags(int64_t fd, uint32_t flags) {
-    if (fd < 0 || fd >= int64_t(kMaxFiles)) return;
-    self()->fd_flags[fd] = uint8_t(((flags & 0x800) ? kNonBlock : 0) | ((flags & 0x80000) ? kCloexec : 0));
-}
 
 // ---------------------------------------------------------------- public
 
@@ -1762,9 +1714,16 @@ uint64_t dispatch(SyscallFrame* f) {
                 r = -EOPNOTSUPP;
                 break;
             }
-            int32_t fds[2];
-            r = ret(unix::pair(int(b & 0xF), uint32_t(b), fds));
-            if (r == 0 && !copy_to_user(reinterpret_cast<void*>(d), fds, 8)) r = -EFAULT;
+            FdRef a_ref, b_ref;
+            r = ret(unix::pair(int(b & 0xF), uint32_t(b), a_ref, b_ref));
+            if (r == 0) {
+                int32_t fds[2] = {int32_t(a_ref.fd), int32_t(b_ref.fd)};
+                if (!copy_to_user(reinterpret_cast<void*>(d), fds, sizeof(fds))) {
+                    fd_close_exact(a_ref);
+                    fd_close_exact(b_ref);
+                    r = -EFAULT;
+                }
+            }
             break;
         }
         case 48: {
@@ -1772,7 +1731,7 @@ uint64_t dispatch(SyscallFrame* f) {
                 r = ret(unix::shutdown(a, int(b)));
                 break;
             }
-            Process::LinuxSocket* s = socket_of(a);
+            SocketView s(a);
             r = !s ? -ENOTSOCK : s->kind != kTcp ? 0 : (b >= 1 ? ret(net_call(48, a)) : 0);
             break;
         }
@@ -1780,7 +1739,7 @@ uint64_t dispatch(SyscallFrame* f) {
         case 50: r = do_listen(a); break;
         case 51: r = do_sockname(a, b, c, false); break;
         case 52: r = do_sockname(a, b, c, true); break;
-        case 54: r = socket_of(a) || unix::is_unix(a) ? 0 : -ENOTSOCK; break;  // setsockopt: accepted, ignored
+        case 54: r = SocketView(a) || unix::is_unix(a) ? 0 : -ENOTSOCK; break;  // setsockopt: accepted, ignored
         case 55: r = do_sockopt(a, b, c, d, e); break;
         case 56: r = do_clone(f, a, b, c, d, e); break;
         case 57: r = ret(fork_current(f, 0, false)); break;  // fork

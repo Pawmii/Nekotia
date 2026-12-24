@@ -25,6 +25,16 @@ bool deliver(Frame* f);
 extern template bool deliver<SyscallFrame>(SyscallFrame* f);
 }  // namespace sig
 
+// Scoped by the calling Linux syscall's kernel thread only. The C# backend
+// completes it exactly once with the real new File and native peer data.
+struct SocketInstallRequest {
+    const FdRef* replace;
+    const FdRef* input;
+    FdRef* installed;
+    uint8_t flags;
+    bool used;
+};
+
 namespace sys {
 vfs::File* take(uint64_t fd);
 constexpr uint8_t kFdNonBlock = 1, kFdCloexec = 2;
