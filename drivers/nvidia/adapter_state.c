@@ -17,6 +17,8 @@ struct NekoNvAdapterState {
     nv_state_t native;
     struct NekoNvPciSnapshot pci;
     struct NekoNvDmaTopologyReport topology;
+    uint64_t reservation_token;
+    enum NekoNvPciReservationStatus reservation_status;
     NvU32 boot42;
     NvU32 chip_id;
 };
@@ -189,6 +191,26 @@ struct NekoNvAdapterState *neko_nv_adapter_create(uint32_t index, uint32_t boot4
         else neko_nv_log("[nvidia] failed pending DMA state quarantined\n");
         return NULL;
     }
+    // Try a cooperative software reservation after the actual read-only probe
+    // and pending (ungranted) DMA negotiation. Primary/unknown display or
+    // active firmware sources block it; retain the truthful read-only adapter.
+    state->reservation_status = neko_nv_pci_reserve_preattach(index, p.handle, state, &state->reservation_token);
+    switch (state->reservation_status)
+    {
+        case NEKO_NV_RES_RESERVED:
+            neko_nv_log("[nvidia] software PCI preattach reservation held; DMA/IRQ/device ownership not granted\n"); break;
+        case NEKO_NV_RES_ACTIVE_DISPLAY:
+        case NEKO_NV_RES_UNKNOWN_DISPLAY:
+            neko_nv_log("[nvidia] PCI preattach blocked: active or unknown display provenance\n"); break;
+        case NEKO_NV_RES_ACTIVE_DMA:
+            neko_nv_log("[nvidia] PCI preattach blocked: firmware bus mastering enabled\n"); break;
+        case NEKO_NV_RES_ACTIVE_INTERRUPT:
+            neko_nv_log("[nvidia] PCI preattach blocked: existing interrupt source not disabled\n"); break;
+        case NEKO_NV_RES_BUSY:
+            neko_nv_log("[nvidia] PCI preattach blocked: another software reservation\n"); break;
+        default:
+            neko_nv_log("[nvidia] PCI preattach unavailable: device/ resource validation failed\n"); break;
+    }
     adapters[index] = state;
     return state;
 }
@@ -208,6 +230,16 @@ void neko_nv_adapter_destroy(struct NekoNvAdapterState *state)
         neko_nv_log("[nvidia] refusing preattach state destruction after ownership change\n");
         return;
     }
+    if (state->reservation_token)
+    {
+        if (!neko_nv_pci_release_preattach(state->pci.index, state, state->reservation_token))
+        {
+            neko_nv_log("[nvidia] refusing to free live software PCI reservation\n");
+            return;
+        }
+        state->reservation_token = 0;
+        state->reservation_status = NEKO_NV_RES_NONE;
+    }
     neko_nv_dma_detach_pending(&state->native);
     if (state->native.dma_dev)
     {
@@ -218,6 +250,15 @@ void neko_nv_adapter_destroy(struct NekoNvAdapterState *state)
     state->native.handle = NULL;
     state->native.os_state = NULL;
     neko_nv_free(state);
+}
+
+uint32_t neko_nv_adapter_reservation_status(const struct NekoNvAdapterState *state)
+{
+    if (!member(state)) return NEKO_NV_RES_INVALID;
+    if (state->reservation_status == NEKO_NV_RES_RESERVED &&
+        !neko_nv_pci_reservation_current(state->pci.index, state, state->reservation_token))
+        return NEKO_NV_RES_STALE;
+    return state->reservation_status;
 }
 
 int neko_nv_adapter_state_check(const struct NekoNvAdapterState *state)
@@ -243,6 +284,12 @@ int neko_nv_adapter_state_check(const struct NekoNvAdapterState *state)
         current.incomplete != state->topology.incomplete ||
         current.reserved_constraints != state->topology.reserved_constraints ||
         current.constraints_unknown != state->topology.constraints_unknown)
+        return 0;
+    // Reservation is a live software exclusion, never sufficient hardware
+    // authority. If initially blocked, no token exists; if held it must remain
+    // current under fresh quiescence and display checks.
+    if ((state->reservation_status == NEKO_NV_RES_RESERVED) != !!state->reservation_token ||
+        (state->reservation_token && neko_nv_adapter_reservation_status(state) != NEKO_NV_RES_RESERVED))
         return 0;
     // The pending width remains a *requirement*, not a DMA grant.
     uint32_t bits;

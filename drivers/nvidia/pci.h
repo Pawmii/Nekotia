@@ -43,6 +43,20 @@ struct NekoNvPciSnapshot {
 };
 enum NekoNvPciResult neko_nv_pci_snapshot(uint32_t index, struct NekoNvPciSnapshot *out);
 
+// Cooperative reservation of a genuine preattach adapter. This never
+// authorizes PCI writes, interrupts, BAR mutation, DMA, or display takeover.
+enum NekoNvPciReservationStatus {
+    NEKO_NV_RES_NONE, NEKO_NV_RES_RESERVED, NEKO_NV_RES_INVALID, NEKO_NV_RES_BUSY,
+    NEKO_NV_RES_ACTIVE_DISPLAY, NEKO_NV_RES_UNKNOWN_DISPLAY, NEKO_NV_RES_ACTIVE_DMA,
+    NEKO_NV_RES_ACTIVE_INTERRUPT, NEKO_NV_RES_INVALID_CONFIG, NEKO_NV_RES_RESOURCE_CONFLICT,
+    NEKO_NV_RES_EXHAUSTED, NEKO_NV_RES_STALE
+};
+enum NekoNvPciReservationStatus neko_nv_pci_reserve_preattach(uint32_t index, void *handle,
+                                                            const void *owner, uint64_t *token);
+int neko_nv_pci_reservation_current(uint32_t index, const void *owner, uint64_t token);
+int neko_nv_pci_release_preattach(uint32_t index, const void *owner, uint64_t token);
+int neko_nv_pci_reservation_check(int profile);
+
 // Signed module diagnostic; all checks are non-mutating (including on real hardware).
 int neko_nv_pci_check(void);
 int neko_nv_pci_check_abi(uint32_t domain, uint8_t bus, uint8_t slot, uint8_t function,

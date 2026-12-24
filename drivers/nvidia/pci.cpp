@@ -33,6 +33,7 @@ NekoNvPciResult result(pci::ConfigResult r) {
         case pci::ConfigResult::Unsupported: return NEKO_NV_PCI_UNSUPPORTED;
         case pci::ConfigResult::Gone: return NEKO_NV_PCI_GONE;
         case pci::ConfigResult::IoError: return NEKO_NV_PCI_IO;
+        case pci::ConfigResult::Reserved: return NEKO_NV_PCI_NOT_READY;
     }
     return NEKO_NV_PCI_IO;
 }
@@ -171,6 +172,99 @@ extern "C" NekoNvPciResult neko_nv_pci_snapshot(uint32_t index, NekoNvPciSnapsho
     if (!snap.handle) return NEKO_NV_PCI_GONE;
     *out = snap;
     return NEKO_NV_PCI_OK;
+}
+
+namespace {
+using RR = pci::ReservationResult;
+using RP = pci::ReservationPurpose;
+static_assert(uint32_t(RR::Reserved) == NEKO_NV_RES_RESERVED);
+static_assert(uint32_t(RR::Stale) == NEKO_NV_RES_STALE);
+}
+
+extern "C" NekoNvPciReservationStatus neko_nv_pci_reserve_preattach(uint32_t index, void* handle,
+                                                                     const void* owner, uint64_t* token) {
+    if (!token) return NEKO_NV_RES_INVALID;
+    *token = 0;
+    int32_t live = index_of(handle);
+    if (live < 0 || uint32_t(live) != index || pci::get(index)->device_id != 0x2504)
+        return NEKO_NV_RES_INVALID;
+    return static_cast<NekoNvPciReservationStatus>(pci::reserve(index, owner, RP::Preattach, *token));
+}
+
+extern "C" int neko_nv_pci_reservation_current(uint32_t index, const void* owner, uint64_t token) {
+    return pci::reservation_current(index, owner, RP::Preattach, token);
+}
+
+extern "C" int neko_nv_pci_release_preattach(uint32_t index, const void* owner, uint64_t token) {
+    return pci::release_reservation(index, owner, RP::Preattach, token);
+}
+
+extern "C" int neko_nv_pci_reservation_check(int profile) {
+    if (profile < 0 || profile > 1) return 0;
+    uint8_t owner = 0, stranger = 0;
+    bool legacy = false;
+    uint32_t fixture = pci::kMaxDevices;
+    for (uint32_t i = 0; i < pci::count(); ++i) {
+        const auto* d = pci::get(i);
+        if (pci::reservation_purpose(i) == RP::LegacyProbe) {
+            uint64_t token = 9;
+            if (pci::reserve(i, &owner, RP::LegacyProbe, token) != RR::Busy || token ||
+                pci::release_reservation(i, &owner, RP::LegacyProbe, 1)) return 0;
+            legacy = true;
+        }
+        if (d->vendor_id == 0x1b36 && d->device_id == 0x0005) fixture = i;
+    }
+    // Must observe a real existing PCI probe reservation, not build a fake
+    // GPU/device. Fixture profile requires actual unbound QEMU testdev.
+    if (!legacy || fixture >= pci::count() || pci::reservation_purpose(fixture) != RP::None) return 0;
+    uint64_t token = 0, duplicate = 7;
+    auto r = pci::reserve(fixture, &owner, RP::Preattach, token);
+    if (!profile) {
+        // Stock VGA has a display; disjoint CPU memory does not prove scanout
+        // ownership. An actual preattach grant would be an unsafe failure.
+        if (r == RR::Reserved) {
+            pci::release_reservation(fixture, &owner, RP::Preattach, token);
+            return 0;
+        }
+        if (token || (r != RR::ActiveDisplay && r != RR::UnknownDisplay)) return 0;
+        term::write("[nvidia] active/unknown display prevents PCI preattach reservation\n");
+        // A software legacy reservation on this unclaimed fixture tests the
+        // generic registry lifetime only. No legacy probe/hardware access.
+        if (pci::reserve(fixture, &owner, RP::LegacyProbe, token) != RR::Reserved || !token)
+            return 0;
+        bool valid = pci::reservation_current(fixture, &owner, RP::LegacyProbe, token) &&
+            pci::reserve(fixture, &owner, RP::LegacyProbe, duplicate) == RR::Busy && !duplicate &&
+            !pci::release_reservation(fixture, &stranger, RP::LegacyProbe, token) &&
+            !pci::release_reservation(fixture, &owner, RP::Preattach, token);
+        uint64_t first = token;
+        if (!pci::release_reservation(fixture, &owner, RP::LegacyProbe, token) || !valid ||
+            pci::reservation_current(fixture, &owner, RP::LegacyProbe, token)) return 0;
+        if (pci::reserve(fixture, &owner, RP::LegacyProbe, token) != RR::Reserved) return 0;
+        valid = token != first && !pci::release_reservation(fixture, &owner, RP::LegacyProbe, first);
+        return pci::release_reservation(fixture, &owner, RP::LegacyProbe, token) && valid;
+    }
+    if (r != RR::Reserved || !token) {
+        term::write("[nvidia] headless fixture reservation denied, reason ");
+        term::write_udec(uint32_t(r)); term::write("\n");
+        return 0;
+    }
+    // Genuine headless/quiescent fixture: protected reservation permits only
+    // read-only observation. The guarded mutation request is rejected before IO.
+    uint32_t command = 0, after = 0;
+    bool valid = pci::reservation_current(fixture, &owner, RP::Preattach, token) &&
+        pci::reserve(fixture, &stranger, RP::LegacyProbe, duplicate) == RR::Busy && !duplicate &&
+        !pci::release_reservation(fixture, &stranger, RP::Preattach, token) &&
+        pci::config_read(fixture, 4, 2, command) == pci::ConfigResult::Ok &&
+        pci::config_write(fixture, 4, 2, command) == pci::ConfigResult::Reserved &&
+        !pci::map_bar(fixture, 0) &&
+        pci::config_read(fixture, 4, 2, after) == pci::ConfigResult::Ok && command == after;
+    // No IRQ programming attempt even in the test. Confirm no enabled or
+    // newly-routed source from this software reservation; hardware untouched.
+    if (!pci::release_reservation(fixture, &owner, RP::Preattach, token) || !valid ||
+        pci::reservation_purpose(fixture) != RP::None ||
+        pci::reservation_current(fixture, &owner, RP::Preattach, token)) return 0;
+    term::write("[nvidia] headless PCI fixture preattach reservation checked/released; DMA and IRQ ungranted\n");
+    return 1;
 }
 
 extern "C" int neko_nv_pci_check() {

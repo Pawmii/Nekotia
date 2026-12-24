@@ -47,11 +47,26 @@ int32_t find_class(uint8_t class_code, uint8_t subclass, uint32_t start = 0);
 
 // Configuration space of an enumerated function. ECAM is per segment/bus, not global.
 uint32_t config_size(uint32_t index);  // 4096 PCIe+ECAM, 256 conventional/legacy, 0 if unavailable
-enum class ConfigResult : uint8_t { Ok, InvalidDevice, InvalidArgument, Unsupported, Gone, IoError };
+enum class ConfigResult : uint8_t { Ok, InvalidDevice, InvalidArgument, Unsupported, Gone, IoError, Reserved };
 // No address masking, truncation or wide read/modify/write for sub-dword access.
 // Verify the cached vendor/device ID against the live function before each access.
 ConfigResult config_read(uint32_t index, uint32_t offset, uint32_t width, uint32_t& value);
 ConfigResult config_write(uint32_t index, uint32_t offset, uint32_t width, uint32_t value);
+
+// Cooperative software reservations among native signed kernel drivers.
+// LegacyProbe reserves an attempted probe (including partial initialization),
+// NOT a successfully attached/quiescent device. Preattach protects a checked
+// headless, quiescent function from legacy mutation. Neither grants DMA or
+// hardware ownership, and Preattach grants no configuration or MMIO writes.
+enum class ReservationPurpose : uint8_t { None, LegacyProbe, Preattach };
+enum class ReservationResult : uint8_t {
+    None, Reserved, InvalidDevice, Busy, ActiveDisplay, UnknownDisplay,
+    ActiveDma, ActiveInterrupt, InvalidConfig, ResourceConflict, Exhausted, Stale
+};
+ReservationResult reserve(uint32_t index, const void* owner, ReservationPurpose purpose, uint64_t& token);
+ReservationPurpose reservation_purpose(uint32_t index);
+bool reservation_current(uint32_t index, const void* owner, ReservationPurpose purpose, uint64_t token);
+bool release_reservation(uint32_t index, const void* owner, ReservationPurpose purpose, uint64_t token);
 
 // Configuration registers of device `index` (offsets must be aligned to the access size).
 uint32_t read32(uint32_t index, uint16_t offset);

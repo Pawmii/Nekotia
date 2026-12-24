@@ -19,6 +19,18 @@ uint16_t g_config_sizes[kMaxDevices];
 uint32_t g_count = 0;
 bool g_scanned_buses[256];
 sync::SpinLock g_legacy_lock;  // 0xCF8 address + 0xCFC data must not interleave
+struct Reservation {
+    const void* owner;
+    uint64_t token;
+    ReservationPurpose purpose;
+};
+Reservation g_reservations[kMaxDevices]{};
+sync::SpinLock g_reservation_lock;
+uint64_t g_next_token = 1; // never reuse an exact generation, including after module reload
+
+bool protected_preattach(uint32_t index) {
+    return index < g_count && g_reservations[index].purpose == ReservationPurpose::Preattach;
+}
 
 // ECAM is associated with a segment and bus range. Do not fall back to port I/O
 // if that segment/bus has ECAM but mapping the function fails.
@@ -302,11 +314,212 @@ ConfigResult config_read(uint32_t index, uint32_t offset, uint32_t width, uint32
         ? ConfigResult::Ok : ConfigResult::IoError;
 }
 
+namespace {
+using R = ReservationResult;
+using P = ReservationPurpose;
+
+bool overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m) {
+    return a < b + m && b < a + n;
+}
+
+// Conservative resource snapshot: all assigned live apertures must agree with
+// the boot inventory and not overlap other functions or ECAM. This is metadata
+// validation only, not permission to map the physical pages.
+R aperture_spans(uint32_t index, display::ApertureSpan (&spans)[6], uint32_t& count) {
+    const auto* d = dev_at(index);
+    count = 0;
+    if (!d || d->header_type != 0) return R::InvalidDevice;
+    for (uint32_t b = 0; b < 6; ++b) {
+        uint64_t base = d->bar_address[b], bytes = d->bar_size[b];
+        uint8_t flags = d->bar_flags[b];
+        if (!bytes) {
+            if (base || flags) return R::InvalidConfig;
+            continue;
+        }
+        if (!base || bytes > ~uint64_t(0) - base || (bytes & (bytes - 1)) || (base & (bytes - 1)))
+            return R::ResourceConflict;
+        uint32_t raw;
+        if (config_read(index, 0x10 + b * 4, 4, raw) != ConfigResult::Ok) return R::InvalidConfig;
+        bool io = flags & kBarIo;
+        uint64_t live = raw & (io ? ~3u : ~0xFu);
+        if (bool(raw & 1) != io) return R::InvalidConfig;
+        if (io) {
+            if (flags != kBarIo || base >= 0x10000 || bytes > 0x10000 - base) return R::InvalidConfig;
+        } else {
+            if ((flags & ~(kBar64 | kBarPrefetchable)) || base >= (1ull << 52) ||
+                bytes > (1ull << 52) - base || bool(raw & 8) != bool(flags & kBarPrefetchable))
+                return R::InvalidConfig;
+            if (flags & kBar64) {
+                uint32_t high;
+                if (((raw >> 1) & 3) != 2 || b >= 5 || d->bar_size[b + 1] || d->bar_address[b + 1] ||
+                    d->bar_flags[b + 1] || config_read(index, 0x14 + b * 4, 4, high) != ConfigResult::Ok)
+                    return R::InvalidConfig;
+                live |= uint64_t(high) << 32;
+            } else if (((raw >> 1) & 3) != 0 || base >= (1ull << 32) || bytes > (1ull << 32) - base)
+                return R::InvalidConfig;
+            for (uint32_t e = 0; e < g_ecam_count; ++e) {
+                uint64_t span = (uint64_t(g_ecam[e].end_bus) - g_ecam[e].start_bus + 1) << 20;
+                if (overlaps(base, bytes, g_ecam[e].phys, span)) return R::ResourceConflict;
+            }
+            spans[count++] = {base, bytes};
+        }
+        if (live != base) return R::InvalidConfig;
+        for (uint32_t i = 0; i < g_count; ++i) {
+            const auto& other = g_devices[i];
+            for (uint32_t j = 0; j < 6; ++j) {
+                if (i == index && j == b) continue;
+                uint64_t a = other.bar_address[j], n = other.bar_size[j];
+                if (!a || !n || bool(other.bar_flags[j] & kBarIo) != io) continue;
+                if (n > ~uint64_t(0) - a || overlaps(base, bytes, a, n)) return R::ResourceConflict;
+            }
+        }
+        if (flags & kBar64) ++b;
+    }
+    return count ? R::Reserved : R::ResourceConflict;
+}
+
+R display_available(uint32_t index) {
+    // The registry only needs candidate physical memory spans for its factual
+    // report. An active or ambiguous display takes precedence over optional
+    // resource failures; a Headless result still requires the full live
+    // aperture validation in quiescent_preattach under the reservation lock.
+    const auto* d = dev_at(index);
+    if (!d) return R::InvalidDevice;
+    display::ApertureSpan spans[6]{};
+    uint32_t count = 0;
+    for (uint32_t b = 0; b < 6; ++b) {
+        uint64_t base = d->bar_address[b], bytes = d->bar_size[b];
+        if (!base || !bytes || (d->bar_flags[b] & kBarIo)) continue;
+        if (bytes > ~uint64_t(0) - base) return R::UnknownDisplay;
+        spans[count++] = {base, bytes};
+    }
+    if (!count) return R::UnknownDisplay;
+    display::ActiveDisplayReport report{};
+    display::active_display_report(spans, count, report);
+    switch (report.relation) {
+        case display::ActiveDisplayRelation::Headless: return R::Reserved;
+        case display::ActiveDisplayRelation::Overlap: return R::ActiveDisplay;
+        // Disjoint CPU-visible memory alone does NOT prove whether a GPU
+        // powers a scanout. Do not reserve any potentially active display.
+        case display::ActiveDisplayRelation::DisjointKnownMemory:
+        case display::ActiveDisplayRelation::Unknown: return R::UnknownDisplay;
+    }
+    return R::UnknownDisplay;
+}
+
+R quiescent_preattach(uint32_t index) {
+    const auto* d = dev_at(index);
+    if (!d || d->header_type != 0) return R::InvalidDevice;
+    auto read = [&](uint32_t off, uint32_t width, uint32_t& value) {
+        return config_read(index, off, width, value) == ConfigResult::Ok;
+    };
+    uint32_t cmd, status, irq;
+    if (!read(4, 2, cmd) || !read(6, 2, status) || !read(0x3C, 2, irq) ||
+        uint8_t(irq >> 8) != d->irq_pin || d->irq_pin > 4)
+        return R::InvalidConfig;
+    if (cmd & 4) return R::ActiveDma; // no clearing firmware bus mastering
+    // Legacy INTx source is absent or currently disabled; never mask it here.
+    if ((status & 8) || (d->irq_pin && !(cmd & 0x400))) return R::ActiveInterrupt;
+    if (status & 0x10) {
+        uint32_t at;
+        if (!read(0x34, 1, at)) return R::InvalidConfig;
+        uint64_t seen = 0;
+        while (at) {
+            if (at < 0x40 || at > 0xFC || (at & 3) || (seen & (1ull << (at / 4)))) return R::InvalidConfig;
+            seen |= 1ull << (at / 4);
+            uint32_t hdr;
+            if (!read(at, 4, hdr)) return R::InvalidConfig;
+            uint32_t cap = hdr & 0xFF, ctrl = hdr >> 16;
+            if ((cap == 0x05 && (ctrl & 1)) || (cap == 0x11 && (ctrl & 0x8000)))
+                return R::ActiveInterrupt;
+            if (cap == 0x01) {
+                uint32_t pm;
+                if (at > 0xF8 || !read(at + 4, 2, pm) || (pm & 3)) return R::InvalidConfig;
+            }
+            at = (hdr >> 8) & 0xFF;
+        }
+    }
+    display::ApertureSpan spans[6]{};
+    uint32_t count;
+    return aperture_spans(index, spans, count);
+}
+} // namespace
+
+ReservationResult reserve(uint32_t index, const void* owner, ReservationPurpose purpose, uint64_t& token) {
+    token = 0;
+    if (!owner || (purpose != P::LegacyProbe && purpose != P::Preattach) || !dev_at(index))
+        return R::InvalidDevice;
+    // Do not call display while holding the reservation lock (callbacks may
+    // call PCI). Check competing reservations before optional provenance work.
+    {
+        sync::ScopedLock guard(g_reservation_lock);
+        if (g_reservations[index].purpose != P::None) return R::Busy;
+    }
+    if (purpose == P::Preattach) {
+        R r = display_available(index);
+        if (r != R::Reserved) return r;
+    }
+    {
+        sync::ScopedLock guard(g_reservation_lock);
+        if (g_reservations[index].purpose != P::None) return R::Busy;
+        uint32_t id;
+        if (config_read(index, 0, 4, id) != ConfigResult::Ok) return R::InvalidDevice;
+        if (purpose == P::Preattach) {
+            R r = quiescent_preattach(index);
+            if (r != R::Reserved) return r;
+        }
+        if (!g_next_token) return R::Exhausted;
+        token = g_next_token++;
+        g_reservations[index] = {owner, token, purpose};
+    }
+    if (purpose == P::Preattach) {
+        // Recheck after publishing the software exclusion. A later display
+        // change still cannot authorize hardware work: reservation_current
+        // requires fresh provenance and no source activation. No writes here.
+        R r = display_available(index);
+        if (r != R::Reserved) {
+            release_reservation(index, owner, purpose, token);
+            token = 0;
+            return r;
+        }
+    }
+    return R::Reserved;
+}
+
+ReservationPurpose reservation_purpose(uint32_t index) {
+    sync::ScopedLock guard(g_reservation_lock);
+    return index < g_count ? g_reservations[index].purpose : P::None;
+}
+
+bool reservation_current(uint32_t index, const void* owner, ReservationPurpose purpose, uint64_t token) {
+    if (!owner || !token || !dev_at(index)) return false;
+    if (purpose == P::Preattach && display_available(index) != R::Reserved) return false;
+    sync::ScopedLock guard(g_reservation_lock);
+    const auto& r = g_reservations[index];
+    if (r.owner != owner || r.token != token || r.purpose != purpose) return false;
+    uint32_t id;
+    return config_read(index, 0, 4, id) == ConfigResult::Ok &&
+           (purpose != P::Preattach || quiescent_preattach(index) == R::Reserved);
+}
+
+bool release_reservation(uint32_t index, const void* owner, ReservationPurpose purpose, uint64_t token) {
+    if (!owner || !token || !dev_at(index)) return false;
+    sync::ScopedLock guard(g_reservation_lock);
+    auto& r = g_reservations[index];
+    if (r.owner != owner || r.token != token || r.purpose != purpose) return false;
+    // Only software lifetime is released. The caller must already have removed
+    // all its callbacks/mappings/sources; we do not claim to disable hardware.
+    r = {};
+    return true;
+}
+
 ConfigResult config_write(uint32_t index, uint32_t offset, uint32_t width, uint32_t value) {
+    sync::ScopedLock guard(g_reservation_lock);
     const Device* d;
     ConfigResult result = validate_config(index, offset, width, d);
     if (result != ConfigResult::Ok) return result;
     if ((width == 1 && value > 0xFF) || (width == 2 && value > 0xFFFF)) return ConfigResult::InvalidArgument;
+    if (protected_preattach(index)) return ConfigResult::Reserved;
     return raw_write(d->segment, d->bus, d->device, d->function, offset, width, value)
         ? ConfigResult::Ok : ConfigResult::IoError;
 }
@@ -338,6 +551,8 @@ void write16(uint32_t index, uint16_t offset, uint16_t value) {
 }
 
 void enable(uint32_t index, bool memory, bool io, bool bus_master) {
+    sync::ScopedLock guard(g_reservation_lock);
+    if (protected_preattach(index)) return;
     uint16_t command = read16(index, 0x04);
     if (io) command |= 1;
     if (memory) command |= 2;
@@ -365,6 +580,8 @@ volatile uint32_t* msix_table(uint32_t index, uint8_t cap) {
 }  // namespace
 
 uint32_t msix_enable(uint32_t index) {
+    sync::ScopedLock guard(g_reservation_lock);
+    if (protected_preattach(index)) return 0;
     uint8_t cap = find_capability(index, 0x11);
     if (!cap) return 0;
     uint16_t control = read16(index, uint16_t(cap + 2));
@@ -379,6 +596,8 @@ uint32_t msix_enable(uint32_t index) {
 }
 
 bool msix_route(uint32_t index, uint32_t entry, uint8_t vector) {
+    sync::ScopedLock guard(g_reservation_lock);
+    if (protected_preattach(index)) return false;
     uint8_t cap = find_capability(index, 0x11);
     if (!cap || entry > (read16(index, uint16_t(cap + 2)) & 0x7FFu)) return false;
     volatile uint32_t* e = msix_table(index, cap);
@@ -393,6 +612,8 @@ bool msix_route(uint32_t index, uint32_t entry, uint8_t vector) {
 }
 
 bool msi_enable(uint32_t index, uint8_t vector) {
+    sync::ScopedLock guard(g_reservation_lock);
+    if (protected_preattach(index)) return false;
     uint8_t cap = find_capability(index, 0x05);
     if (!cap) return false;
     uint16_t control = read16(index, uint16_t(cap + 2));
@@ -410,6 +631,8 @@ bool msi_enable(uint32_t index, uint8_t vector) {
 }
 
 void* map_bar(uint32_t index, uint32_t bar) {
+    sync::ScopedLock guard(g_reservation_lock);
+    if (protected_preattach(index)) return nullptr;
     const Device* d = dev_at(index);
     if (!d || bar >= 6 || (d->bar_flags[bar] & kBarIo) || d->bar_address[bar] == 0) return nullptr;
     return vmm::map_mmio(d->bar_address[bar], d->bar_size[bar]);
