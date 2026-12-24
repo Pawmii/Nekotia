@@ -29,6 +29,8 @@ int neko_nv_init_fixture_allowed(void);
 uint32_t neko_nv_tls_native_refs(void);
 int neko_nv_tls_native_ready(void);
 int neko_nv_tls_native_idle(void);
+// Private boundary-counter check of the same actual TLS allocation helper.
+int neko_nv_tls_native_id_boundary_check(void);
 int neko_nv_thread_native_ready(void);
 int neko_nv_thread_native_idle(void);
 int neko_nv_nvlog_native_ready(void);

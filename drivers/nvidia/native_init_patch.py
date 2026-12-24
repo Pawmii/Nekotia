@@ -59,6 +59,30 @@ def tls_derivative(source):
             "        NULL : portSyncSpinlockCreate(tlsDatabase.pAllocator);\n"
             "    if (tlsDatabase.pIsrLock == NULL)",
             "check newly acquired ISR lock and propagate its allocation failure")
+    replace("""NvU64 tlsEntryAlloc(void)
+{
+    NV_ASSERT_OR_RETURN(tlsDatabase.initCount > 0, TLS_ERROR_VAL);
+    return portAtomicExIncrementU64(&tlsDatabase.lastEntryId);
+}""",
+            """/* Dynamic IDs never cross into the caller-chosen tag namespace. */
+static NvU64 _tlsNextDynamicEntryId(PORT_ATOMIC NvU64 *pLast)
+{
+    for (;;)
+    {
+        NvU64 previous = portAtomicExAddU64(pLast, 0);
+        if (previous >= (NvU64)TLS_ENTRY_ID_TAG_START - 1)
+            return 0; // documented exhaustion, no wrap or reuse
+        NvU64 next = previous + 1;
+        if (portAtomicExCompareAndSwapU64(pLast, next, previous))
+            return next;
+    }
+}
+NvU64 tlsEntryAlloc(void)
+{
+    NV_ASSERT_OR_RETURN(tlsDatabase.initCount > 0, TLS_ERROR_VAL);
+    return _tlsNextDynamicEntryId(&tlsDatabase.lastEntryId);
+}""",
+            "saturating atomic dynamic TLS IDs exclude the reserved tag namespace")
     source += """
 /* Native read-only state observers for the actual pinned lifecycle. */
 #if TLS_IS_SINGLE_THREADED || !TLS_ISR_CAN_USE_LOCK || TLS_THREADS_CAN_RAISE_IRQL
@@ -82,8 +106,25 @@ int neko_nv_tls_native_idle(void)
            !tlsDatabase.isrEntries.real.base.pRoot &&
            !tlsDatabase.isrEntries.real.base.count;
 }
+/* Exercise the exact allocator on a *private* boundary counter, never alter
+ * the active TLS database's namespace, or allocate a million unused IDs. */
+int neko_nv_tls_native_id_boundary_check(void)
+{
+    if (!neko_nv_init_fixture_allowed() || !neko_nv_tls_native_ready())
+        return 0;
+    const NvU64 before = portAtomicExAddU64(&tlsDatabase.lastEntryId, 0);
+    const NvU64 limit = (NvU64)TLS_ENTRY_ID_TAG_START - 1;
+    PORT_ATOMIC NvU64 last = limit - 2;
+    if (_tlsNextDynamicEntryId(&last) != limit - 1 ||
+        _tlsNextDynamicEntryId(&last) != limit ||
+        _tlsNextDynamicEntryId(&last) != 0 ||
+        _tlsNextDynamicEntryId(&last) != 0 ||
+        portAtomicExAddU64(&last, 0) != limit)
+        return 0;
+    return portAtomicExAddU64(&tlsDatabase.lastEntryId, 0) == before;
+}
 """
-    changes.append("read-only actual TLS ownership/refcount observers")
+    changes.append("read-only actual TLS ownership/refcount observers and isolated ID-boundary test")
     return source, changes
 
 

@@ -241,6 +241,29 @@ static int check_db_failure(NvU32 site, NvU32 ordinal, NV_STATUS expected,
            same_allocations(&baseline);
 }
 
+// Real cold TLS owner and actual live monotonic IDs; the boundary denial is
+// checked with an isolated counter inside the same pinned derivative helper,
+// never by altering a live global counter. The existing allocation-failure
+// case count remains exact and separate.
+static int check_tls_id_bound(void)
+{
+    PORT_MEM_TRACK_ALLOCATOR_STATS baseline;
+    if (!neko_nv_tls_native_idle() || !neko_nv_thread_native_idle() ||
+        !allocation_snapshot(&baseline) || tlsInitialize() != NV_OK)
+        return 0;
+    if (!tls_live_refs(1))
+        return 0; // unverified native ownership
+    int ok = neko_nv_tls_native_id_boundary_check();
+    NvU64 first = tlsEntryAlloc();
+    NvU64 second = tlsEntryAlloc();
+    ok &= first == (NvU64)TLS_ENTRY_ID_DYNAMIC + 1 &&
+          second == first + 1 && second < TLS_ENTRY_ID_TAG_START &&
+          check_actual_tls_slot();
+    tlsShutdown();
+    return ok && !assertion_count && neko_nv_tls_native_idle() &&
+        neko_nv_thread_native_idle() && same_allocations(&baseline);
+}
+
 int neko_nv_thread_init_failure_check(void)
 {
     if (!neko_nv_init_fixture_allowed() || !neko_nv_can_sleep() || started ||
@@ -279,6 +302,8 @@ int neko_nv_thread_init_failure_check(void)
         if (!check_db_failure(NEKO_NV_INIT_THREAD_CPU_NODE, i, NV_ERR_NO_MEMORY, NV_TRUE)) return 0;
         ++verified_cases;
     }
+    if (!check_tls_id_bound()) return 0;
+    neko_nv_log("[nvidia] actual TLS dynamic ID namespace bound and repeated exhaustion verified; live IDs remain monotonic\n");
     faults_verified = !assertion_count && neko_nv_tls_native_idle() &&
                       neko_nv_thread_native_idle() && portIsInitialized() &&
                       verified_cases == cpus + 7;
