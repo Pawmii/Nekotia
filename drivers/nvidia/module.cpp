@@ -41,6 +41,7 @@
 #include "desktop_services_os.h"
 #include "pci_route_os.h"
 #include "rm_file_private.h"
+#include "rm_timer_os.h"
 
 using namespace neko;
 
@@ -78,7 +79,7 @@ bool stop_prerequisites() {
     // Reverse ownership, before publication only. Never tear down the
     // parent of an owner that failed to release; don't hide an incomplete
     // unwind by continuing into the allocator's last-reference shutdown.
-    if (published_stage != PublishedStage::NotPublished || !neko_nv_empty_file_idle()) return false;
+    if (published_stage != PublishedStage::NotPublished || !neko_nv_empty_file_idle() || !neko_nv_timer_idle()) return false;
     if (resources.control) {
         if (!neko_nv_control_events_stop()) return false;
         resources.control = false;
@@ -239,6 +240,7 @@ bool check_prerequisites() {
         !neko_nv_temp_files_restart_check() || !neko_nv_temp_files_check() ||
         !neko_nv_caps_handoff_check() || !neko_nv_empty_file_fixture())
         return false;
+    if (!neko_nv_timer_fixture()) return false;
     term::write("[nvidia] upstream NVLink empty init/unload passed (no fabric enabled)\n");
     return true;
 }
@@ -612,6 +614,12 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             // Completed prepublication anonymous empty owner only. No live
             // RM file-private pointer, File creation, or admitted RM client.
             return neko_nv_empty_file_fixture_status() ? 1 : proc::kErrIo;
+        case 0xd059:
+            if (arg) return proc::kErrBadArgument;
+            if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
+            // Only completed private ordinary-clock producer/drain proof;
+            // no active timer, RM callback, interrupt or device admission.
+            return neko_nv_timer_fixture_status() ? 1 : proc::kErrIo;
         default: return proc::kErrNotSupported;
     }
 }
