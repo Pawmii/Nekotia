@@ -82,6 +82,13 @@ class OfflineTests(unittest.TestCase):
         with self.assertRaises(ValueError): s.json_object('{"a":1,"a":2}')
         good = {"file_format_version":"1.0.0","ICD":{"library_path":"libGLX_nvidia.so.0","api_version":"1.3.0"}}
         self.assertEqual(s.icd_target(json.dumps(good)), "/lib64/libGLX_nvidia.so.0")
+        for d in ("/usr/lib", "/lib/x86_64-linux-gnu"):
+            layout = {"driver_version":s.RELEASE,"library_directory":d,"sha256":{
+                p:"0"*64 for p in (s.PROBE,s.ICD,s.INTERP,d+"/libc.so.6",d+"/libvulkan.so.1")}}
+            self.assertIn(d+"/libc.so.6",s.inventory(json.dumps(layout)))
+            self.assertEqual(s.icd_target(json.dumps(good),d), d+"/libGLX_nvidia.so.0")
+            self.assertEqual(s.provider("ld-linux-x86-64.so.2",d),s.INTERP)
+        with self.assertRaises(ValueError): s.libdir('{"library_directory":"/elsewhere"}')
         good["ICD"]["library_path"]="../elsewhere.so"
         with self.assertRaises(ValueError): s.icd_target(json.dumps(good))
         (self.base/"staged").mkdir(); (self.base/"outside").mkdir()

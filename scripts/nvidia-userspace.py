@@ -45,18 +45,25 @@ def json_object(data):
     require(isinstance(doc, dict), "expected a JSON object")
     return doc
 
+def libdir(raw):
+    directory = json_object(raw).get("library_directory", "/lib64")
+    require(directory in ("/lib64", "/usr/lib", "/lib/x86_64-linux-gnu"), "unsupported guest library directory")
+    return directory
+
 def inventory(raw):
     manifest = json_object(raw)
-    require(set(manifest) == {"driver_version", "sha256"} and manifest["driver_version"] == RELEASE,
+    directory = libdir(raw)
+    require(set(manifest) in ({"driver_version", "sha256"}, {"driver_version", "sha256", "library_directory"}) and manifest["driver_version"] == RELEASE,
             f"trusted manifest must pin driver_version {RELEASE} and sha256")
     files = manifest["sha256"]
     require(isinstance(files, dict) and 5 <= len(files) <= 128, "expected 5..128 manifest entries")
     for name, pin in files.items():
-        require(isinstance(name, str) and (name in (PROBE, ICD) or
-                name.startswith("/lib64/") and LIBNAME.fullmatch(name[7:]) and len(name[7:]) <= 63),
+        require(isinstance(name, str) and (name in (PROBE, ICD, INTERP) or
+                name.startswith(directory + "/") and LIBNAME.fullmatch(name[len(directory)+1:]) and
+                len(name[len(directory)+1:]) <= 63 and name.split("/")[-1] != INTERP.split("/")[-1]),
                 f"path outside the staging profile: {name!r}")
         require(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin), f"invalid SHA-256: {name}")
-    for path in (PROBE, INTERP, LOADER, LIBC, ICD):
+    for path in (PROBE, INTERP, directory+"/libvulkan.so.1", directory+"/libc.so.6", ICD):
         require(path in files, f"missing required path: {path}")
     return files
 
@@ -130,20 +137,23 @@ def inspect_elf(data, name, exports=False):
                 syms.add(cols[7].partition("@")[0])
     return kind, interp, soname, deps, syms
 
-def closure(records):
+def provider(needed, directory):
+    return INTERP if needed == INTERP.split("/")[-1] else directory + "/" + needed
+
+def closure(records, directory="/lib64"):
     for path, (_, _, _, deps, _) in records.items():
         for needed in deps:
-            require("/lib64/" + needed in records, f"{path}: missing DT_NEEDED {needed}")
+            require(provider(needed, directory) in records, f"{path}: missing DT_NEEDED {needed}")
 
-def icd_target(raw):
+def icd_target(raw, directory="/lib64"):
     doc = json_object(raw)
     icd = doc.get("ICD")
     require(doc.get("file_format_version") == "1.0.0" and isinstance(icd, dict), "unsupported ICD manifest")
     require(isinstance(icd.get("api_version"), str) and re.fullmatch(r"1\.[0-9]+\.[0-9]+", icd["api_version"]),
             "invalid Vulkan ICD api_version")
     path = icd.get("library_path")
-    require(isinstance(path, str) and path in (NAMES | {"/lib64/" + x for x in NAMES}), "unexpected ICD library_path")
-    return "/lib64/" + path.split("/")[-1]
+    require(isinstance(path, str) and path in (NAMES | {directory + "/" + x for x in NAMES}), "unexpected ICD library_path")
+    return directory + "/" + path.split("/")[-1]
 
 def add_file(tar, path, data):
     info = tarfile.TarInfo("." + path)
@@ -153,6 +163,8 @@ def add_file(tar, path, data):
 
 def pack(raw_manifest, root, out):
     pins = inventory(raw_manifest)
+    directory = libdir(raw_manifest)
+    loader, libc = directory+"/libvulkan.so.1", directory+"/libc.so.6"
     require(set(tree(root)) == set(pins), "staged files differ from the trusted SHA-256 inventory")
     records, target = {}, None
     with tarfile.open(fileobj=out, mode="w", format=tarfile.USTAR_FORMAT) as tar:
@@ -160,24 +172,24 @@ def pack(raw_manifest, root, out):
             data = read_regular(root, path[1:], 65536 if path == ICD else MAX_BLOB)
             require(hashlib.sha256(data).hexdigest() == pin, f"SHA-256 mismatch: {path}")
             if path == ICD:
-                target = icd_target(data)
+                target = icd_target(data, directory)
             else:
-                elf = inspect_elf(data, path, path in (LOADER, LIBC) or path.split("/")[-1] in NAMES)
+                elf = inspect_elf(data, path, path in (loader, libc) or path.split("/")[-1] in NAMES)
                 records[path] = elf
                 kind, interp, soname, deps, _ = elf
                 if path == PROBE:
                     require(interp == [INTERP] and "libvulkan.so.1" in deps, "vkprobe requires glibc interpreter and Vulkan loader")
                 else:
-                    require(kind == 3 and (not interp or interp == [INTERP]) and soname == [path[7:]],
+                    require(kind == 3 and (not interp or interp == [INTERP]) and soname == [path.split("/")[-1]],
                             f"{path}: wrong ELF type, interpreter or SONAME (stage by SONAME)")
             add_file(tar, path, data)
-        closure(records)
+        closure(records, directory)
         require(target in records and "vk_icdGetInstanceProcAddr" in records[target][4], "missing NVIDIA ICD or its loader entry point")
-        require({"vkGetInstanceProcAddr", "vkEnumeratePhysicalDevices"} <= records[LOADER][4], "missing Vulkan loader exports")
-        require({"gnu_get_libc_version", "__libc_start_main"} <= records[LIBC][4], "missing glibc exports")
+        require({"vkGetInstanceProcAddr", "vkEnumeratePhysicalDevices"} <= records[loader][4], "missing Vulkan loader exports")
+        require({"gnu_get_libc_version", "__libc_start_main"} <= records[libc][4], "missing glibc exports")
         versions = {}
         for name in records:
-            if name.startswith("/lib64/libnvidia-") or "_nvidia.so." in name:
+            if name.startswith(directory + "/libnvidia-") or "_nvidia.so." in name:
                 match = re.search(r"\.so\.(\d{3}\.\d+\.\d+)$", name)
                 if match:
                     versions[name] = match[1]
@@ -189,7 +201,7 @@ def pack(raw_manifest, root, out):
             path = todo.pop()
             if path not in linked:
                 linked.add(path)
-                todo.extend("/lib64/" + n for n in records[path][3])
+                todo.extend(provider(n, directory) for n in records[path][3])
         require(linked.intersection(versions), "no release-specific NVIDIA SONAME in the ICD's DT_NEEDED closure")
 
 def main():
