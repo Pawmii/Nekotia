@@ -24,7 +24,7 @@ void init() {
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     // The first line traverses the actual port and is locally drained.
     // The second line reports that checked result, not remote reception.
-    constexpr uint8_t probe[] = "[serial] native UART TX probe\n";
+    constexpr uint8_t probe[] = "\n[serial] native UART TX probe\n";
     if (g_tx.write(probe, sizeof(probe) - 1, true).status != TxStatus::Drained) return;
     constexpr uint8_t confirmed[] = "[serial] local TX drain verified (not receiver)\n";
     g_tx.write(confirmed, sizeof(confirmed) - 1, true);
