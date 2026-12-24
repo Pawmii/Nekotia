@@ -884,9 +884,10 @@ def main():
              "_ZN4neko8user_pin7releaseEPKvRNS0_5LeaseEPNS0_11ReleaseInfoE")},
         "exact_vendor_cpu_pin_provider_raw_only": ("user_pages_os.o" in {p.name for p in raw_only}),
         "limitation": "actual native private realized user-page ownership and retained CPU-only backing lease; signed no-GPU integration diagnostic uses private aliases, exact vendor pin/unpin raw only, no NVIDIA RM registration/import authorization, DMA mapping, foreign process or arbitrary physical address"})
+    if any(p.name == "osinit-registry-native.o" for p in a.raw_provider):
+        raise RuntimeError("raw-only OS registry derivative supplied as signed adapter input")
     if any(p.name == "osinit-registry-native.o" for p in raw_only):
-        if (any(p.name == "osinit-registry-native.o" for p in a.raw_provider) or
-                {"osRmInitRm", "RmShutdownRm"} & (set(prelink) | set(final))):
+        if {"osRmInitRm", "RmShutdownRm"} & (set(prelink) | set(final)):
             raise RuntimeError("raw-only full OS RM initialization unexpectedly retained in signed probe")
         report["native_foundations"].append({
             "facility": "pinned-OS-registry-init-status-propagation",
