@@ -88,7 +88,7 @@ $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)
 		-u neko_nv_platform_check -u neko_nv_platform_uptime -u os_flush_cpu_write_combine_buffer -u nv_log_error -u os_dump_stack -u os_bug_check -u os_get_version_info \
 		-u os_get_monotonic_time_ns -u os_get_monotonic_time_ns_hr -u os_page_shift -u os_page_size -u os_dbg_init \
 		-u neko_nv_mmio_check_abi -u os_map_kernel_space -u os_unmap_kernel_space \
-		-u neko_nv_adapter_create -u neko_nv_adapter_destroy -u neko_nv_adapter_state_check -u neko_nv_adapter_conversion_check \
+		-u neko_nv_adapter_create -u neko_nv_adapter_destroy -u neko_nv_adapter_state_check -u neko_nv_adapter_conversion_check -u neko_nv_adapter_reservation_status \
 		-u neko_nv_dma_report_ga106 -u neko_nv_dma_attach_pending -u neko_nv_dma_detach_pending -u neko_nv_dma_pending_request -u nv_set_dma_address_size \
 		-u neko_nv_nvlink_check -u nvlink_acquireLock -u nvlink_assert -u nvlink_free -u nvlink_malloc -u nvlink_memcpy \
 		-u nvlink_memset -u nvlink_releaseLock -u nvlink_sleep -u nvlink_allocLock -u nvlink_freeLock -u nvlink_isLockOwner -u nvlink_print \
