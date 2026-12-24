@@ -324,9 +324,107 @@ cleanup:
 }
 #undef PIN_CHECK
 
+// Exact descriptor-generation fixture. The kernel creates only its own
+// harmless /dev/null Files; no descriptor here carries RM/capability authority.
+static int normal_null_fd(int fd,int flags) {
+    struct stat st;
+    char byte=0;
+    return fcntl(fd,F_GETFD)==flags && fstat(fd,&st)==0 && S_ISCHR(st.st_mode) &&
+           (fcntl(fd,F_GETFL)&O_ACCMODE)==O_RDONLY && read(fd,&byte,1)==0;
+}
+static int closed_fd(int fd) {
+    return fcntl(fd,F_GETFD)==-1 && errno==EBADF;
+}
+static int fd_pair(int control,int *normal,int *clo) {
+    int packed=ioctl(control,0xd048,0UL);
+    if (packed<0 || (unsigned)packed>>16) return 0;
+    *normal=packed&255;*clo=(packed>>8)&255;
+    return *normal>=3 && *normal<64 && *clo>=3 && *clo<64 && *normal!=*clo &&
+           *normal!=control && *clo!=control &&
+           normal_null_fd(*normal,0) && normal_null_fd(*clo,FD_CLOEXEC);
+}
+static int parse_fixture_fd(const char *arg) {
+    if (!arg || !*arg) return -1;
+    unsigned n=0;
+    for (;*arg;++arg) {
+        if (*arg<'0'||*arg>'9' || n>6) return -1;
+        n=n*10+(unsigned)(*arg-'0');
+    }
+    return n>=3 && n<64 ? (int)n:-1;
+}
+static int fd_fixture_after_exec(char **argv) {
+    // No open between exec and the retired-slot check: an unrelated file
+    // must not hide whether the real CLOEXEC slot disappeared.
+    int control=parse_fixture_fd(argv[2]),normal=parse_fixture_fd(argv[3]),clo=parse_fixture_fd(argv[4]);
+    CHECK(control>=0 && normal>=0 && clo>=0 && normal!=clo && control!=normal && control!=clo);
+    CHECK(fcntl(control,F_GETFD)==0 && normal_null_fd(normal,0) && closed_fd(clo));
+    CHECK(ioctl(control,0xd048,3UL)==1); // kernel checks new image, stale exact refs, and closes only its own survivor
+    CHECK(closed_fd(normal) && closed_fd(clo) && fcntl(control,F_GETFD)==0);
+    puts("nvtest: native FD fixture retained same subject across exec; CLOEXEC retired and stale identity denied");
+    return 0;
+}
+static int fd_lifecycle_checks(int control) {
+    CHECK(ioctl(control,0xd047,0UL)==1);
+    CHECK(ioctl(control,0xd047,1UL)==-1 && errno==EINVAL);
+    CHECK(ioctl(control,0xd048,6UL)==-1 && errno==EINVAL);
+
+    int normal,clo;
+    // The same File is genuinely republished into the same target slot;
+    // numeric identity and same File must not revive the old generation.
+    CHECK(fd_pair(control,&normal,&clo));
+    CHECK(dup3(normal,clo,O_CLOEXEC)==clo && normal_null_fd(normal,0) && normal_null_fd(clo,FD_CLOEXEC));
+    CHECK(ioctl(control,0xd048,5UL)==1 && closed_fd(normal) && closed_fd(clo));
+
+    // Origin cancellation skips a genuinely reused slot with a different File.
+    CHECK(fd_pair(control,&normal,&clo));
+    CHECK(close(clo)==0 && closed_fd(clo));
+    int replacement=open("/dev/null",O_RDONLY|O_CLOEXEC);
+    CHECK(replacement==clo && normal_null_fd(replacement,FD_CLOEXEC));
+    CHECK(ioctl(control,0xd048,4UL)==1 && closed_fd(normal) &&
+          normal_null_fd(replacement,FD_CLOEXEC) && close(replacement)==0);
+
+    // The origin process below completes fork/failed-exec/successful-exec in
+    // one actual lease cycle. The outer nvtest can continue all other tests.
+    pid_t origin=fork();
+    CHECK(origin>=0);
+    if (!origin) {
+        if (!fd_pair(control,&normal,&clo) || fcntl(control,F_GETFD)!=0) _exit(120);
+        pid_t child=fork();
+        if (child<0) _exit(121);
+        if (!child) {
+            int ok=normal_null_fd(normal,0) && normal_null_fd(clo,FD_CLOEXEC) &&
+                   ioctl(control,0xd048,1UL)==1 && normal_null_fd(normal,0) && normal_null_fd(clo,FD_CLOEXEC);
+            _exit(ok?0:122);
+        }
+        int status;
+        if (waitpid(child,&status,0)!=child || !WIFEXITED(status) || WEXITSTATUS(status)!=0 ||
+            ioctl(control,0xd048,2UL)!=1 || !normal_null_fd(normal,0) || !normal_null_fd(clo,FD_CLOEXEC))
+            _exit(123);
+        // A known ordinary text file is rejected by the ELF loader; this
+        // deliberately never invokes a shell or attempts to execute a driver.
+        char *const bad[]={"motd",NULL};
+        if (execv("/etc/motd",bad)!=-1 || errno!=ENOEXEC ||
+            ioctl(control,0xd048,2UL)!=1 || !normal_null_fd(normal,0) || !normal_null_fd(clo,FD_CLOEXEC))
+            _exit(124);
+        char c_text[8],n_text[8],x_text[8];
+        snprintf(c_text,sizeof(c_text),"%d",control);
+        snprintf(n_text,sizeof(n_text),"%d",normal);
+        snprintf(x_text,sizeof(x_text),"%d",clo);
+        char *const args[]={"nvtest","--fd-fixture-exec",c_text,n_text,x_text,NULL};
+        execv("/bin/nvtest",args); _exit(125);
+    }
+    int status;
+    CHECK(waitpid(origin,&status,0)==origin && WIFEXITED(status));
+    if (WEXITSTATUS(status)) printf("nvtest: FD fixture origin child status %d\n",WEXITSTATUS(status));
+    CHECK(WEXITSTATUS(status)==0 && fcntl(control,F_GETFD)==0);
+    puts("nvtest: native FD same-File reuse, fork, failed exec, CLOEXEC and stale close verified; no grant");
+    return 0;
+}
+
 // Only the integration ISO with the stock QEMU machine promises no NVIDIA adapter.
 // Manual invocations on real hardware still check the PCI query bounds.
 int main(int argc, char **argv) {
+    if (argc==5 && !strcmp(argv[1],"--fd-fixture-exec")) return fd_fixture_after_exec(argv);
     if (argc==2 && !strcmp(argv[1],"--pin-retire-exec")) return pin_retire_exec();
 #if NEKO_NV_FW_REJECTION == 0
     if (argc==2 && !strcmp(argv[1],"--hardware-report")) return hardware_report();
@@ -481,6 +579,7 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd,0xd041,0UL)==1); // private trace fixture + real aggregate, no fabricated GPU events
     CHECK(ioctl(fd,0xd041,1UL)==-1 && errno==EINVAL);
     if (no_gpu) CHECK(pin_lifecycle_checks(fd)==0);
+    if (no_gpu) CHECK(fd_lifecycle_checks(fd)==0);
     CHECK(ioctl(fd,0xd040,0UL)==1); // real completed probe/control lifecycle only; no full RM state
     CHECK(ioctl(fd,0xd040,1UL)==-1 && errno==EINVAL);
     CHECK(ioctl(fd,0xd03d,0UL)==1); // idle private page pool vs live/pinned allocations; no peer DMA/coherent GPU claim
