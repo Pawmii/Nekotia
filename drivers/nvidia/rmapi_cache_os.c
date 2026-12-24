@@ -150,8 +150,20 @@ int neko_nv_rmapi_cache_fixture(void)
     // native cache/registry retirement and the exact outer active baseline.
     // A failed registry constructor may be clean; don't assume or force it.
     fixture_unverified = NV_TRUE;
+    // An actually absent registry is an unmet mandatory root prerequisite,
+    // not an optional key lookup failure. No mutation or allocation allowed.
+    const NvU32 cold_mode = rmapiControlCacheGetMode();
+    const NV_STATUS absent_status = rmapiControlCacheInit();
+    if (!neko_nv_rmapi_cache_native_idle() ||
+        !neko_nv_registry_boot_clean() || !same_allocations(&before_registry))
+        return 0; // actual ownership remains uncertain
+    if (absent_status != NV_ERR_INVALID_STATE || rmapiControlCacheGetMode() != cold_mode) {
+        fixture_unverified = NV_FALSE; // failed check, but no actual owner left
+        return 0;
+    }
     const int registry_owned = neko_nv_registry_start();
-    int ok = registry_owned && neko_nv_registry_check() && allocation_snapshot(&baseline);
+    const uint64_t generation = registry_owned ? neko_nv_registry_native_generation() : 0;
+    int ok = registry_owned && generation && neko_nv_registry_check() && allocation_snapshot(&baseline);
     if (ok) {
         const NvU32 mode = actual_expected_mode();
         ok = fail_actual_lock(&baseline) &&
@@ -164,7 +176,10 @@ int neko_nv_rmapi_cache_fixture(void)
     // root-only handoff must confirm boot_clean before base teardown.
     if (!neko_nv_rmapi_cache_native_idle() ||
         __atomic_load_n(&fault_thread, __ATOMIC_ACQUIRE)) return 0;
-    if (registry_owned && !neko_nv_registry_stop()) return 0;
+    if (registry_owned &&
+        (!generation || generation != neko_nv_registry_native_generation() ||
+         !neko_nv_registry_stop()))
+        return 0; // never release a different registry generation
     if (!neko_nv_registry_boot_clean() || !same_allocations(&before_registry))
         return 0;
     fixture_unverified = NV_FALSE;

@@ -38,7 +38,8 @@ def derivative(source):
         changes.append(name)
 
     replace('#include "gpu/gpu.h"\n', '#include "gpu/gpu.h"\n'
-            '#include "rmapi_cache_os.h"\n#include "platform_os.h"\n',
+            '#include "rmapi_cache_os.h"\n#include "platform_os.h"\n'
+            '#include "registry_boot.h"\n',
             "native cold-owner and exact scoped failure declarations")
     replace('} RmapiControlCache;\n\nenum CACHE_LOCK_TYPE',
             '''} RmapiControlCache;
@@ -74,10 +75,14 @@ enum CACHE_LOCK_TYPE''',
     replace('NV_STATUS rmapiControlCacheInit(void)\n{\n#if   defined(DEBUG)',
             '''NV_STATUS rmapiControlCacheInit(void)
 {
-    if (nekoNvRmapiCacheOwned || !_nativeCacheStorageCold())
+    // The only pinned production caller follows osRmInitRm/RmInitRegistry
+    // and successful _rmapiLockAlloc. Refuse a failed earlier registry,
+    // not merely a missing optional key in an actual live registry.
+    if (nekoNvRmapiCacheOwned || !_nativeCacheStorageCold() ||
+        !neko_nv_registry_native_generation())
         return NV_ERR_INVALID_STATE;
 #if   defined(DEBUG)''',
-            "reject duplicate/inconsistent cache construction before any mutation")
+            "reject duplicate/inconsistent construction or absent actual registry before mutation")
     replace('    if (osReadRegistryDword(NULL, NV_REG_STR_RM_CACHEABLE_CONTROLS, &mode) == NV_OK)',
             '''    // This single constant key has NULL GPU. The pinned
     // osReadRegistryDword calls Base first, and its NBSI fallback can never
