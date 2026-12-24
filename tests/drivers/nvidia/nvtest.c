@@ -124,6 +124,8 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, 0xd030, topology) == 1);
     CHECK(ioctl(fd, 0xd030, 3UL) == -1 && errno == EINVAL);
     printf("nvtest: verified DMA topology profile %lu (discovery only)\n", topology);
+    CHECK(ioctl(fd, 0xd033, 0UL) == 1); // firmware screen origin only, never a fabricated GPU match
+    CHECK(ioctl(fd, 0xd034, 0UL) == 1); // actual NVOC private probe catalog, not full RM/engine init
     CHECK(ioctl(fd, 0xd02e, 0UL) == 1);  // public fixed-vector interoperability only
     CHECK(ioctl(fd, 0xd021, 0UL) == EXPECT_FW_MASK);
     CHECK(ioctl(fd, 0xd024, 0UL) == 1);
