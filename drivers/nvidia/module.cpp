@@ -20,6 +20,7 @@
 #include "nvlink_os_bridge.h"
 #include "file_state.h"
 #include "spdm_os.h"
+#include "spdm_x509_os.h"
 #include "dma_topology.h"
 #include "process_os.h"
 #include "screen_os.h"
@@ -390,6 +391,11 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             if (arg) return proc::kErrBadArgument;
             if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
             return neko_nv_temp_files_check() ? 1 : proc::kErrIo;
+        case 0xd04a:
+            if (arg) return proc::kErrBadArgument;
+            // Fixed public DER metadata fixtures only; no certificate trust,
+            // key operation, verified SPDM session, or backend readiness.
+            return neko_nv_spdm_x509_check() ? 1 : proc::kErrIo;
         default: return proc::kErrNotSupported;
     }
 }
