@@ -94,6 +94,32 @@ static void files(void) {
     chdir("/");
 }
 
+// Regression: the kernel's file read cap must never truncate mmap silently.
+static void large_readonly_mapping(void) {
+    const size_t chunk = 1u << 20, prefix = 4096, length = chunk + 4096 + 19;
+    const char *name = "/tmp/neko-linuxtest-mmap-large";
+    int fd = open(name,O_RDWR|O_CREAT|O_TRUNC,0600);
+    int made = fd >= 0 && ftruncate(fd,(off_t)(prefix+length)) == 0 &&
+        pwrite(fd,"ABCD",4,(off_t)(prefix+chunk-2)) == 4 &&
+        pwrite(fd,"END",3,(off_t)(prefix+length-3)) == 3;
+    if (fd >= 0) close(fd);
+    check(made,"large file mmap fixture: markers straddle short-read boundary and EOF");
+    if (!made) { unlink(name); return; }
+    fd = open(name,O_RDONLY);
+    if (fd < 0) { check(0,"large read-only file reopened"); unlink(name); return; }
+    size_t rounded = (length+4095) & ~(size_t)4095;
+    unsigned char *m = mmap(NULL,rounded,PROT_READ,MAP_PRIVATE,fd,(off_t)prefix);
+    int filled = m != MAP_FAILED && !memcmp(m+chunk-2,"ABCD",4) &&
+        !memcmp(m+length-3,"END",3) && !m[length] && !m[rounded-1];
+    check(filled,"read-only file mapping: nonzero offset, bytes after 1 MiB, zero-filled final page");
+    if (m != MAP_FAILED) {
+        check(pread(fd,m+chunk,1,0) == -1 && errno == EFAULT && lseek(fd,0,SEEK_CUR) == 0,
+              "large file mapping retains read-only permissions and does not move the shared file offset");
+        munmap(m,rounded);
+    }
+    close(fd); unlink(name);
+}
+
 static void memory(void) {
     char* big = malloc(8 << 20);
     check(big != NULL, "malloc 8 MiB");
@@ -519,6 +545,7 @@ int main(int argc, char** argv) {
     }
     if (!quiet) printf("linuxtest: %s\n", argv[0]);
     files();
+    large_readonly_mapping();
     memory();
     threads();
     pipes_and_time();

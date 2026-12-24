@@ -437,10 +437,12 @@ int64_t do_pread(uint64_t fd, uint64_t buffer, uint64_t length, int64_t offset, 
     int64_t old = vfs::seek(f, 0, vfs::kSeekCurrent);
     vfs::close(f);
     if (old < 0) return -ESPIPE;
-    sys::sys_seek(fd, uint64_t(offset), vfs::kSeekSet);
+    if (offset < 0) return -EINVAL;
+    int64_t pos = sys::sys_seek(fd, uint64_t(offset), vfs::kSeekSet);
+    if (pos < 0) return ret(pos);
     int64_t r = writing ? do_write(fd, buffer, length) : do_read(fd, buffer, length);
-    sys::sys_seek(fd, uint64_t(old), vfs::kSeekSet);
-    return r;
+    int64_t restored = sys::sys_seek(fd, uint64_t(old), vfs::kSeekSet);
+    return r < 0 || restored >= 0 ? r : ret(restored);
 }
 
 // ---- terminal ioctls on /dev/console; device requests (display, audio) passed through.
@@ -668,25 +670,36 @@ int64_t do_brk(uint64_t want) {
 
 int64_t do_mmap(uint64_t addr, uint64_t length, uint64_t prot, uint64_t flags, int64_t fd, uint64_t offset) {
     if (length == 0 || (offset & (pmm::kPageSize - 1))) return -EINVAL;
+    if (length > kUserAllocLimit - kUserAllocBase) return -ENOMEM;
     uint64_t size = mem::align_up(length, pmm::kPageSize);
     bool anonymous = flags & 0x20, fixed = flags & 0x10;
-    if (fixed) {
-        // Only inside memory the program already has (a reserved range it wants zeroed or re-filled).
-        if (addr < kUserAllocBase || addr + size > self()->alloc_next || (addr & (pmm::kPageSize - 1))) return -ENOMEM;
-        sys::sys_protect(addr, size, 1);  // writable while it is filled; the final protection comes at the end
-        uint8_t zero[256] = {};
-        for (uint64_t at = 0; at < size; at += sizeof(zero))
-            copy_to_user(reinterpret_cast<uint8_t*>(addr) + at, zero, size - at < sizeof(zero) ? size - at : sizeof(zero));
-    }
     if (!anonymous) {
+        if (offset > uint64_t(INT64_MAX) - length) return -EINVAL;
         vfs::File* f = take(uint64_t(fd));
         if (!f) return -EBADF;
-        vfs::Stat st;
-        bool device = vfs::fstat(f, st) < 0 || st.type == vfs::Type::Device;
+        vfs::Stat st{};
+        int64_t status = vfs::fstat(f, st);
+        bool readable = vfs::flags(f) & vfs::kRead;
         vfs::close(f);
-        if (device) {  // a framebuffer, shared memory: really mapped
+        if (status < 0) return ret(status);
+        if (st.type == vfs::Type::Device) { // reject unsupported device requests before touching any reserved pages
             if (fixed || offset) return -EINVAL;
             return ret(sys::sys_mmap(uint64_t(fd), length, (prot & 2) ? 1 : 0));
+        }
+        if (st.type != vfs::Type::File || !readable) return -EACCES;
+    }
+    if (fixed) {
+        // Only inside memory the program has reserved. Fill non-executable, apply final rights below.
+        uint64_t end = self()->alloc_next;
+        if (addr < kUserAllocBase || addr > end || size > end - addr || (addr & (pmm::kPageSize - 1))) return -ENOMEM;
+        int64_t e = sys::sys_protect(addr, size, 1);
+        if (e < 0) return ret(e);
+        uint8_t zero[256] = {};
+        for (uint64_t off = 0; off < size; off += sizeof(zero)) {
+            if (!copy_to_user(reinterpret_cast<uint8_t*>(addr) + off, zero, sizeof(zero))) {
+                sys::sys_protect(addr, size, 0); // incomplete image: do not leave it writable or executable
+                return -EFAULT;
+            }
         }
     }
     uint64_t at = addr;
@@ -695,14 +708,26 @@ int64_t do_mmap(uint64_t addr, uint64_t length, uint64_t prot, uint64_t flags, i
         if (r < 0) return -ENOMEM;
         at = uint64_t(r);
     }
-    if (!anonymous) {  // a private copy of the file (MAP_SHARED files too: nobody else writes them here)
-        int64_t r = do_pread(uint64_t(fd), at, length, int64_t(offset), false);
-        if (r < 0) {
-            if (!fixed) sys::sys_unmap(at, size);
-            return r;
+    int64_t error = 0;
+    if (!anonymous) {
+        // The bounce-buffer syscall deliberately caps a read at 1 MiB. A positive short read
+        // is progress, not EOF: otherwise the rest of a large executable mapping contains zeros.
+        uint64_t copied = 0;
+        while (copied < length) {
+            int64_t n = do_pread(uint64_t(fd), at + copied, length - copied, int64_t(offset + copied), false);
+            if (n < 0) { error = n; break; }
+            if (n == 0) break; // genuine EOF, last partial page remains zero-filled
+            if (uint64_t(n) > length - copied) { error = -EIO; break; }
+            copied += uint64_t(n);
         }
     }
-    if (!(prot & 2) || (prot & 4) || fixed) sys::sys_protect(at, size, (prot & 2 ? 1 : 0) | (prot & 4 ? 2 : 0));
+    if (!error && (!(prot & 2) || (prot & 4) || fixed))
+        error = ret(sys::sys_protect(at, size, (prot & 2 ? 1 : 0) | (prot & 4 ? 2 : 0)));
+    if (error < 0) {
+        if (fixed) sys::sys_protect(at, size, 0);
+        else sys::sys_unmap(at, size);
+        return error;
+    }
     return int64_t(at);
 }
 
