@@ -143,6 +143,8 @@ NVIDIA на GPU, запуск GSP, передача данных по DMA и Vul
 | `drivers ioctl nvidia 0xd03d` | Учёт пустого частного пула и живых/удерживаемых страниц; отсутствие общего peer DMA/coherent GPU не подменяется успехом |
 | `drivers ioctl nvidia 0xd04a 0` | Фиксированные открытые DER fixtures: метаданные X.509, сравнение дат и синтаксические границы цепочки, проверка отказов. 1 при успехе; ненулевой аргумент отклоняется. Не проверка подписи, доверия, времени сертификата по текущим часам, SPDM-сессии или готовности GPU |
 | `0xd04b` (только интеграционный nvtest) | Реальный жизненный цикл защищённого root без vendor children, повторная регистрация дочерних метаданных и проверка текущей идентичности. Не создание capability-устройства или выдача FD/прав |
+| `drivers ioctl nvidia 0xd04c 0` | Проверка математики подписей по закреплённым публичным P-384/RSA-3072 векторам и отказов на неверных входах. Не доверие сертификату, SPDM-аутентификация устройства, генерация или использование закрытого ключа |
+| `0xd04d` (только интеграционный nvtest) | Реальные независимые владельцы NVPort, control event, native sink и upstream NvLog/DBG полностью остановлены и повторно запущены до публикации; проверка текущего состояния, не OBJSYS |
 
 В четырёх прошедших штатных BIOS/UEFI прогонах без прошивок и с ними
 (243/0 каждый) были фактически проверены защищённые метаданные capabilities,
@@ -710,6 +712,29 @@ pthread с независимыми буферами, bounded fork/map/unmap.
 регистрация; журнал `actual root-only capability metadata handoff and vendor child re-registration passed; no capability grant`.
 Это метаданные, не grant, администрирование или устройство выдачи прав.
 
+**Приватные startup и публичные контрольные векторы.** В четырёх штатных
+NVIDIA-гостях с/без прошивок (BIOS/UEFI, 243/0 каждый) прошли проверки
+`0xd04c` и `0xd04d`. В каждом журнале есть
+`actual independent NVPort, control event, native sink and vendor NvLog/DBG owners drained and restarted; no OBJSYS`.
+Публичная математическая проверка подписей и реальная перезагрузка
+частичных startup owners не подтверждают SPDM-сеанс, готовность
+криптобэкенда, полный RM или доступ к карте. В этом срезе обычные
+BIOS/UEFI (239/0 каждый), отдельные Vulkan/EGL loader-only и native compositor
+IPC-only (240/0 каждый) тоже прошли, всего 12 штатных гостевых прогонов.
+
+**Изолированный тест writable MMIO виртуального устройства.** Цель
+`make test-owned-mmio` собирает отдельный NVIDIA=0 образ
+`build/nvidia-owned-mmio/`; код fixture присутствует только с
+`NEKO_MMIO_FIXTURE=1` и точным тестовым boot token, QEMU TCG q35
+с `-vga none -device pci-testdev`. В исправленном срезе `4ad70bd`
+BIOS реально сообщил PCI Command 259, отобразил BAR0 как UC RW NX
+и выполнил проверенный переход счётчика 0→1, затем строго снял отображение.
+UEFI реально сообщил PCI Command 7 (BME активен) и отказал в writable map;
+Command не менялся, запись не выполнялась. Оба полных теста **239/0**.
+Это проверка ограниченного владельца и времени жизни MMIO отдельного
+эмулированного устройства QEMU, не разрешение записи в BAR NVIDIA, не
+DMA, не GSP, не GPU-рендер. Обычная сборка не содержит выдачу fixture.
+
 **Изолированные HPET deadline проверки.** `make test-hpet-deadline` запускает
 три отдельные TCG-профиля BIOS/UEFI. Реальный положительный MSI-capable HPET дал
 period 10000000 fs, lead 10000 ns, четыре callbacks и наблюдавшиеся 41 ms
@@ -816,22 +841,23 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `737d143`). В `build/nvidia/audit/native/native.json` сравнивайте именно
+  `d57cacc`). В `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
-  | Область аудита | Внешних имён до учёта ядра | После 109 экспортов ядра |
+  | Область аудита | Внешних имён до учёта ядра | После 114 экспортов ядра |
   |---|---:|---:|
-  | `raw_combined_link`: глобальные startup/driver roots | 166 | **57** |
-  | `raw_runtime_extended_link`: расширенный runtime/очередь | 168 | **59** |
-  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 277 | **168** |
+  | `raw_combined_link`: глобальные startup/driver roots | 171 | **57** |
+  | `raw_runtime_extended_link`: расширенный runtime/очередь | 173 | **59** |
+  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 247 | **133** |
 
   Расширенный набор добавляет два **явных будущих условия интеграции**
   `neko_nv_full_rm_work_ready` и `neko_nv_full_rm_device_work_ready`, а не
   два готовых обработчика; число реальных отсутствующих vendor/native ABI
   осталось 57. Среди этих 57 — 39 device ownership/runtime, 11 desktop/client,
-  7 optional feature contracts. Путь устройства требует ещё 109 имён сверх
-  расширенного набора (166 vendor/native ABI + те же 2 будущих условия).
+  7 optional feature contracts. Путь устройства требует ещё 74 имени сверх
+  расширенного набора (131 vendor/native ABI + те же 2 будущих условия;
+  дополнительные 74 требуют анализа мест вызова).
   Это три разные области анализа; 57 нельзя выдавать за число недостающих
   функций всей RTX-инициализации. Все три промежуточных raw-объекта —
   **не поставляемые драйверы**, не подписываются и не исполняют эти вызовы.

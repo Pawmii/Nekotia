@@ -249,7 +249,9 @@
 - [x] Native FD refs: в BIOS/UEFI проверены same-File reuse, fork, неудачный/успешный exec и CLOEXEC; точный откат не закрывает другой слот. Не выдача capability; транзакции полномочий, epoll и GPU mmap остаются отдельными задачами
 - [x] Native shared mapping lease: реально пройдены rollback второй страницы, close/fork/failed exec/unmap, независимый буфер по прежнему VA, busy shrink до последней lease, exit/exec и SMP; 12 BIOS/UEFI прогонов без ошибок, не GPU DMA/import
 - [x] Возврат защищённых capability root metadata и повторная регистрация vendor children в четырёх NVIDIA-гостях, не выдача полномочий
-- [x] Раздельный raw-аудит: глобальный 57, runtime extended 59 (2 будущих gate), per-device 168 (ещё 109 сверх extended); промежуточные объекты не выполняются
+- [x] Реальная раздельная остановка/перезапуск NVPort, control event, native sink и NvLog/DBG; публичные математические P-384/RSA векторы проверены, не OBJSYS или SPDM-аутентификация
+- [x] Изолированный native writable MMIO QEMU testdev: BIOS UC RW NX и 0→1 с teardown, UEFI BME active и отказ без изменения Command; оба 239/0, не BAR/IRQ/DMA RTX
+- [x] Раздельный raw-аудит: глобальный 57, runtime extended 59 (2 будущих gate), per-device 133 (131 ABI + 2 gate, ещё 74 сверх extended); промежуточные объекты не выполняются
 - [ ] Запустить полный RM на карте, обработать настоящий GPU IRQ, подтвердить готовность GSP и проверить буфер в VRAM
 - [x] Гостевой glibc 2.36 + Vulkan loader 1.3.239: настоящий клиент достиг `main` и правильно сообщил
       об отсутствии ICD и в BIOS, и в UEFI (не аппаратный Vulkan)
