@@ -184,7 +184,11 @@ struct Process {
     sync::SpinLock lock; // alloc_next, user_pages, files, holes
     struct { uint64_t start, size; } holes[32];  // unmapped ranges below alloc_next, reused by alloc
     uint32_t hole_count;
-    vfs::File* files[kMaxFiles];  // file descriptors
+    vfs::File* files[kMaxFiles];  // LIVE descriptors only; all ordinary reads use this array
+    // RESERVED slots are deliberately absent from files[]. Each holds
+    // one actual, unpublished File reference until exact commit/abort.
+    // Both arrays and the shared generation/metadata are covered by lock.
+    vfs::File* fd_pending[kMaxFiles];
     // All three identities are kernel-only. Subject is never reused across
     // Process lifetimes, image changes only on successful exec, and every
     // slot publication (including same-file replacement) gets a fresh tag.

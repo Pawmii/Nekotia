@@ -56,22 +56,47 @@ bool slot_can_publish(Process* p, uint32_t count = 1) {
            count <= UINT64_MAX - p->next_fd_generation;
 }
 
-void publish_slot(Process* p, uint32_t fd, vfs::File* f, uint8_t flags,
-                  Process::LinuxSocket socket = {}, uint32_t dir = 0) {
-    p->files[fd] = f;
+bool slot_free(const Process* p, uint32_t fd) {
+    return !p->files[fd] && !p->fd_pending[fd];
+}
+
+void stage_slot(Process* p, uint32_t fd, uint8_t flags,
+                Process::LinuxSocket socket = {}, uint32_t dir = 0) {
     p->fd_generation[fd] = p->next_fd_generation++;
     p->fd_flags[fd] = flags;
     p->dir_index[fd] = dir;
     p->sockets[fd] = socket;
 }
 
-vfs::File* clear_slot(Process* p, uint32_t fd) {
-    vfs::File* old = p->files[fd];
-    p->files[fd] = nullptr;
+void publish_slot(Process* p, uint32_t fd, vfs::File* f, uint8_t flags,
+                  Process::LinuxSocket socket = {}, uint32_t dir = 0) {
+    if (!f || p->fd_pending[fd] || !slot_can_publish(p)) panic("proc: invalid live fd publication");
+    stage_slot(p, fd, flags, socket, dir);
+    p->files[fd] = f;
+}
+
+void clear_slot_metadata(Process* p, uint32_t fd) {
     p->fd_generation[fd] = 0;
     p->fd_flags[fd] = 0;
     p->dir_index[fd] = 0;
     p->sockets[fd] = {};
+}
+
+vfs::File* clear_slot(Process* p, uint32_t fd) {
+    vfs::File* old = p->files[fd];
+    if (!old) return nullptr; // ordinary close must not change a RESERVED slot
+    if (p->fd_pending[fd]) panic("proc: overlapping live and reserved fd");
+    p->files[fd] = nullptr;
+    clear_slot_metadata(p, fd);
+    return old;
+}
+
+vfs::File* cancel_pending_slot(Process* p, uint32_t fd) {
+    vfs::File* old = p->fd_pending[fd];
+    if (!old) return nullptr;
+    if (p->files[fd]) panic("proc: overlapping reserved and live fd");
+    p->fd_pending[fd] = nullptr;
+    clear_slot_metadata(p, fd);
     return old;
 }
 
@@ -486,7 +511,7 @@ void close_files(Process* p) {
         vfs::File* f;
         {
             sync::ScopedLock guard(p->lock);
-            f = clear_slot(p, i);
+            f = p->fd_pending[i] ? cancel_pending_slot(p, i) : clear_slot(p, i);
         }
         vfs::close(f);
     }
@@ -898,12 +923,15 @@ int64_t exec_current(SyscallFrame* f, const char* path, const char* const* argv,
             }
             p->map_count = 0;
             p->hole_count = 0;
-            ++p->fd_image;  // image identity changes only on committed exec
             for (uint32_t i = 0; i < kMaxFiles; ++i) {
-                if (p->files[i] && (p->fd_flags[i] & sys::kFdCloexec))
+                // Unpublished descriptors never survive image replacement,
+                // including reservations without an active caller anymore.
+                if (p->fd_pending[i]) to_close[closing++] = cancel_pending_slot(p, i);
+                else if (p->files[i] && (p->fd_flags[i] & sys::kFdCloexec))
                     to_close[closing++] = clear_slot(p, i);
                 p->dir_index[i] = 0;
             }
+            ++p->fd_image;  // image identity changes only on committed exec
         }
     }
     candidate->~Process();
@@ -1386,6 +1414,90 @@ Process* fd_current() {
     return current();
 }
 
+FdReservation::~FdReservation() { abort(); }
+
+int64_t FdReservation::reserve(vfs::File* const* files, uint32_t count, uint8_t flags,
+                               bool partial, const Process::LinuxSocket* sockets) {
+    if (count > kMaxFiles || (!files && count)) return kErrBadArgument;
+    int64_t result = kErrBadArgument;
+    uint32_t retained = 0;
+    Process* p = fd_current();
+    bool valid = p && !count_ && !(flags & ~(sys::kFdNonBlock | sys::kFdCloexec));
+    for (uint32_t i = 0; valid && i < count; ++i) valid = files[i] != nullptr;
+    if (valid && count) {
+        sync::ScopedLock guard(p->lock);
+        uint32_t available = 0;
+        for (uint32_t i = 0; i < kMaxFiles && available < count; ++i)
+            if (slot_free(p, i)) slots_[available++].fd = i;
+        uint32_t selected = partial ? available : count;
+        if (!available || selected > available) result = kErrTooManyFiles;
+        else if (!slot_can_publish(p, selected)) result = kErrLimit;
+        else {
+            subject_ = p->fd_subject;
+            image_ = p->fd_image;
+            // A fresh tag is consumed now, even if user copying fails
+            // later. Commit itself requires no new identity allocation.
+            for (uint32_t i = 0; i < selected; ++i) {
+                uint32_t fd = slots_[i].fd;
+                stage_slot(p, fd, flags, sockets ? sockets[i] : Process::LinuxSocket{});
+                p->fd_pending[fd] = files[i];
+                slots_[i].generation = p->fd_generation[fd];
+            }
+            count_ = retained = selected;
+            result = selected;
+        }
+    } else if (valid) result = 0;
+    // References not transferred into the protected table are consumed
+    // outside the process lock, where real release callbacks may run.
+    for (uint32_t i = retained; i < count; ++i) vfs::close(files[i]);
+    return result;
+}
+
+int64_t FdReservation::commit() {
+    if (!count_) return 0;
+    Process* p = fd_current();
+    if (!p) return kErrBadFd;
+    sync::ScopedLock guard(p->lock);
+    if (sched::killed()) return kErrInterrupted;
+    if (p->fd_subject != subject_ || p->fd_image != image_) return kErrBadFd;
+    for (uint32_t i = 0; i < count_; ++i) {
+        const auto& s = slots_[i];
+        if (s.fd >= kMaxFiles || !p->fd_pending[s.fd] || p->files[s.fd] ||
+            p->fd_generation[s.fd] != s.generation) return kErrBadFd;
+    }
+    for (uint32_t i = 0; i < count_; ++i) {
+        uint32_t fd = slots_[i].fd;
+        p->files[fd] = p->fd_pending[fd];
+        p->fd_pending[fd] = nullptr;
+    }
+    subject_ = image_ = 0;
+    count_ = 0;
+    return 0;
+}
+
+void FdReservation::abort() {
+    if (!count_) return;
+    vfs::File* release[kMaxFiles];
+    uint32_t n = 0;
+    Process* p = fd_current();
+    if (p) {
+        sync::ScopedLock guard(p->lock);
+        if (p->fd_subject == subject_ && p->fd_image == image_) {
+            for (uint32_t i = 0; i < count_; ++i) {
+                const auto& s = slots_[i];
+                if (s.fd < kMaxFiles && p->fd_pending[s.fd] && !p->files[s.fd] &&
+                    p->fd_generation[s.fd] == s.generation)
+                    release[n++] = cancel_pending_slot(p, s.fd);
+            }
+        }
+    }
+    // No Process pointer is retained. Committed exec/exit has already
+    // canceled its old pending File refs; no stale token may affect them.
+    subject_ = image_ = 0;
+    count_ = 0;
+    for (uint32_t i = 0; i < n; ++i) vfs::close(release[i]);
+}
+
 bool fd_acquire(uint64_t fd, FdRef& out) {
     Process* p = fd_current();
     if (!p || fd >= kMaxFiles || out.file) return false;
@@ -1424,7 +1536,7 @@ int64_t fd_dup_cloexec(const FdRef& source, FdRef& out) {
     if (!ref_matches_locked(p, source)) return kErrBadFd;
     if (!slot_can_publish(p)) return kErrLimit;
     for (uint32_t i = 0; i < kMaxFiles; ++i) {
-        if (p->files[i]) continue;
+        if (!slot_free(p, i)) continue;
         // One reference for the slot and one for the exact handle; never
         // publish if either checked acquisition failed.
         vfs::File* slot = vfs::try_dup(source.file);
@@ -1621,6 +1733,26 @@ vfs::File* take(uint64_t fd) {
     return vfs::try_dup(p->files[fd]);
 }
 
+bool take_many(const int32_t* fds, vfs::File** files, uint32_t count) {
+    if ((!fds || !files) && count) return false;
+    if (count > kMaxFiles) return false;
+    Process* p = fd_current();
+    uint32_t held = 0;
+    if (p) {
+        sync::ScopedLock guard(p->lock);
+        for (; held < count; ++held) {
+            int32_t fd = fds[held];
+            if (fd < 0 || uint32_t(fd) >= kMaxFiles || !p->files[fd]) break;
+            files[held] = vfs::try_dup(p->files[fd]);
+            if (!files[held]) break;
+        }
+    }
+    if (held == count) return true;
+    for (uint32_t i = 0; i < held; ++i) vfs::close(files[i]);
+    for (uint32_t i = 0; i < count; ++i) files[i] = nullptr;
+    return false;
+}
+
 int64_t install(vfs::File* f, uint32_t from, uint8_t flags,
                 Process::LinuxSocket socket, FdRef* capture) {
     if (!f) return kErrBadFd;
@@ -1630,7 +1762,7 @@ int64_t install(vfs::File* f, uint32_t from, uint8_t flags,
         sync::ScopedLock guard(p->lock);
         e = kErrTooManyFiles;
         for (uint32_t i = from; i < kMaxFiles; ++i) {
-            if (p->files[i]) continue;
+            if (!slot_free(p, i)) continue;
             if (!slot_can_publish(p)) { e = kErrLimit; break; }
             vfs::File* held = capture ? vfs::try_dup(f) : nullptr;
             if (capture && !held) { e = kErrLimit; break; }
@@ -1651,7 +1783,7 @@ int64_t install_pair(vfs::File* first, vfs::File* second, uint8_t flags,
         sync::ScopedLock guard(p->lock);
         uint32_t a = kMaxFiles, b = kMaxFiles;
         for (uint32_t i = 0; i < kMaxFiles; ++i) {
-            if (p->files[i]) continue;
+            if (!slot_free(p, i)) continue;
             if (a == kMaxFiles) a = i;
             else { b = i; break; }
         }
@@ -1683,7 +1815,7 @@ int64_t duplicate(uint64_t from_fd, uint32_t min_fd, uint8_t flags) {
     sync::ScopedLock guard(p->lock);
     if (!p->files[from_fd]) return kErrBadFd;
     for (uint32_t i = min_fd; i < kMaxFiles; ++i) {
-        if (p->files[i]) continue;
+        if (!slot_free(p, i)) continue;
         if (!slot_can_publish(p)) return kErrLimit;
         vfs::File* f = vfs::try_dup(p->files[from_fd]);
         if (!f) return kErrLimit;
@@ -1701,6 +1833,7 @@ int64_t duplicate_to(uint64_t from_fd, uint64_t target, uint8_t flags) {
         sync::ScopedLock guard(p->lock);
         if (!p->files[from_fd]) return kErrBadFd;
         if (from_fd == target) return int64_t(target);
+        if (p->fd_pending[target]) return kErrBusy;
         if (!slot_can_publish(p)) return kErrLimit;
         vfs::File* f = vfs::try_dup(p->files[from_fd]);
         if (!f) return kErrLimit;
@@ -1927,18 +2060,13 @@ int64_t sys_pipe(uint64_t out, uint8_t flags) {
     if (!check_write(reinterpret_cast<void*>(out), 8)) return kErrBadAddress;
     vfs::File *r, *w;
     if (int64_t e = vfs::pipe(r, w)) return e;
-    FdRef read_ref, write_ref;
-    int64_t e = install_pair(r, w, flags, read_ref, write_ref);
+    FdReservation reservation;
+    vfs::File* files[] = {r, w};
+    int64_t e = reservation.reserve(files, 2, flags);
     if (e < 0) return e;
-    int32_t fds[2] = {int32_t(read_ref.fd), int32_t(write_ref.fd)};
-    if (!copy_to_user(reinterpret_cast<void*>(out), fds, sizeof(fds))) {
-        // Ordinary descriptors are published before copyout. Exact rollback
-        // will not retract independently acquired aliases or close a reused slot.
-        fd_close_exact(read_ref);
-        fd_close_exact(write_ref);
-        return kErrBadAddress;
-    }
-    return 0;
+    int32_t fds[2] = {reservation.fd(0), reservation.fd(1)};
+    if (!copy_to_user(reinterpret_cast<void*>(out), fds, sizeof(fds))) return kErrBadAddress;
+    return reservation.commit();
 }
 
 // ---- memory given back, permissions
@@ -2273,21 +2401,20 @@ int64_t sys_ipc_recv(uint64_t fd, uint64_t out, uint64_t capacity, uint64_t fd_o
     vfs::close(f);
     if (r > 0 && !copy_to_user(reinterpret_cast<void*>(out), buffer, uint64_t(r))) r = kErrBadAddress;
     int32_t new_fd = -1;
-    FdRef received;
+    FdReservation received;
     if (attached) {
-        if (r < 0 || !fd_out) vfs::close(attached); // no result requested or valid; never publish
+        if (r < 0 || !fd_out) vfs::close(attached); // no result requested or valid; never reserve
         else {
-            int64_t e = install(attached, 0, 0, {}, &received);
+            int64_t e = received.reserve(&attached, 1);
             if (e < 0) return e;
-            new_fd = int32_t(e);
+            new_fd = received.fd(0);
         }
     }
     if (fd_out && !copy_to_user(reinterpret_cast<void*>(fd_out), &new_fd, sizeof(new_fd))) r = kErrBadAddress;
-    // These ordinary File installs publish before final copyout. A peer
-    // thread may have acquired its own ref. Rollback only the exact slot we
-    // published, never another descriptor; this is not an unpublished
-    // reservation transaction and must not be used to issue authority.
-    if (received.file && r < 0) fd_close_exact(received);
+    if (r >= 0) {
+        int64_t e = received.commit();
+        if (e < 0) return e;
+    }
     return r;
 }
 

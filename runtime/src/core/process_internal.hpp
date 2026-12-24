@@ -35,8 +35,43 @@ struct SocketInstallRequest {
     bool used;
 };
 
+// A bounded unpublished descriptor batch. The process table owns the
+// pending File references; this kernel-only token has no Process/File
+// pointer, and cannot accidentally close a reused slot. All completion
+// requires the actual current subject/image and matching reservation tags.
+// No user-visible authority or access policy is implied by this primitive.
+struct FdReservation {
+    FdReservation() = default;
+    FdReservation(const FdReservation&) = delete;
+    FdReservation& operator=(const FdReservation&) = delete;
+    ~FdReservation();
+
+    // For valid count <= kMaxFiles, consumes each owned File reference on
+    // every outcome. Exact reservation is all-or-none; partial is used only
+    // by ordinary SCM_RIGHTS and may retain the longest available prefix.
+    // Result is reserved count, or native Error. Initial flags and optional
+    // socket metadata are staged for publication, not accessible as an fd.
+    int64_t reserve(vfs::File* const* files, uint32_t count, uint8_t flags = 0,
+                    bool partial = false, const Process::LinuxSocket* sockets = nullptr);
+    uint32_t size() const { return count_; }
+    int32_t fd(uint32_t i) const { return i < count_ ? int32_t(slots_[i].fd) : -1; }
+    // Call only after all intended user outputs have actually succeeded.
+    // All reserved slots become LIVE together, or none do.
+    int64_t commit();
+    // Relinquish only exact RESERVED slots, never a LIVE or unrelated fd.
+    void abort();
+private:
+    struct Slot { uint64_t generation; uint32_t fd; };
+    uint64_t subject_ = 0, image_ = 0;
+    uint32_t count_ = 0;
+    Slot slots_[kMaxFiles]{};
+};
+
 namespace sys {
 vfs::File* take(uint64_t fd);
+// Collect a single actual held reference for every validated input slot
+// under one process lock. On failure no output refs are retained.
+bool take_many(const int32_t* fds, vfs::File** files, uint32_t count);
 constexpr uint8_t kFdNonBlock = 1, kFdCloexec = 2;
 constexpr uint8_t linux_fd_flags(uint32_t flags) {
     return uint8_t(((flags & 0x800) ? kFdNonBlock : 0) | ((flags & 0x80000) ? kFdCloexec : 0));
