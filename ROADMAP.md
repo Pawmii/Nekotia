@@ -260,6 +260,9 @@
 - [x] Immutable native MCFG vendor size/copy ABI на действительной совместимой Q35 таблице (stock/FW/DMAR шесть гостевых прогонов), не PCI config access или DMA
 - [x] Native CPU RAM ниже 4GiB: whole-compound/scatter retirement и реальный mixed Q35 512M low/1024M total, оба BIOS/UEFI d055=2 с usable/free high RAM; штатные low-only d055=1, не DMA или VRAM
 - [x] Native AML/I2C/runtime PM/suspend notifier явно недоступны и проверены без операции питания или I2C; обычный poll корректно перепроверяет фактический timer cap и исходный timeout, 18 реальных гостевых прогонов
+- [x] Typed per-open VFS poll lifecycle и действительный version-only control File без ложной готовности/epoll; не GPU event
+- [x] Реальная Q35 nested PCI ancestor route и отказ unrelated sibling в двух BIOS/UEFI гостях; остальные восемь NVIDIA flat route, только read-only provenance
+- [x] Native nonrecycled CPU allocation/map identities на реальных contiguous/scatter leases, независимые kernel views и точный retirement; 20 полных гостевых прогонов, не VRAM/DMA
 - [x] Раздельный raw-аудит: глобальный 56, runtime extended 58 (2 будущих gate), per-device 118 (116 ABI + 2 gate, ещё 60 сверх extended); промежуточные объекты не выполняются
 - [ ] Запустить полный RM на карте, обработать настоящий GPU IRQ, подтвердить готовность GSP и проверить буфер в VRAM
 - [x] Гостевой glibc 2.36 + Vulkan loader 1.3.239: настоящий клиент достиг `main` и правильно сообщил

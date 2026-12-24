@@ -154,6 +154,7 @@ NVIDIA на GPU, запуск GSP, передача данных по DMA и Vul
 | `0xd054` (только интеграционный nvtest) | Совместимая проверенная immutable native MCFG: 1 — точный size/copy ABI и отказы неверных запросов, 0 — фактическая недоступность/несовместимость. Не раскрывает пользователю таблицу/адрес и не даёт PCI config access или DMA |
 | `0xd055` (только интеграционный nvtest) | Реальная ниже-4GiB private CPU RAM whole-compound/scatter и строгий retirement: 1 — проверено с отсутствующей usable high RAM, 2 — те же проверки при фактической usable high RAM. Не PFN/token, VRAM или DMA grant |
 | `0xd056` (только интеграционный nvtest) | Точная фактическая недоступность нативных AML/I2C adapter registration/runtime PM/suspend notifier сервисов; 1 означает проверку отсутствия сервисов и отказов, не состояние физического устройства или выполненный power transition |
+| `0xd057` (только интеграционный nvtest) | Проверенный read-only PCI ancestor route: аргумент 0 возвращает 0 unavailable, 1 фактический flat host route или 2 действительный PCIe ancestor route; аргумент 1 требует реальную вложенную dedicated Q35 цепочку и отказ чужому sibling. Не допускает передаваемый пользователем BDF/смещение, конфигурационную запись, DMA или владение |
 
 В четырёх прошедших штатных BIOS/UEFI прогонах без прошивок и с ними
 (243/0 каждый) были фактически проверены защищённые метаданные capabilities,
@@ -863,6 +864,45 @@ poll собственного disarmed таймера при фактическ�
 Это не полная Linux poll/ppoll семантика, GPU event/IRQ или результат 3D.
 Физический RM/DMA/GSP этап всё ещё не готов.
 
+**Typed per-open readiness, фактический PCI ancestor route и CPU allocation
+identities.** Срез `71c9238`: все **20** полных BIOS/UEFI прогонов
+успешны. NVIDIA stock/FW/Intel DMAR/mixed RAM/nested PCI route — десять
+по 243/0; обычный профиль и writable MMIO — четыре по 239/0; Vulkan/EGL
+loader-only и compositor IPC-only — шесть по 240/0.
+
+Во всех десяти NVIDIA-гостях kernel fixture проверил собственную
+реальную typed per-open poll callback связь с File, уведомление,
+слабое наблюдение и last close; маркер
+`typed per-open poll state, notification, weak watch and last-close verified; no implicit readiness`.
+Реальный открытый version-only `/dev/nvidiactl` не выдаёт вымышленные
+события: poll(POLLIN|POLLOUT) вернул 0 сразу и после ограниченного
+ожидания, epoll ADD отклонён EPERM, согласование версии продолжило
+работать. Это не GPU event provider или готовый клиентский RM.
+
+В восьми stock/FW/DMAR/mixed NVIDIA-гостях `0xd057 = 1` реально
+подтвердил плоский host route, без вымышленного upstream PCIe.
+Изолированный `make test-nvidia-pci-route` с настоящей Q35 цепочкой
+root port → PCIe-to-PCI bridge → единственный виртуальный PCI testdev
+и независимым sibling root port в обоих BIOS/UEFI получил
+`0xd057 = 2` и strict profile 1 → 2, проверены фактическая связь/
+тип host и bridge и отказ чтения чужой функции. В каждом таком
+журнале дважды
+`actual PCIe ancestor route and read-only host/bridge provenance verified; foreign reads rejected`.
+Это read-only provenance, не разрешение изменения PCI config,
+не физический GPU attach, DMA или аппаратные права.
+
+Во всех десяти NVIDIA-гостях `0xd023` 16 раз проверил расширенный
+фактический lifetime native contiguous/scatter host CPU RAM:
+независимые kernel views (в том числе два одинаковых диапазона с
+разными внутренними map identities), отказы чужому/устаревшему
+владельцу, неверному адресу/токену и неразрешённому control state,
+отказ освобождения owner при живых views, независимое освобождение
+и строгий последний retirement. Устаревшие allocation/map identities
+не стали действительными для нового реального owner. Маркер
+`native nonrecycled CPU allocation and kernel mapping identities verified; no DMA grant`.
+Нет выдачи внутренних токенов/адресов пользователю, VRAM, GPU DMA или
+новой физической вехи.
+
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
 `build/nvidia-owned-mmio/`; код fixture присутствует только с
@@ -1026,15 +1066,15 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `3f2df3f`). В `build/nvidia/audit/native/native.json` сравнивайте именно
+  `71c9238`). В `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
-  | Область аудита | Внешних имён до учёта ядра | После 130 экспортов ядра |
+  | Область аудита | Внешних имён до учёта ядра | После 133 экспортов ядра |
   |---|---:|---:|
-  | `raw_combined_link`: глобальные startup/driver roots | 186 | **56** |
-  | `raw_runtime_extended_link`: расширенный runtime/очередь | 188 | **58** |
-  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 248 | **118** |
+  | `raw_combined_link`: глобальные startup/driver roots | 189 | **56** |
+  | `raw_runtime_extended_link`: расширенный runtime/очередь | 191 | **58** |
+  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 251 | **118** |
 
   Расширенный набор добавляет два **явных будущих условия интеграции**
   `neko_nv_full_rm_work_ready` и `neko_nv_full_rm_device_work_ready`, а не
