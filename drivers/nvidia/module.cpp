@@ -15,6 +15,7 @@
 #include "dma_domain.h"
 #include "adapter_state.h"
 #include "nvlink_os_bridge.h"
+#include "file_state.h"
 
 using namespace neko;
 
@@ -40,18 +41,6 @@ struct Adapter {
 };
 Adapter adapters[pci::kMaxDevices];
 uint32_t count, verified_firmware;
-
-int64_t control(void*, uint32_t, uint64_t request, uint64_t arg) {
-    if (request != NEKO_NV_VERSION_IOCTL) return proc::kErrNotSupported;
-    NvVersion params{};
-    auto* user = reinterpret_cast<void*>(arg);
-    if (!proc::copy_from_user(&params, user, sizeof(params))) return proc::kErrBadAddress;
-    bool match = neko_nv_version_check(&params);
-    // NVIDIA returns the server version to the caller even on a mismatch.
-    if (!proc::copy_to_user(user, &params, sizeof(params))) return proc::kErrBadAddress;
-    return match ? 0 : proc::kErrBadArgument;
-}
-const vfs::DeviceOps ops{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, control};
 
 bool stop_prerequisites() {
     bool ok = neko_nv_log_stop();
@@ -165,7 +154,7 @@ int64_t driver_load() {
     // in QEMU. The RM must revalidate each newly opened snapshot on real use.
     verified_firmware = neko_nv_verify_ga10x();
     // Clients can negotiate the ABI even when no GPU is installed.
-    auto result = vfs::create_device("/dev/nvidiactl", &ops, nullptr);
+    auto result = neko_nv_create_control_device();
     if (result < 0) {
         for (uint32_t i = 0; i < count; ++i) {
             if (adapters[i].state) neko_nv_adapter_destroy(adapters[i].state);
@@ -214,6 +203,7 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             if (arg >= count) return proc::kErrBadArgument;
             if (!adapters[arg].state) return proc::kErrNotSupported;
             return neko_nv_adapter_state_check(adapters[arg].state) ? 1 : proc::kErrIo;
+        case 0xd02f: return neko_nv_ctl_checks(static_cast<int64_t>(arg));
         default: return proc::kErrNotSupported;
     }
 }

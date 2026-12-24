@@ -80,7 +80,7 @@ $(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o &: $(NV_ROOT)/.ready drivers/nvidia/rm.m
         drivers/nvidia/log.h drivers/nvidia/log_format.c drivers/nvidia/log_sink.c drivers/nvidia/log_boot.c \
         drivers/nvidia/registry_boot.c drivers/nvidia/registry_boot.h \
         drivers/nvidia/adapter_state.c drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h \
-        drivers/nvidia/nvlink_os.c drivers/nvidia/nvlink_os_bridge.h
+        drivers/nvidia/nvlink_os.c drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h
 	@mkdir -p $(@D)
 	$(MAKE) -C $(NV_RM) -f Makefile -f $(NV_LOCAL)/rm.mk NV_BUILD_HOST=nekotia \
 		NEKO_NV=$(NV_LOCAL) OUTPUTDIR=_out/neko _out/neko/probe.o _out/neko/neko-runtime.o
@@ -107,7 +107,11 @@ $(MOD)/nvidia.mmio.o: drivers/nvidia/mmio.cpp drivers/nvidia/mmio.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
-$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h drivers/nvidia/nvlink_os_bridge.h
+$(MOD)/nvidia.file_state.o: drivers/nvidia/file_state.cpp drivers/nvidia/file_state.h
+	@mkdir -p $(@D)
+	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
+
+$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
@@ -115,7 +119,7 @@ $(MOD)/nvidia.fw.o: drivers/nvidia/firmware.cpp drivers/nvidia/bridge.h drivers/
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -I$(MONO) -c $< -o $@
 
-NV_DRIVER_OBJECTS := $(addprefix $(MOD)/,nvidia.o nvidia.fw.o nvidia.rm.o nvidia.port.o nvidia.os.o nvidia.pages.o nvidia.pci.o nvidia.irq.o nvidia.mmio.o)
+NV_DRIVER_OBJECTS := $(addprefix $(MOD)/,nvidia.o nvidia.fw.o nvidia.rm.o nvidia.port.o nvidia.os.o nvidia.pages.o nvidia.pci.o nvidia.irq.o nvidia.mmio.o nvidia.file_state.o)
 $(MOD)/nvidia.prelink $(MOD)/nvidia.drv: $(NV_DRIVER_OBJECTS)
 
 # Build an intentionally non-shippable full vendor closure, with the same
