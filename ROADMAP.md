@@ -251,7 +251,9 @@
 - [x] Возврат защищённых capability root metadata и повторная регистрация vendor children в четырёх NVIDIA-гостях, не выдача полномочий
 - [x] Реальная раздельная остановка/перезапуск NVPort, control event, native sink и NvLog/DBG; публичные математические P-384/RSA векторы проверены, не OBJSYS или SPDM-аутентификация
 - [x] Изолированный native writable MMIO QEMU testdev: BIOS UC RW NX и 0→1 с teardown, UEFI BME active и отказ без изменения Command; оба 239/0, не BAR/IRQ/DMA RTX
-- [x] Раздельный raw-аудит: глобальный 57, runtime extended 59 (2 будущих gate), per-device 133 (131 ABI + 2 gate, ещё 74 сверх extended); промежуточные объекты не выполняются
+- [x] Обычные непубликованные FD: реальный pipe/Channel/socketpair/AF_UNIX accept/SCM copyout rollback и успешная передача, отдельный commit/abort/fork/exec собственных File; 12 BIOS/UEFI прогонов, не выдача полномочий
+- [x] Закреплённый TLS/thread-state: 39 реальных отказов выделения, rollback/retry; официальный P-384 нативный запрос энтропии отклонён в QEMU без оставления ключей, не готовая SPDM-сессия
+- [x] Раздельный raw-аудит: глобальный 57, runtime extended 59 (2 будущих gate), per-device 130 (128 ABI + 2 gate, ещё 71 сверх extended); промежуточные объекты не выполняются
 - [ ] Запустить полный RM на карте, обработать настоящий GPU IRQ, подтвердить готовность GSP и проверить буфер в VRAM
 - [x] Гостевой glibc 2.36 + Vulkan loader 1.3.239: настоящий клиент достиг `main` и правильно сообщил
       об отсутствии ICD и в BIOS, и в UEFI (не аппаратный Vulkan)
