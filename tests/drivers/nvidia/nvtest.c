@@ -1,4 +1,5 @@
 // Linux ABI client. Keep this definition independent of the driver's bridge.
+#define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -6,6 +7,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -19,6 +21,78 @@ _Static_assert(sizeof(struct process_info)==56,"process snapshot ABI");
 struct version { unsigned cmd, reply; char string[64]; };
 #define CHECK_VERSION _IOWR('F', 210, struct version)
 #define CHECK(expr) do { if (!(expr)) { printf("nvtest line %d: %s (errno %d)\n", __LINE__, #expr, errno); return 1; } } while (0)
+
+// Actual pinned system-capability metadata, not capability grants or a
+// synthetic /dev/nvidia-caps endpoint. Only integration profiles attempt namespace mutations.
+#define CAPS "/proc/driver/nvidia/capabilities"
+static int capability_metadata_checks(int control, int mutate) {
+    static const struct { const char *relative; unsigned minor, mode; } caps[]={
+        {"/mig/config",1,256},{"/mig/monitor",2,292},
+        {"/fabric-imex-mgmt",4323,256},{"/profiler-device",4324,256},
+        {"/profiler-context",4325,256},{"/trace-device",4326,256},
+        {"/wpps-access",4327,256},{"/mncc-mgmt",4328,256}
+    };
+    CHECK(ioctl(control,0xd037,0UL)==1);
+    CHECK(ioctl(control,0xd037,(unsigned long)control+1)==-1 && errno==EBADF);
+    CHECK(ioctl(control,0xd037,~0UL)==-1 && errno==EBADF);
+    for (unsigned i=0;i<sizeof(caps)/sizeof(caps[0]);++i) {
+        char path[128], expected[128], actual[128];
+        CHECK(snprintf(path,sizeof(path),CAPS "%s",caps[i].relative)>0);
+        int len=snprintf(expected,sizeof(expected),"DeviceFileMinor: %u\nDeviceFileMode: %u\nDeviceFileModify: 0\n",caps[i].minor,caps[i].mode);
+        CHECK(len>0 && (size_t)len<sizeof(expected));
+        int metadata=open(path,O_RDONLY);
+        CHECK(metadata>=0 && read(metadata,actual,sizeof(actual))==len &&
+              !memcmp(actual,expected,(size_t)len) && read(metadata,actual,1)==0);
+        CHECK(ioctl(control,0xd037,(unsigned long)metadata+1)==0); // identity only, no grant
+        CHECK(open(path,O_WRONLY)==-1);
+        CHECK(open(path,O_RDWR|O_TRUNC)==-1);
+        CHECK(write(metadata,"x",1)==-1);
+        if (mutate) {
+            CHECK(truncate(path,0)==-1 && ftruncate(metadata,0)==-1);
+            // chmod is a Linux-layer no-op in this ABI. It must not create a
+            // grant, relax protection, or alter the actual immutable payload.
+            (void)chmod(path,0777);
+            CHECK(open(path,O_RDWR)==-1);
+            CHECK(lseek(metadata,0,SEEK_SET)==0 && read(metadata,actual,sizeof(actual))==len &&
+                  !memcmp(actual,expected,(size_t)len));
+        }
+        int alias=dup(metadata);
+        CHECK(alias>=0 && close(metadata)==0 && ioctl(control,0xd037,(unsigned long)metadata+1)==-1 &&
+              errno==EBADF && ioctl(control,0xd037,(unsigned long)alias+1)==0);
+        CHECK(close(alias)==0);
+    }
+    CHECK(open("/dev/nvidia-caps",O_RDONLY)==-1 && errno==ENOENT);
+    if (mutate) {
+        // Verify ownership blocks canonical and aliased namespace edits, and
+        // unrelated /proc files remain ordinary writable VFS nodes.
+        const char *sibling="/proc/neko-nv-namespace-test";
+        const char *temp="/proc/neko-nv-namespace-test/probe";
+        const char *renamed="/proc/neko-nv-namespace-test/renamed";
+        CHECK(mkdir(sibling,0700)==0);
+        int file=open(temp,O_CREAT|O_EXCL|O_RDWR,0600);
+        CHECK(file>=0 && write(file,"ordinary",8)==8 && close(file)==0);
+        CHECK(rename(temp,renamed)==0);
+        CHECK(mkdir(CAPS "/new-dir",0700)==-1);
+        CHECK(open(CAPS "/new-file",O_CREAT|O_EXCL|O_RDWR,0600)==-1);
+        CHECK(unlink(CAPS "/mig/./config")==-1);
+        CHECK(unlink(CAPS "//mig/config")==-1);
+        CHECK(unlink(CAPS "/mig/config")==-1 && rmdir(CAPS "/mig")==-1);
+        CHECK(rename(CAPS "/mig/config",temp)==-1);
+        CHECK(rename(CAPS,temp)==-1);
+        CHECK(rename("/proc/driver/nvidia",temp)==-1 && rename("/proc/driver",temp)==-1);
+        CHECK(rename(renamed,CAPS "/mig/config")==-1);
+        CHECK(rename(renamed,CAPS "/new-file")==-1);
+        file=open(renamed,O_RDONLY);
+        char bytes[8];
+        CHECK(file>=0 && ioctl(control,0xd037,(unsigned long)file+1)==-1 && errno==EBADF &&
+              read(file,bytes,sizeof(bytes))==8 && !memcmp(bytes,"ordinary",8) && close(file)==0);
+        CHECK(unlink(renamed)==0 && rmdir(sibling)==0);
+        CHECK(ioctl(control,0xd037,0UL)==1); // exact metadata still intact after denied edits
+        puts("nvtest: immutable capability metadata namespace verified; no grant");
+    }
+    return 0;
+}
+#undef CAPS
 
 // Only the integration ISO with the stock QEMU machine promises no NVIDIA adapter.
 // Manual invocations on real hardware still check the PCI query bounds.
@@ -161,6 +235,7 @@ int main(int argc, char **argv) {
     printf("nvtest: verified DMA topology profile %lu (discovery only)\n", topology);
     CHECK(ioctl(fd, 0xd033, 0UL) == 1); // firmware screen origin only, never a fabricated GPU match
     CHECK(ioctl(fd, 0xd034, 0UL) == 1); // actual NVOC private probe catalog, not full RM/engine init
+    CHECK(capability_metadata_checks(fd,no_gpu)==0);
     CHECK(ioctl(fd, 0xd036, 0UL) == 1); // truthful measured CC facts, not an attestation or confidential GPU grant
     CHECK(ioctl(fd, 0xd035, 0UL) == 1); // real native RM platform/time/barrier and checked debug registry callbacks
     CHECK(ioctl(fd, 0xd02e, 0UL) == 1);  // public fixed-vector interoperability only
