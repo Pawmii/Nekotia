@@ -346,6 +346,23 @@ uint64_t g_kernel_stack_top = 0;
     neko::term::write(" of ");
     neko::term::write_udec(mp_request.response ? mp_request.response->cpu_count : 1);
     neko::term::write(" CPU(s) online\n");
+#if defined(NEKO_PANIC_EARLY_FIXTURE) && NEKO_PANIC_EARLY_FIXTURE
+    // A separate closed TCG test image, never ordinary boot. No AP stress,
+    // no deliberately held locks, no controller action or success exit:
+    // exercise the actual normal, non-returning software panic.
+    if (!boot_token("test") || !boot_token("panic-early-test") || !boot_token("nosound") ||
+        !mp_request.response || mp_request.response->cpu_count != 1 ||
+        neko::smp::online_count() != 1 || neko::serial::health().state != neko::serial::TxState::Ready) {
+        neko::serial::write("\n[panic-fixture] REFUSED: invalid profile or no native serial\n");
+        neko::cpu::halt_forever();
+    }
+    {
+        constexpr uint8_t marker[] = "\n[panic-fixture] invoking intentional kernel panic\n";
+        if (neko::serial::write_bounded(marker, sizeof(marker) - 1, true).status != neko::serial::TxStatus::Drained)
+            neko::cpu::halt_forever();
+        neko::crash::panic_at("intentional early serial diagnostic test", nullptr, 0, nullptr);
+    }
+#endif
     deadline_integration_profile();
     neko::block::start_writeback();      // the block cache writes dirty lines back in the background
     neko::display::init(g_info.Screen);  // /dev/fb0: the bootloader's framebuffer (bootfb driver)

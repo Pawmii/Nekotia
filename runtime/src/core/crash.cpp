@@ -72,7 +72,10 @@ struct Report {
     uint64_t frame;         // rbp to start the stack walk from
 };
 
+// Published once, including to the NMI handler; only the first crash
+// owns the emergency diagnostic and the ordinary fatal report.
 bool g_crashing = false;
+static_assert(__atomic_always_lock_free(sizeof(g_crashing), nullptr));
 
 const char* const kVectorNames[32] = {
     "DIVIDE_ERROR", "DEBUG", "NMI", "BREAKPOINT", "OVERFLOW", "BOUND_RANGE_EXCEEDED", "INVALID_OPCODE",
@@ -557,13 +560,30 @@ bool reboot_key() {
     return g_hold >= 1;
 }
 
+// One best-effort native UART admission (bounded claim/poll/drain). It
+// takes no ordinary output, framebuffer, log, heap or scheduler lock.
+// Only a scalar STOP code is used; never examine potentially bad report
+// pointers here. A failed/partial/busy receipt is not retried or treated
+// as delivery. UART-local completion is not proof of remote receipt.
+void early_stop(StopCode code) {
+    uint8_t line[] = "\n[panic-early] STOP 0x00000000\n";
+    constexpr size_t offset = sizeof("\n[panic-early] STOP 0x") - 1;
+    constexpr char digits[] = "0123456789ABCDEF";
+    static_assert(offset + 8 + 1 == sizeof(line) - 1);
+    const uint32_t value = uint32_t(code);
+    for (size_t i = 0; i < 8; ++i)
+        line[offset + i] = uint8_t(digits[(value >> (28 - 4*i)) & 0xf]);
+    (void)serial::write_bounded(line, sizeof(line) - 1, true);
+}
+
 NEKO_NORETURN void show(Report& r) {
     cpu::disable_interrupts();
-    if (g_crashing) {  // crashed while drawing the crash screen: keep it minimal
-        serial::write("\n*** NEKOTIA: nested crash, halting ***\n");
+    if (__atomic_exchange_n(&g_crashing, true, __ATOMIC_ACQ_REL)) {
+        // A concurrent/nested crash must not compete for or steal the
+        // first crash's serial owner. The original fatal stop remains.
         platform::stop_after_panic();
     }
-    g_crashing = true;
+    early_stop(r.code);
     smp::halt_others();  // NMI: the other CPUs stop where they are
 
     if (r.cpu) classify(r);
@@ -663,7 +683,7 @@ void cpu_exception(const CpuState* state) {
     show(r);
 }
 
-bool in_progress() { return g_crashing; }
+bool in_progress() { return __atomic_load_n(&g_crashing, __ATOMIC_ACQUIRE); }
 
 Symbol symbolize(uint64_t address) {
     Symbol s{nullptr, 0, nullptr, 0};
