@@ -22,6 +22,7 @@
 #include "process_os.h"
 #include "screen_os.h"
 #include "platform_os.h"
+#include "cc_platform.h"
 
 using namespace neko;
 
@@ -134,6 +135,10 @@ int64_t driver_load() {
     term::write("[nvidia] Open RM ");
     term::write(neko_nv_version());
     term::write(" (probe and native startup prerequisites only)\n");
+    // Before any future real sysConstruct/static-config consumer, require
+    // neko_nv_cc_platform_ready(). Unknown/active modes leave only the
+    // existing software-only, read-only probe/prerequisite path available.
+    if (!neko_nv_cc_platform_start()) return proc::kErrIo;
     if (!neko_nv_port_start()) return proc::kErrNoMemory;
     term::write("[nvidia] NVPort and RM control event lock initialized\n");
     if (!start_prerequisites()) {
@@ -233,6 +238,7 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             return 1;
         case 0xd034: return neko_nv_hal_check() ? 1 : proc::kErrIo;
         case 0xd035: return neko_nv_platform_check() ? 1 : proc::kErrIo;
+        case 0xd036: return neko_nv_cc_platform_check() ? 1 : proc::kErrIo;
         case 0xd038:
             if (arg > 2) return proc::kErrBadArgument;
             return neko_nv_pci_reservation_check(static_cast<int>(arg)) ? 1 : proc::kErrIo;
