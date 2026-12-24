@@ -1,5 +1,6 @@
 // Run the exact RM object linked into the signed image with synthetic PCI and BAR0 values.
 #include "bridge.h"
+#include "pci.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -46,16 +47,65 @@ static void check_format(void) {
     os_dbg_set_level(UINT32_MAX);
 }
 
-const void *neko_nv_read_firmware(const char *path, uint32_t *size) {
-    (void)path;
-    *size = 0;
-    return NULL;
+// This standalone formatting/chip-selection test links the exact RM
+// bridge object, but has no native kernel VFS, firmware or adapter context.
+// No-resource host path only; the signed guest separately exercises the
+// genuine snapshot registry, verified bytes, paired and stale lifetimes.
+static unsigned firmware_requests;
+int neko_nv_integration_test(void) { return 0; }
+struct nv_state_t;
+enum NekoNvPciResult neko_nv_adapter_pci_provenance(const struct nv_state_t *native,
+                                                    void **handle) {
+    (void)native; (void)handle;
+    return NEKO_NV_PCI_INVALID_DEVICE; // no actual live adapter, output untouched
 }
-void neko_nv_free_firmware(const void *ptr) { (void)ptr; assert(0 && "no firmware on host test"); }
+const void *neko_nv_firmware_snapshot_acquire(const void *owner, const void *pci,
+    const char *path, const void **data, uint32_t *size) {
+    assert(!owner && !pci && data && size);
+    assert(!strcmp(path, "/lib/firmware/nvidia/620.73.04/gsp_ga10x.bin") ||
+           !strcmp(path, "/lib/firmware/nvidia/620.73.04/ucodes_ga10x.bin"));
+    ++firmware_requests;
+    return NULL; // pinned failure leaves both output fields untouched
+}
+int neko_nv_firmware_snapshot_matches(const void *handle, const void *owner,
+    const void *pci, const char *path, const void *data, uint32_t size) {
+    (void)handle; (void)owner; (void)pci; (void)path; (void)data; (void)size;
+    assert(0 && "host fixture has no live firmware snapshot");
+    return 0;
+}
+int neko_nv_firmware_snapshot_release(const void *handle, int preflight) {
+    (void)handle; (void)preflight;
+    assert(0 && "host fixture has no firmware handle to release");
+    return 0;
+}
+int neko_nv_firmware_snapshot_idle(void) { return 1; }
+
+// Exact integer values of the pinned Linux nv-firmware.h selector (not
+// VMware's extra bindata enum). Invoke the actual bridge under the ordinary
+// host no-resource fixture; no vendor headers or fake device are needed.
+enum { HOST_GSP = 0, HOST_GSP_LOG = 1, HOST_UCODES = 2, HOST_GA10X = 4, HOST_AD10X = 5 };
+extern const void *nv_get_firmware(struct nv_state_t *, unsigned int, unsigned int,
+                                   const void **, uint32_t *);
+static void check_firmware_failure(void) {
+    uint32_t size = 17;
+    const void *data = &size;
+    unsigned before = firmware_requests;
+    assert(!nv_get_firmware(NULL, HOST_GSP, HOST_GA10X, &data, &size) &&
+           data == &size && size == 17 && firmware_requests == before);
+    assert(!neko_nv_firmware_preflight_get(HOST_GSP_LOG, HOST_GA10X, &data, &size) &&
+           data == &size && size == 17 && firmware_requests == before);
+    assert(!neko_nv_firmware_preflight_get(HOST_GSP, HOST_AD10X, &data, &size) &&
+           data == &size && size == 17 && firmware_requests == before);
+    assert(!neko_nv_firmware_preflight_get(HOST_GSP, HOST_GA10X, &data, &size) &&
+           data == &size && size == 17 && firmware_requests == before + 1);
+    assert(!neko_nv_firmware_preflight_get(HOST_UCODES, HOST_GA10X, &data, &size) &&
+           data == &size && size == 17 && firmware_requests == before + 2);
+    assert(!neko_nv_verify_ga10x() && firmware_requests == before + 4);
+}
 
 int main(void) {
     check_format();
-    assert(!neko_nv_verify_ga10x());
+    check_firmware_failure();
     assert(neko_nv_match(3, 0, 0x10de, 0x2504, 0, 0));
     assert(neko_nv_match(3, 2, 0x10de, 0x2504, 0, 0));
     assert(!neko_nv_match(4, 3, 0x10de, 0x228e, 0, 0));
