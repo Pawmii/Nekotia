@@ -45,6 +45,14 @@ const Device* get(uint32_t index);  // nullptr past the end
 int32_t find(uint16_t vendor_id, uint16_t device_id, uint32_t start = 0);
 int32_t find_class(uint8_t class_code, uint8_t subclass, uint32_t start = 0);
 
+// Configuration space of an enumerated function. ECAM is per segment/bus, not global.
+uint32_t config_size(uint32_t index);  // 4096 PCIe+ECAM, 256 conventional/legacy, 0 if unavailable
+enum class ConfigResult : uint8_t { Ok, InvalidDevice, InvalidArgument, Unsupported, Gone, IoError };
+// No address masking, truncation or wide read/modify/write for sub-dword access.
+// Verify the cached vendor/device ID against the live function before each access.
+ConfigResult config_read(uint32_t index, uint32_t offset, uint32_t width, uint32_t& value);
+ConfigResult config_write(uint32_t index, uint32_t offset, uint32_t width, uint32_t value);
+
 // Configuration registers of device `index` (offsets must be aligned to the access size).
 uint32_t read32(uint32_t index, uint16_t offset);
 uint16_t read16(uint32_t index, uint16_t offset);

@@ -15,46 +15,99 @@ struct Ecam {
 Ecam g_ecam[4];
 uint32_t g_ecam_count = 0;
 Device g_devices[kMaxDevices];
+uint16_t g_config_sizes[kMaxDevices];
 uint32_t g_count = 0;
 bool g_scanned_buses[256];
 sync::SpinLock g_legacy_lock;  // 0xCF8 address + 0xCFC data must not interleave
 
-// Virtual address of the 4 KiB configuration space of (seg, bus, dev, fn), or nullptr without ECAM.
-volatile uint8_t* ecam_address(uint16_t seg, uint8_t bus, uint8_t dev, uint8_t fn) {
+// ECAM is associated with a segment and bus range. Do not fall back to port I/O
+// if that segment/bus has ECAM but mapping the function fails.
+const Ecam* ecam_for(uint16_t seg, uint8_t bus) {
     for (uint32_t i = 0; i < g_ecam_count; ++i) {
         const Ecam& e = g_ecam[i];
-        if (e.segment != seg || bus < e.start_bus || bus > e.end_bus) continue;
-        uint64_t phys = e.phys + (uint64_t(bus - e.start_bus) << 20) + (uint64_t(dev) << 15) + (uint64_t(fn) << 12);
-        return static_cast<volatile uint8_t*>(vmm::map_mmio(phys, 4096));
+        if (e.segment == seg && bus >= e.start_bus && bus <= e.end_bus) return &e;
     }
     return nullptr;
 }
 
-uint32_t raw_read32(uint16_t seg, uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off) {
-    if (volatile uint8_t* base = ecam_address(seg, bus, dev, fn))
-        return *reinterpret_cast<volatile uint32_t*>(base + off);
-    if (seg != 0 || off >= 256) return 0xFFFFFFFF;
+volatile uint8_t* ecam_address(const Ecam& e, uint8_t bus, uint8_t dev, uint8_t fn) {
+    uint64_t phys = e.phys + (uint64_t(bus - e.start_bus) << 20) + (uint64_t(dev) << 15) + (uint64_t(fn) << 12);
+    auto* base = static_cast<volatile uint8_t*>(vmm::map_mmio(phys, 4096));
+    // map_mmio returns the expected virtual address even on a failed page-table
+    // allocation, so confirm that the function really is mapped before access.
+    return base && vmm::translate(reinterpret_cast<uint64_t>(base)) == phys ? base : nullptr;
+}
+
+bool valid_range(uint32_t offset, uint32_t width, uint32_t limit) {
+    return (width == 1 || width == 2 || width == 4) && width <= limit &&
+           !(offset & (width - 1)) && offset <= limit - width;
+}
+
+uint32_t legacy_address(uint8_t bus, uint8_t dev, uint8_t fn, uint32_t off) {
+    return 0x80000000u | (uint32_t(bus) << 16) | (uint32_t(dev) << 11) | (uint32_t(fn) << 8) | (off & 0xFC);
+}
+
+bool raw_read(uint16_t seg, uint8_t bus, uint8_t dev, uint8_t fn,
+              uint32_t off, uint32_t width, uint32_t& value) {
+    if (dev >= 32 || fn >= 8) return false;
+    if (const Ecam* e = ecam_for(seg, bus)) {
+        if (!valid_range(off, width, 4096)) return false;
+        volatile uint8_t* base = ecam_address(*e, bus, dev, fn);
+        if (!base) return false;
+        if (width == 1) value = base[off];
+        else if (width == 2) value = *reinterpret_cast<volatile uint16_t*>(base + off);
+        else value = *reinterpret_cast<volatile uint32_t*>(base + off);
+        return true;
+    }
+    if (seg != 0 || !valid_range(off, width, 256)) return false;
     sync::ScopedLock guard(g_legacy_lock);
-    cpu::outl(0xCF8, 0x80000000u | (uint32_t(bus) << 16) | (uint32_t(dev) << 11) | (uint32_t(fn) << 8) | (off & 0xFC));
-    return cpu::inl(0xCFC);
+    cpu::outl(0xCF8, legacy_address(bus, dev, fn, off));
+    uint16_t port = uint16_t(0xCFC + (off & 3));
+    if (width == 1) value = cpu::inb(port);
+    else if (width == 2) value = cpu::inw(port);
+    else value = cpu::inl(port);
+    return true;
+}
+
+bool raw_write(uint16_t seg, uint8_t bus, uint8_t dev, uint8_t fn,
+               uint32_t off, uint32_t width, uint32_t value) {
+    if (dev >= 32 || fn >= 8) return false;
+    if (const Ecam* e = ecam_for(seg, bus)) {
+        if (!valid_range(off, width, 4096)) return false;
+        volatile uint8_t* base = ecam_address(*e, bus, dev, fn);
+        if (!base) return false;
+        if (width == 1) base[off] = uint8_t(value);
+        else if (width == 2) *reinterpret_cast<volatile uint16_t*>(base + off) = uint16_t(value);
+        else *reinterpret_cast<volatile uint32_t*>(base + off) = value;
+        return true;
+    }
+    if (seg != 0 || !valid_range(off, width, 256)) return false;
+    sync::ScopedLock guard(g_legacy_lock);
+    cpu::outl(0xCF8, legacy_address(bus, dev, fn, off));
+    uint16_t port = uint16_t(0xCFC + (off & 3));
+    if (width == 1) cpu::outb(port, uint8_t(value));
+    else if (width == 2) cpu::outw(port, uint16_t(value));
+    else cpu::outl(port, value);
+    return true;
+}
+
+uint32_t raw_read32(uint16_t seg, uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off) {
+    uint32_t value = 0xFFFFFFFF;
+    raw_read(seg, bus, dev, fn, off, 4, value);
+    return value;
 }
 
 void raw_write32(uint16_t seg, uint8_t bus, uint8_t dev, uint8_t fn, uint16_t off, uint32_t value) {
-    if (volatile uint8_t* base = ecam_address(seg, bus, dev, fn)) {
-        *reinterpret_cast<volatile uint32_t*>(base + off) = value;
-        return;
-    }
-    if (seg != 0 || off >= 256) return;
-    sync::ScopedLock guard(g_legacy_lock);
-    cpu::outl(0xCF8, 0x80000000u | (uint32_t(bus) << 16) | (uint32_t(dev) << 11) | (uint32_t(fn) << 8) | (off & 0xFC));
-    cpu::outl(0xCFC, value);
+    raw_write(seg, bus, dev, fn, off, 4, value);
 }
 
 void probe_bars(Device& d) {
     uint32_t bars = d.header_type == 0 ? 6 : d.header_type == 1 ? 2 : 0;
     // Decoding off while the BARs hold all-ones, so the device does not answer random addresses.
-    uint32_t command = raw_read32(d.segment, d.bus, d.device, d.function, 0x04);
-    raw_write32(d.segment, d.bus, d.device, d.function, 0x04, command & ~0x3u);
+    uint32_t command = 0;
+    if (!raw_read(d.segment, d.bus, d.device, d.function, 0x04, 2, command)) return;
+    // Command and W1C Status share a dword; never echo Status while modifying Command.
+    if (!raw_write(d.segment, d.bus, d.device, d.function, 0x04, 2, command & ~0x3u)) return;
     for (uint32_t i = 0; i < bars; ++i) {
         uint16_t off = uint16_t(0x10 + i * 4);
         uint32_t original = raw_read32(d.segment, d.bus, d.device, d.function, off);
@@ -87,7 +140,29 @@ void probe_bars(Device& d) {
         d.bar_size[i] = ~size_mask + 1;
         if (flags & kBar64) ++i;
     }
-    raw_write32(d.segment, d.bus, d.device, d.function, 0x04, command);
+    raw_write(d.segment, d.bus, d.device, d.function, 0x04, 2, command);
+}
+
+// Conservatively expose extended offsets only for a function advertising
+// PCI Express capability with an available ECAM transport. Conventional PCI
+// (including functions behind an ECAM-covered bridge) gets the 256-byte limit.
+uint16_t detect_config_size(const Device& d) {
+    if (!ecam_for(d.segment, d.bus)) return d.segment == 0 ? 256 : 0;
+    if (d.header_type > 1) return 256;
+    uint32_t status, at;
+    if (!raw_read(d.segment, d.bus, d.device, d.function, 0x06, 2, status) || !(status & 0x10) ||
+        !raw_read(d.segment, d.bus, d.device, d.function, 0x34, 1, at)) return 256;
+    uint64_t seen = 0;
+    while (at >= 0x40 && at <= 0xFC && !(at & 3)) {
+        uint64_t mask = 1ull << (at / 4);
+        if (seen & mask) break;
+        seen |= mask;
+        uint32_t hdr;
+        if (!raw_read(d.segment, d.bus, d.device, d.function, at, 2, hdr)) break;
+        if ((hdr & 0xFF) == 0x10) return 4096;
+        at = hdr >> 8;
+    }
+    return 256;
 }
 
 void scan_bus(uint16_t seg, uint8_t bus);
@@ -121,6 +196,7 @@ void scan_function(uint16_t seg, uint8_t bus, uint8_t dev, uint8_t fn) {
         uint32_t irq = raw_read32(seg, bus, dev, fn, 0x3C);
         d.irq_line = uint8_t(irq);
         d.irq_pin = uint8_t(irq >> 8);
+        g_config_sizes[g_count - 1] = detect_config_size(d);
         probe_bars(d);
     }
 
@@ -146,7 +222,11 @@ const Device* dev_at(uint32_t index) { return index < g_count ? &g_devices[index
 }  // namespace
 
 void add_ecam(uint64_t phys, uint16_t segment, uint8_t start_bus, uint8_t end_bus) {
-    if (g_ecam_count < 4 && end_bus >= start_bus) g_ecam[g_ecam_count++] = {phys, segment, start_bus, end_bus};
+    // Reject malformed ranges that would wrap or map outside x86 physical-address space.
+    if (!phys || (phys & 0xFFFFF) || end_bus < start_bus) return;
+    uint64_t span = (uint64_t(end_bus) - start_bus + 1) << 20;
+    if (phys >= (1ull << 52) || span > (1ull << 52) - phys) return;
+    if (g_ecam_count < 4) g_ecam[g_ecam_count++] = {phys, segment, start_bus, end_bus};
 }
 
 void init() {
@@ -194,29 +274,67 @@ int32_t find_class(uint8_t class_code, uint8_t subclass, uint32_t start) {
     return -1;
 }
 
-uint32_t read32(uint32_t index, uint16_t offset) {
+uint32_t config_size(uint32_t index) {
     const Device* d = dev_at(index);
-    return d ? raw_read32(d->segment, d->bus, d->device, d->function, offset & 0xFFC) : 0xFFFFFFFF;
+    if (!d || d->device >= 32 || d->function >= 8) return 0;
+    return g_config_sizes[index];
+}
+
+namespace {
+ConfigResult validate_config(uint32_t index, uint32_t offset, uint32_t width, const Device*& d) {
+    d = dev_at(index);
+    if (!d) return ConfigResult::InvalidDevice;
+    if ((width != 1 && width != 2 && width != 4) || (offset & (width - 1))) return ConfigResult::InvalidArgument;
+    if (!valid_range(offset, width, config_size(index))) return ConfigResult::Unsupported;
+    uint32_t id;
+    if (!raw_read(d->segment, d->bus, d->device, d->function, 0, 4, id)) return ConfigResult::IoError;
+    if (id != (uint32_t(d->device_id) << 16 | d->vendor_id)) return ConfigResult::Gone;
+    return ConfigResult::Ok;
+}
+}  // namespace
+
+ConfigResult config_read(uint32_t index, uint32_t offset, uint32_t width, uint32_t& value) {
+    value = 0xFFFFFFFF;
+    const Device* d;
+    ConfigResult result = validate_config(index, offset, width, d);
+    if (result != ConfigResult::Ok) return result;
+    return raw_read(d->segment, d->bus, d->device, d->function, offset, width, value)
+        ? ConfigResult::Ok : ConfigResult::IoError;
+}
+
+ConfigResult config_write(uint32_t index, uint32_t offset, uint32_t width, uint32_t value) {
+    const Device* d;
+    ConfigResult result = validate_config(index, offset, width, d);
+    if (result != ConfigResult::Ok) return result;
+    if ((width == 1 && value > 0xFF) || (width == 2 && value > 0xFFFF)) return ConfigResult::InvalidArgument;
+    return raw_write(d->segment, d->bus, d->device, d->function, offset, width, value)
+        ? ConfigResult::Ok : ConfigResult::IoError;
+}
+
+uint32_t read32(uint32_t index, uint16_t offset) {
+    uint32_t value;
+    config_read(index, offset, 4, value);
+    return value;
 }
 
 uint16_t read16(uint32_t index, uint16_t offset) {
-    return uint16_t(read32(index, offset & ~3) >> ((offset & 2) * 8));
+    uint32_t value;
+    config_read(index, offset, 2, value);
+    return uint16_t(value);
 }
 
 uint8_t read8(uint32_t index, uint16_t offset) {
-    return uint8_t(read32(index, offset & ~3) >> ((offset & 3) * 8));
+    uint32_t value;
+    config_read(index, offset, 1, value);
+    return uint8_t(value);
 }
 
 void write32(uint32_t index, uint16_t offset, uint32_t value) {
-    const Device* d = dev_at(index);
-    if (d) raw_write32(d->segment, d->bus, d->device, d->function, offset & 0xFFC, value);
+    config_write(index, offset, 4, value);
 }
 
 void write16(uint32_t index, uint16_t offset, uint16_t value) {
-    uint32_t shift = (offset & 2) * 8;
-    uint32_t v = read32(index, offset & ~3);
-    v = (v & ~(0xFFFFu << shift)) | (uint32_t(value) << shift);
-    write32(index, offset & ~3, v);
+    config_write(index, offset, 2, value);
 }
 
 void enable(uint32_t index, bool memory, bool io, bool bus_master) {
