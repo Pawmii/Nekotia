@@ -446,6 +446,9 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, 0xd020, (unsigned long)count) == -1 && errno == EINVAL);
     CHECK(ioctl(fd, 0xd02d, (unsigned long)count) == -1 && errno == EINVAL);
     CHECK(ioctl(fd, 0xd02d, ~0UL) == 1); // pure conversion fixture: never a live adapter/owner
+    // A private bounded DVSEC parser fixture, never evidence of a physical PDI.
+    if (no_gpu) CHECK(ioctl(fd,0xd046,~0UL)==1);
+    CHECK(ioctl(fd,0xd046,(unsigned long)count)==-1 && errno==EINVAL);
     // Reservation is software lifetime only. Never force a real GPU or a
     // fixture with active DMA, display or interrupt source into preattach.
     int boot = ioctl(fd, 0xd027, 0UL);
