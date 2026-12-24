@@ -37,6 +37,14 @@ int neko_nv_delay_ms(uint32_t ms);
 void neko_nv_schedule(void);
 int neko_nv_realtime_ms(uint64_t *out);
 int neko_nv_contention_check(void);
+uint32_t neko_nv_cpu_count(void);
+uint32_t neko_nv_cpu_number(void);
+uint64_t neko_nv_cpu_frequency(void);
+uint32_t neko_nv_firmware_boot(void);
+int neko_nv_copy_from_user(void *dst, const void *src, uint32_t n);
+int neko_nv_copy_to_user(void *dst, const void *src, uint32_t n);
+int neko_nv_user_copy_check(void *user_cell);
+int neko_nv_work_check(void);
 
 #ifdef __cplusplus
 }

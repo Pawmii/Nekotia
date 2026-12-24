@@ -9,6 +9,7 @@
 
 #include <neko/block.hpp>
 #include <neko/display.hpp>
+#include <neko/firmware_boot.hpp>
 #include <neko/input.hpp>
 #include <neko/pci.hpp>
 #include <neko/process.hpp>
@@ -47,6 +48,9 @@ __attribute__((used, section(".limine_requests")))
 volatile limine_bootloader_info_request bootloader_info_request = {.id = LIMINE_BOOTLOADER_INFO_REQUEST_ID, .revision = 0, .response = nullptr};
 
 __attribute__((used, section(".limine_requests")))
+volatile limine_firmware_type_request firmware_type_request = {.id = LIMINE_FIRMWARE_TYPE_REQUEST_ID, .revision = 0, .response = nullptr};
+
+__attribute__((used, section(".limine_requests")))
 volatile limine_executable_cmdline_request cmdline_request = {.id = LIMINE_EXECUTABLE_CMDLINE_REQUEST_ID, .revision = 0, .response = nullptr};
 
 __attribute__((used, section(".limine_requests")))
@@ -66,6 +70,7 @@ __attribute__((used, section(".limine_requests_end")))
 volatile uint64_t limine_requests_end[] = LIMINE_REQUESTS_END_MARKER;
 
 neko::BootInfo g_info;
+neko::sysinfo::FirmwareBoot g_firmware_boot = neko::sysinfo::FirmwareBoot::Unknown;
 
 const uint8_t* cstr(const char* s) { return reinterpret_cast<const uint8_t*>(s ? s : ""); }
 
@@ -133,6 +138,16 @@ void init_framebuffer() {
 char g_bootloader_name[64], g_bootloader_version[64], g_cmdline[256];
 
 void init_strings() {
+    // Snapshot the firmware type before reclaiming Limine response pages.
+    using Firmware = neko::sysinfo::FirmwareBoot;
+    if (auto* fw = firmware_type_request.response) {
+        switch (fw->firmware_type) {
+            case LIMINE_FIRMWARE_TYPE_X86BIOS: g_firmware_boot = Firmware::Bios; break;
+            case LIMINE_FIRMWARE_TYPE_EFI32: g_firmware_boot = Firmware::Efi32; break;
+            case LIMINE_FIRMWARE_TYPE_EFI64: g_firmware_boot = Firmware::Efi64; break;
+            default: g_firmware_boot = Firmware::Other; break;
+        }
+    }
     auto* info = bootloader_info_request.response;
     neko::str::copy(g_bootloader_name, info ? info->name : "unknown", sizeof(g_bootloader_name));
     neko::str::copy(g_bootloader_version, info ? info->version : "", sizeof(g_bootloader_version));
@@ -293,6 +308,8 @@ uint64_t g_kernel_stack_top = 0;
 }
 
 }  // namespace
+
+neko::sysinfo::FirmwareBoot neko::sysinfo::firmware_boot() { return g_firmware_boot; }
 
 extern "C" NEKO_NORETURN void kmain() {
     neko::serial::init();

@@ -131,6 +131,58 @@ NV_STATUS NV_API_CALL os_get_system_time(NvU32 *seconds, NvU32 *useconds)
     return NV_OK;
 }
 
+NvU32 NV_API_CALL os_get_cpu_count(void) { return neko_nv_cpu_count(); }
+NvU32 NV_API_CALL os_get_cpu_number(void) { return neko_nv_cpu_number(); }
+NvU64 NV_API_CALL os_get_cpu_frequency(void) { return neko_nv_cpu_frequency(); }
+NvBool NV_API_CALL os_is_efi_enabled(void)
+{
+    // Report only known EFI boot provenance. BIOS, other, or unknown do not
+    // justify enabling EFI-specific paths; the raw provenance ioctl preserves
+    // the distinction between BIOS and unknown.
+    NvU32 boot = neko_nv_firmware_boot();
+    return boot == 1 || boot == 2;
+}
+
+NV_STATUS NV_API_CALL os_memcpy_from_user(void *dst, const void *src, NvU32 n)
+{
+    if (!n) return NV_OK;
+    if (!neko_nv_can_sleep()) return NV_ERR_INVALID_REQUEST;
+    return neko_nv_copy_from_user(dst, src, n) ? NV_OK : NV_ERR_INVALID_ADDRESS;
+}
+NV_STATUS NV_API_CALL os_memcpy_to_user(void *dst, const void *src, NvU32 n)
+{
+    if (!n) return NV_OK;
+    if (!neko_nv_can_sleep()) return NV_ERR_INVALID_REQUEST;
+    return neko_nv_copy_to_user(dst, src, n) ? NV_OK : NV_ERR_INVALID_ADDRESS;
+}
+
+int neko_nv_user_copy_check(void *user_cell)
+{
+    NvU32 value = 0;
+    if (os_memcpy_from_user(&value, user_cell, sizeof(value)) != NV_OK ||
+        value != 0x6e76636fU) return 0;
+    const NvU32 reply = 0x6e76706fU;
+    return os_memcpy_to_user(user_cell, &reply, sizeof(reply)) == NV_OK;
+}
+
+static int check_platform(void)
+{
+    NvU32 boot = neko_nv_firmware_boot();
+    NvBool efi = boot == 1 || boot == 2;
+    NvU32 cpu_count = os_get_cpu_count();
+    NvU32 value = 0x12345678u;
+    // Current CPU is not pinned after os_get_cpu_number; check only against
+    // possible CPU count, not equality with a second snapshot.
+    if (!cpu_count || os_get_cpu_number() >= cpu_count ||
+        !os_get_cpu_frequency() || os_is_efi_enabled() != efi) return 0;
+    if (os_memcpy_from_user(&value, NULL, sizeof(value)) != NV_ERR_INVALID_ADDRESS ||
+        os_memcpy_from_user(&value, &value, sizeof(value)) != NV_ERR_INVALID_ADDRESS ||
+        os_memcpy_to_user(&value, &value, sizeof(value)) != NV_ERR_INVALID_ADDRESS ||
+        value != 0x12345678u) return 0;
+    return os_memcpy_from_user(NULL, NULL, 0) == NV_OK &&
+           os_memcpy_to_user(NULL, NULL, 0) == NV_OK;
+}
+
 void NV_API_CALL out_string(const char *message) { neko_nv_log(message); }
 void NV_API_CALL os_dbg_breakpoint(void) { neko_nv_log("[nvidia] NVPort debug breakpoint\n"); }
 
@@ -236,7 +288,8 @@ int neko_nv_port_check(void)
     portSyncSemaphoreAcquire(sem);
     ok = !portSyncSemaphoreAcquireConditional(sem) &&
          portThreadGetCurrentThreadId() == neko_nv_thread() &&
-         portTimeGetUptimeResolution() == 1000000 && check_sync_time(alloc);
+         portTimeGetUptimeResolution() == 1000000 && check_sync_time(alloc) &&
+         check_platform() && neko_nv_work_check();
 done:
     if (p) portMemFree(p);
     if (sem) portSyncSemaphoreDestroy(sem);
