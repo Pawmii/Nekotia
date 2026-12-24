@@ -20,6 +20,7 @@
 #include "spdm_os.h"
 #include "dma_topology.h"
 #include "process_os.h"
+#include "screen_os.h"
 
 using namespace neko;
 
@@ -223,6 +224,12 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
         case 0xd031: return neko_nv_ctl_pid_ref(static_cast<int32_t>(static_cast<uint32_t>(arg)),
                                                static_cast<uint32_t>(arg >> 32));
         case 0xd032: return neko_nv_process_info(arg);
+        case 0xd033:
+            if (!neko_nv_screen_check()) return proc::kErrIo;
+            for (uint32_t i = 0; i < count; ++i)
+                if (adapters[i].state && !neko_nv_screen_check_adapter(adapters[i].state))
+                    return proc::kErrIo;
+            return 1;
         case 0xd034: return neko_nv_hal_check() ? 1 : proc::kErrIo;
         default: return proc::kErrNotSupported;
     }
