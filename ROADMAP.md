@@ -271,7 +271,8 @@
 - [x] Реальная private empty resource-server storage: восемь отказов выделения, rollback и cold restart в 14 подписанных NVIDIA-гостях; не global server, RM client или catalogue
 - [x] Bounded native UART TX: действительный host same-loop fixture и локальный drain, две точные строки во всех 24 BIOS/UEFI прогонах; не физическое подтверждение приёма данных
 - [x] Actual native log startup status и NVPort refcount rollback/retirement, native RM locks wrapper, пустой opLog3 и private typed system memory-export cache; 14 подписанных гостей в точном порядке, все 24 проверки, не глобальный SYS/OBJSYS, export/client/DMA
-- [x] Раздельный raw-аудит: 18 явных source-unit replacements, глобальный 56, runtime extended 58 (2 будущих gate), per-device 115 (113 ABI + 2 gate, ещё 57 сверх extended); raw-only registry status propagation `runtime_proved: false`, промежуточные объекты не выполняются
+- [x] Actual private NVOC OBJPFM/CarveoutMgr, пустой OBJGPUMGR и пустой Fabric: три/generated/семь отказов и cold restart в 14 подписанных гостях, все 24 проверки; не full SYS/OBJSYS, GPU discovery/heap, fabric operations или DMA
+- [x] Раздельный raw-аудит: 24 явных source-unit replacements, глобальный 56, runtime extended 58 (2 будущих gate), per-device 115 (113 ABI + 2 gate, ещё 57 сверх extended); raw-only registry status и early-owned-child failure rollback `runtime_proved: false`, промежуточные объекты не выполняются
 - [ ] Запустить полный RM на карте, обработать настоящий GPU IRQ, подтвердить готовность GSP и проверить буфер в VRAM
 - [x] Гостевой glibc 2.36 + Vulkan loader 1.3.239: настоящий клиент достиг `main` и правильно сообщил
       об отсутствии ICD и в BIOS, и в UEFI (не аппаратный Vulkan)

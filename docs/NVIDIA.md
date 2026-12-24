@@ -1091,6 +1091,31 @@ status 1 и проверки фактов сохранены. Архивы
 retirement, владение framebuffer/GPU или аппаратная веха RTX. Полная
 обычная матрица учитывается отдельно.
 
+**Actual private NVOC child lifecycles.** Срез `c804338`: полный свежий
+цикл всех **24** BIOS/UEFI прогонов завершился успешно (14 NVIDIA по
+243/0, 4 обычных/writable MMIO по 239/0, 6 открытых loader/compositor
+IPC-only по 240/0). Во всех 14 NVIDIA после actual private typed
+system memory-export cache и до публикации драйвера фактически по
+одному разу в строгом порядке проверены:
+
+* Приватный настоящий NVOC OBJPFM и пустой дочерний CarveoutMgr, три
+  allocation refusal rollback и cold restart:
+  `actual pinned private NVOC OBJPFM and empty CarveoutMgr child ownership, three allocation refusal rollbacks and cold restart passed; no OBJSYS, discovery or heap`.
+* Приватный настоящий пустой OBJGPUMGR, отказ generated allocation,
+  rollback/cold restart: `actual pinned private NVOC empty OBJGPUMGR storage, generated allocation refusal and cold restart passed; no GPU entries or OBJSYS`.
+* Приватный настоящий пустой Fabric storage, семь отказов выделения
+  и cold restart: `actual pinned private NVOC empty Fabric storage, seven allocation refusal rollbacks and cold restart passed; no fabric operations, events or OBJSYS`.
+
+В свежих логах подтверждён весь прежний prepublication порядок (16
+точных lifecycle markers и последующая публикация), UART probe/drain,
+ordinary wait и firmware pair/partial/absent с независимыми масками,
+без invariant failure. Это отдельные проверенные empty/private
+конструкторы и освобождение настоящих владельцев, не созданный полный
+SYS/OBJSYS, не discovery/heap, зарегистрированная GPU, fabric, событие,
+DMA или 3D. Отдельная raw-only проверка раннего failure ownership в
+`system.c` имеет явный флаг `runtime_proved: false`, не доказательство
+выполнения полного root или позднего unwind. Аппаратный запуск не требуется.
+
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
 `build/nvidia-owned-mmio/`; код fixture присутствует только с
@@ -1332,7 +1357,7 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `0991689`). В `build/nvidia/audit/native/native.json` сравнивайте именно
+  `c804338`). В `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
@@ -1349,7 +1374,7 @@ read-only/uncached отображение и снятие отдельного *
   7 optional feature contracts. Путь устройства требует ещё 57 имён сверх
   расширенного набора (113 vendor/native ABI + те же 2 будущих условия;
   дополнительные 57 требуют анализа мест вызова).
-  Глобальная raw-компоновка проверяет 18 явно описанных замен закреплённых
+  Глобальная raw-компоновка проверяет 24 явно описанных замен закреплённых
   source units (`explicit_source_unit_replacements`); число unresolved
   ABI от добавления этих реально проверенных lifecycles не уменьшилось.
   Отдельная raw-only replacement `osinit-registry-native.o` передаёт
@@ -1357,6 +1382,10 @@ read-only/uncached отображение и снятие отдельного *
   границе отказа `sysConstruct`; исходник и компоновка проверены, но
   `runtime_proved: false`. Не входит в signed runtime provider, и
   полноценный OBJSYS/его failure ownership не исполнены.
+  Дополнительная raw-only проверка раннего owned child/capability rollback
+  в настоящем `system.c` также явно имеет `runtime_proved: false`
+  (`raw_early_child_failure_runtime_proved: false`); не выполнены полный
+  root entry, поздний unwind или активация.
   Это три разные области анализа; 56 нельзя выдавать за число недостающих
   функций всей RTX-инициализации. Все три промежуточных raw-объекта —
   **не поставляемые драйверы**, не подписываются и не исполняют эти вызовы.
