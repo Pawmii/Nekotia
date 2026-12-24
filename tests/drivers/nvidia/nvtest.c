@@ -429,10 +429,105 @@ static int fd_lifecycle_checks(int control) {
     return 0;
 }
 
+// The kernel reserves two ordinary read-only /dev/null Files in the
+// *current* test process. Before requesting them, measure both free slots
+// by opening and closing only our own harmless Files. Never use arbitrary
+// descriptor numbers or transfer a capability-bearing File.
+static int reservation_begin(int control,int *a,int *b) {
+    int x=open("/dev/null",O_RDONLY|O_CLOEXEC);
+    int y=open("/dev/null",O_RDONLY|O_CLOEXEC);
+    int ok=x>=3 && x<64 && y>=3 && y<64 && x!=y && x!=control && y!=control &&
+           normal_null_fd(x,FD_CLOEXEC) && normal_null_fd(y,FD_CLOEXEC);
+    if (x>=0 && close(x)<0) ok=0;
+    if (y>=0 && close(y)<0) ok=0;
+    if (!ok) return 0;
+    int packed=ioctl(control,0xd050,0UL);
+    if (packed<0) return 0;
+    if ((unsigned)packed>>16 || (packed&255)!=x || ((packed>>8)&255)!=y) {
+        (void)ioctl(control,0xd050,3UL); // drop only this kernel-created fixture
+        return 0;
+    }
+    *a=x;*b=y;
+    return 1;
+}
+
+static int reservation_invisible(int fd) {
+    char byte=0;
+    return closed_fd(fd) && read(fd,&byte,1)==-1 && errno==EBADF &&
+           close(fd)==-1 && errno==EBADF;
+}
+
+static int reservation_after_exec(char **argv) {
+    int control=parse_fixture_fd(argv[2]),a=parse_fixture_fd(argv[3]),b=parse_fixture_fd(argv[4]);
+    CHECK(control>=0 && a>=0 && b>=0 && a!=b && a!=control && b!=control);
+    CHECK(fcntl(control,F_GETFD)==0 && fixture_node_is(control,"/dev/drivers/nvidia"));
+    // Only inspect our own actually returned new Files, not numbers from
+    // caller arguments. Successful opens at both old slots prove the real
+    // exec released the pending slots.
+    int x=open("/dev/null",O_RDONLY|O_CLOEXEC),y=open("/dev/null",O_RDONLY|O_CLOEXEC);
+    CHECK(x==a && y==b && normal_null_fd(x,FD_CLOEXEC) && normal_null_fd(y,FD_CLOEXEC));
+    CHECK(ioctl(control,0xd050,5UL)==1); // actual stale-image token cannot commit or close reused Files
+    CHECK(normal_null_fd(x,FD_CLOEXEC) && normal_null_fd(y,FD_CLOEXEC) &&
+          close(x)==0 && close(y)==0 && ioctl(control,0xd050,4UL)==1);
+    puts("nvtest: ordinary pending FD reservation canceled by exec; stale token denied and newly opened Files intact");
+    return 0;
+}
+
+static int reservation_checks(int control) {
+    CHECK(ioctl(control,0xd050,6UL)==-1 && errno==EINVAL);
+    CHECK(ioctl(control,0xd050,4UL)==1);
+    int a,b;
+    CHECK(reservation_begin(control,&a,&b));
+    CHECK(ioctl(control,0xd050,1UL)==1 && reservation_invisible(a) && reservation_invisible(b));
+    int ordinary=open("/dev/null",O_RDONLY|O_CLOEXEC);
+    CHECK(ordinary>=0 && ordinary!=a && ordinary!=b && normal_null_fd(ordinary,FD_CLOEXEC));
+    CHECK(dup2(ordinary,a)==-1 && errno==EBUSY && normal_null_fd(ordinary,FD_CLOEXEC));
+    CHECK(close(ordinary)==0);
+
+    pid_t child=fork();
+    CHECK(child>=0);
+    if (!child) {
+        if (ioctl(control,0xd050,4UL)!=1 || !closed_fd(a) || !closed_fd(b)) _exit(125);
+        int x=open("/dev/null",O_RDONLY|O_CLOEXEC),y=open("/dev/null",O_RDONLY|O_CLOEXEC);
+        int ok=x==a && y==b && normal_null_fd(x,FD_CLOEXEC) && normal_null_fd(y,FD_CLOEXEC) &&
+               close(x)==0 && close(y)==0;
+        _exit(ok?0:126);
+    }
+    int status;
+    CHECK(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
+    CHECK(ioctl(control,0xd050,1UL)==1 && closed_fd(a) && closed_fd(b));
+    CHECK(ioctl(control,0xd050,2UL)==1 && normal_null_fd(a,FD_CLOEXEC) && normal_null_fd(b,FD_CLOEXEC));
+    CHECK(close(a)==0 && close(b)==0 && ioctl(control,0xd050,4UL)==1);
+
+    CHECK(reservation_begin(control,&a,&b));
+    CHECK(ioctl(control,0xd050,3UL)==1 && ioctl(control,0xd050,4UL)==1);
+    int x=open("/dev/null",O_RDONLY|O_CLOEXEC),y=open("/dev/null",O_RDONLY|O_CLOEXEC);
+    CHECK(x==a && y==b && normal_null_fd(x,FD_CLOEXEC) && normal_null_fd(y,FD_CLOEXEC) &&
+          close(x)==0 && close(y)==0);
+
+    pid_t origin=fork();
+    CHECK(origin>=0);
+    if (!origin) {
+        if (!reservation_begin(control,&a,&b) || ioctl(control,0xd050,1UL)!=1 ||
+            fcntl(control,F_GETFD)!=0) _exit(127);
+        char c_text[16],a_text[16],b_text[16];
+        snprintf(c_text,sizeof(c_text),"%d",control);
+        snprintf(a_text,sizeof(a_text),"%d",a);
+        snprintf(b_text,sizeof(b_text),"%d",b);
+        char *const args[]={"nvtest","--fd-reservation-exec",c_text,a_text,b_text,NULL};
+        execv("/bin/nvtest",args);_exit(128);
+    }
+    CHECK(waitpid(origin,&status,0)==origin && WIFEXITED(status) && WEXITSTATUS(status)==0);
+    CHECK(ioctl(control,0xd050,4UL)==1 && fcntl(control,F_GETFD)==0);
+    puts("nvtest: ordinary reserved FD batch invisible until commit; fork, abort and exec verified; no grant");
+    return 0;
+}
+
 // Only the integration ISO with the stock QEMU machine promises no NVIDIA adapter.
 // Manual invocations on real hardware still check the PCI query bounds.
 int main(int argc, char **argv) {
     if (argc==5 && !strcmp(argv[1],"--fd-fixture-exec")) return fd_fixture_after_exec(argv);
+    if (argc==5 && !strcmp(argv[1],"--fd-reservation-exec")) return reservation_after_exec(argv);
     if (argc==2 && !strcmp(argv[1],"--pin-retire-exec")) return pin_retire_exec();
 #if NEKO_NV_FW_REJECTION == 0
     if (argc==2 && !strcmp(argv[1],"--hardware-report")) return hardware_report();
@@ -596,6 +691,7 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd,0xd041,1UL)==-1 && errno==EINVAL);
     if (no_gpu) CHECK(pin_lifecycle_checks(fd)==0);
     if (no_gpu) CHECK(fd_lifecycle_checks(fd)==0);
+    if (no_gpu) CHECK(reservation_checks(fd)==0);
     CHECK(ioctl(fd,0xd040,0UL)==1); // real completed probe/control lifecycle only; no full RM state
     CHECK(ioctl(fd,0xd040,1UL)==-1 && errno==EINVAL);
     CHECK(ioctl(fd,0xd03d,0UL)==1); // idle private page pool vs live/pinned allocations; no peer DMA/coherent GPU claim
