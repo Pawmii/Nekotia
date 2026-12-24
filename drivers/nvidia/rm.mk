@@ -100,6 +100,8 @@ $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/trace_os.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/cache_os.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/device_facts_os.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/temp_file_os.c))
+$(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/rm_file_private.c))
+$(OUTPUTDIR)/rm_file_private.o: $(NEKO_NV)/rm_file_private.h
 # Production has no RM user-page import/registration. The signed
 # synchronous diagnostic exercises the exact source under private names;
 # audit_native.mk separately builds its genuine vendor ABI raw only.
@@ -109,7 +111,7 @@ $(OUTPUTDIR)/user-pages-diag.o: $(NEKO_NV)/user_pages_os.h
 include $(NEKO_NV)/mbedtls.mk
 # coreInitializeRm -> sysConstruct -> threadStateGlobalAlloc. Retain only this
 # real prerequisite, not unresolved GPU/OBJSYS or full RM startup entry points.
-RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread-state-native.o tls-native.o map.o os_init.o system.o log_boot.o nvlog-printf-native.o nvlog-native.o os-stubs-native.o mcfg_os.o registry_boot.o registry.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o process_os.o rm_start_hal.o runtime.o g_object_nvoc.o g_hal_mgr_nvoc.o g_hal_nvoc.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o desktop_services_os.o optional_platform_os.o trace_os.o cache_os.o device_facts_os.o temp_file_os.o user-pages-diag.o)
+RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread-state-native.o tls-native.o map.o os_init.o system.o log_boot.o nvlog-printf-native.o nvlog-native.o os-stubs-native.o mcfg_os.o registry_boot.o registry.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o process_os.o rm_start_hal.o runtime.o g_object_nvoc.o g_hal_mgr_nvoc.o g_hal_nvoc.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o desktop_services_os.o optional_platform_os.o trace_os.o cache_os.o device_facts_os.o temp_file_os.o rm_file_private.o user-pages-diag.o)
 PORT_OBJS := $(call BUILD_OBJECT_LIST,$(filter src/libraries/nvport/%.c,$(SRCS)))
 $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/gsp.o $(OUTPUTDIR)/kernel-gsp-native.o $(OUTPUTDIR)/nvassert-early.o $(OUTPUTDIR)/nvstatus.o $(OUTPUTDIR)/osapi-native.o $(OUTPUTDIR)/pci.o $(OUTPUTDIR)/mmio.o $(RM_THREAD_OBJS) $(PORT_OBJS) $(NEKO_SPDM_OBJS) $(NEKO_NV)/rm.mk
 	$(LD) -r --gc-sections $(NV_PROBE_ROOTS) -u neko_nv_port_start -u neko_nv_port_stop -u neko_nv_port_check \
@@ -145,6 +147,7 @@ $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)
 		-u os_flush_cpu_cache_all -u os_flush_user_cache -u neko_nv_cache_check \
 		-u nv_pci_read_gpu_pdi_from_dvsec -u nv_get_current_irq_type -u nv_get_current_irq_priv_data -u neko_nv_device_facts_check -u neko_nv_device_facts_check_adapter \
 		-u os_allocate_temporary_file -u os_close_file -u os_read_file -u os_write_file -u os_get_max_user_va -u neko_nv_temp_abi_check \
+		-u neko_nv_empty_file_create -u neko_nv_empty_file_destroy -u neko_nv_empty_file_generation -u neko_nv_empty_file_poll -u neko_nv_empty_file_check -u neko_nv_empty_file_lock_check -u neko_nv_empty_file_counts \
 		-u neko_nv_user_pages_fixture \
 		-u os_get_monotonic_time_ns -u os_get_monotonic_time_ns_hr -u os_page_shift -u os_page_size -u os_dbg_init \
 		-u neko_nv_cc_platform_start -u neko_nv_cc_platform_ready -u neko_nv_cc_platform_check \

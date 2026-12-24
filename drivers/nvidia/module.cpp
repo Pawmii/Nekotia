@@ -40,6 +40,7 @@
 #include "mcfg_os.h"
 #include "desktop_services_os.h"
 #include "pci_route_os.h"
+#include "rm_file_private.h"
 
 using namespace neko;
 
@@ -77,7 +78,7 @@ bool stop_prerequisites() {
     // Reverse ownership, before publication only. Never tear down the
     // parent of an owner that failed to release; don't hide an incomplete
     // unwind by continuing into the allocator's last-reference shutdown.
-    if (published_stage != PublishedStage::NotPublished) return false;
+    if (published_stage != PublishedStage::NotPublished || !neko_nv_empty_file_idle()) return false;
     if (resources.control) {
         if (!neko_nv_control_events_stop()) return false;
         resources.control = false;
@@ -236,7 +237,7 @@ bool check_prerequisites() {
         !neko_nv_thread_state_check() || !neko_nv_registry_check() || !neko_nv_log_check() || !neko_nv_hal_check() ||
         !neko_nv_nvlink_check() || !neko_nv_process_kernel_check() || !neko_nv_caps_check() ||
         !neko_nv_temp_files_restart_check() || !neko_nv_temp_files_check() ||
-        !neko_nv_caps_handoff_check())
+        !neko_nv_caps_handoff_check() || !neko_nv_empty_file_fixture())
         return false;
     term::write("[nvidia] upstream NVLink empty init/unload passed (no fabric enabled)\n");
     return true;
@@ -605,6 +606,12 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             const int r = neko_nv_pci_route_check(arg);
             return r < 0 ? proc::kErrIo : r;
         }
+        case 0xd058:
+            if (arg) return proc::kErrBadArgument;
+            if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
+            // Completed prepublication anonymous empty owner only. No live
+            // RM file-private pointer, File creation, or admitted RM client.
+            return neko_nv_empty_file_fixture_status() ? 1 : proc::kErrIo;
         default: return proc::kErrNotSupported;
     }
 }
