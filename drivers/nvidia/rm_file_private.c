@@ -1,13 +1,15 @@
 // Native zero-resource construction of the exact pinned nv_file_private_t.
 // Linux nv_alloc_file_private zeroes its private record, initializes event
 // synchronization and fileVaLock before any device/client association. The
-// private Nekotia File uses real native readiness/watch lifetime instead of
-// pretending the Linux event waitqueue is an NVPort completion.
+// native File owns an actual empty record before any RM admission. Only
+// the anonymous fixture has a private poll callback; the named control
+// File remains version-only and is deliberately not an event channel.
 #include <nv.h>
 #include <os-interface.h>
 #include "core/system.h"
 #include "port.h"
 #include "rm_file_private.h"
+#include "rm_start.h"
 
 struct NativeEventNode {
     struct NativeEventNode *next;
@@ -20,48 +22,84 @@ struct NekoNvEmptyFile {
     NvBool dataless_event_pending;
     void *event_lock, *va_lock;
     NvU64 generation;
+    NvU32 role; // immutable after construction, not a user identity or authority
 };
 
-static NvU32 live_records, live_event_locks, live_va_locks;
+static NekoNvEmptyFileCounts counts[2];
+static NvU64 last_generation;
 
-static void count_add(NvU32 *p) { __atomic_add_fetch(p, 1, __ATOMIC_RELAXED); }
-static void count_sub(NvU32 *p) { __atomic_sub_fetch(p, 1, __ATOMIC_RELAXED); }
-void neko_nv_empty_file_counts(NekoNvEmptyFileCounts *out)
+static NekoNvEmptyFileCounts *role_counts(uint32_t role)
 {
-    if (!out) return;
-    out->records = __atomic_load_n(&live_records, __ATOMIC_ACQUIRE);
-    out->event_locks = __atomic_load_n(&live_event_locks, __ATOMIC_ACQUIRE);
-    out->va_locks = __atomic_load_n(&live_va_locks, __ATOMIC_ACQUIRE);
+    return role == NEKO_NV_EMPTY_ANONYMOUS ? &counts[0] :
+           role == NEKO_NV_EMPTY_CONTROL ? &counts[1] : NULL;
+}
+static void count_add(uint64_t *p) { __atomic_add_fetch(p, 1ull, __ATOMIC_RELAXED); }
+static void count_sub(uint64_t *p) { __atomic_sub_fetch(p, 1ull, __ATOMIC_RELAXED); }
+int neko_nv_empty_file_counts(uint32_t role, NekoNvEmptyFileCounts *out)
+{
+    NekoNvEmptyFileCounts *c = role_counts(role);
+    if (!out || !c) return 0;
+    out->records = __atomic_load_n(&c->records, __ATOMIC_ACQUIRE);
+    out->event_locks = __atomic_load_n(&c->event_locks, __ATOMIC_ACQUIRE);
+    out->va_locks = __atomic_load_n(&c->va_locks, __ATOMIC_ACQUIRE);
+    return 1;
+}
+
+int neko_nv_empty_file_all_cold(void)
+{
+    // Caller is the serialized unpublished loader; never an assertion about
+    // the consistency of a concurrent published open/close snapshot.
+    NekoNvEmptyFileCounts a, b;
+    return neko_nv_empty_file_counts(NEKO_NV_EMPTY_ANONYMOUS, &a) &&
+           neko_nv_empty_file_counts(NEKO_NV_EMPTY_CONTROL, &b) &&
+           !a.records && !a.event_locks && !a.va_locks &&
+           !b.records && !b.event_locks && !b.va_locks;
+}
+
+static NvU64 new_generation(void)
+{
+    NvU64 old = __atomic_load_n(&last_generation, __ATOMIC_RELAXED);
+    while (old != ~((NvU64)0)) {
+        const NvU64 next = old + 1;
+        if (__atomic_compare_exchange_n(&last_generation, &old, next, NV_FALSE,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return next;
+    }
+    return 0; // saturating; even a failed open burns its generation
 }
 
 // This path only owns the record and the two native locks. Partial failure
 // reverses exactly the acquired subset; no RM cleanup for an unadmitted file.
 static void release_empty_resources(NekoNvEmptyFile *f, NekoNvEmptyFileAttempt *attempt)
 {
-    if (!f) return;
+    NekoNvEmptyFileCounts *c = role_counts(f->role);
     if (f->va_lock) {
         os_free_rwlock(f->va_lock);
-        count_sub(&live_va_locks);
+        count_sub(&c->va_locks);
         if (attempt) attempt->released |= 4;
     }
     if (f->event_lock) {
         os_free_spinlock(f->event_lock);
-        count_sub(&live_event_locks);
+        count_sub(&c->event_locks);
         if (attempt) attempt->released |= 2;
     }
     os_free_mem(f);
-    count_sub(&live_records);
+    count_sub(&c->records);
     if (attempt) attempt->released |= 1;
 }
 
-int neko_nv_empty_file_create(uint64_t generation, uint32_t fail_stage,
-                              NekoNvEmptyFileAttempt *attempt, NekoNvEmptyFile **out)
+static int create_empty(uint32_t role, uint32_t fail_stage,
+                        NekoNvEmptyFileAttempt *attempt, NekoNvEmptyFile **out)
 {
     if (!attempt || !out) return -1;
     *attempt = (NekoNvEmptyFileAttempt){0};
     *out = NULL;
-    if (!generation || fail_stage > 3 || !neko_nv_can_sleep() ||
-        !neko_nv_port_base_check() || SYS_GET_INSTANCE()) return -1;
+    NekoNvEmptyFileCounts *c = role_counts(role);
+    if (!c || fail_stage > 3 || (role != NEKO_NV_EMPTY_ANONYMOUS && fail_stage) ||
+        neko_nv_in_irq() || !neko_nv_can_sleep() || !neko_nv_port_base_check() ||
+        SYS_GET_INSTANCE() || !neko_nv_control_events_check()) return -1;
+    NvU64 generation = new_generation();
+    if (!generation) return -2;
     NekoNvEmptyFile *f = NULL;
     void *mem = NULL;
     attempt->reached = 1;
@@ -69,21 +107,40 @@ int neko_nv_empty_file_create(uint64_t generation, uint32_t fail_stage,
     f = mem;
     os_mem_set(f, 0, sizeof(*f));
     f->generation = generation;
-    count_add(&live_records);
+    f->role = role;
+    count_add(&c->records);
     attempt->acquired |= 1;
     attempt->reached = 2;
     if (fail_stage == 2 || os_alloc_spinlock(&f->event_lock) != NV_OK || !f->event_lock) goto failed;
-    count_add(&live_event_locks);
+    count_add(&c->event_locks);
     attempt->acquired |= 2;
     attempt->reached = 3;
     if (fail_stage == 3 || !(f->va_lock = os_alloc_rwlock())) goto failed;
-    count_add(&live_va_locks);
+    count_add(&c->va_locks);
     attempt->acquired |= 4;
     *out = f;
     return 1;
 failed:
     release_empty_resources(f, attempt);
     return 0;
+}
+
+int neko_nv_empty_file_create(uint32_t fail_stage, NekoNvEmptyFileAttempt *attempt,
+                              NekoNvEmptyFile **out)
+{
+    return create_empty(NEKO_NV_EMPTY_ANONYMOUS, fail_stage, attempt, out);
+}
+
+int neko_nv_empty_control_file_create(NekoNvEmptyFile **out)
+{
+    NekoNvEmptyFileAttempt attempt;
+    return create_empty(NEKO_NV_EMPTY_CONTROL, 0, &attempt, out);
+}
+
+static int valid_owner(const NekoNvEmptyFile *f, uint32_t role)
+{
+    return f && f->generation && f->role == role && role_counts(role) &&
+           f->event_lock && f->va_lock;
 }
 
 static int nvfp_empty(const nv_file_private_t *nvfp)
@@ -105,9 +162,9 @@ uint64_t neko_nv_empty_file_generation(const NekoNvEmptyFile *owner)
     return owner ? owner->generation : 0;
 }
 
-int neko_nv_empty_file_poll(NekoNvEmptyFile *f)
+int neko_nv_empty_file_poll(NekoNvEmptyFile *f, uint32_t role)
 {
-    if (!f || !f->generation || !f->event_lock) return -1;
+    if (!valid_owner(f, role)) return -1;
     const NvU64 flags = os_acquire_spinlock(f->event_lock);
     // Real data/dataless state, but no producer is registered. A nonempty
     // private preadmission owner is inconsistent, not a fabricated event.
@@ -117,9 +174,9 @@ int neko_nv_empty_file_poll(NekoNvEmptyFile *f)
     return valid ? pending : -1;
 }
 
-int neko_nv_empty_file_check(NekoNvEmptyFile *f)
+int neko_nv_empty_file_check(NekoNvEmptyFile *f, uint32_t role)
 {
-    if (!f || !f->generation || !f->event_lock || !f->va_lock ||
+    if (!valid_owner(f, role) ||
         os_cond_acquire_rwlock_read(f->va_lock) != NV_OK) return 0;
     int ok = !f->file_mapping_list && nvfp_empty(&f->nvfp);
     const NvU64 flags = os_acquire_spinlock(f->event_lock);
@@ -129,11 +186,11 @@ int neko_nv_empty_file_check(NekoNvEmptyFile *f)
     return ok;
 }
 
-// Caller retains both exact anonymous Files throughout. Real read sharing,
+// Caller retains both exact same-role Files throughout. Real read sharing,
 // writer exclusion and independent per-File lock ownership, no list mutation.
-int neko_nv_empty_file_lock_check(NekoNvEmptyFile *a, NekoNvEmptyFile *b)
+int neko_nv_empty_file_lock_check(NekoNvEmptyFile *a, NekoNvEmptyFile *b, uint32_t role)
 {
-    if (!a || !b || a == b || !a->va_lock || !b->va_lock || !neko_nv_can_sleep() ||
+    if (a == b || !valid_owner(a, role) || !valid_owner(b, role) || !neko_nv_can_sleep() ||
         os_acquire_rwlock_read(a->va_lock) != NV_OK) return 0;
     NV_STATUS read2 = os_cond_acquire_rwlock_read(a->va_lock);
     NV_STATUS writer = os_cond_acquire_rwlock_write(a->va_lock);
@@ -150,15 +207,15 @@ int neko_nv_empty_file_lock_check(NekoNvEmptyFile *a, NekoNvEmptyFile *b)
     if (independent == NV_OK) os_release_rwlock_write(b->va_lock);
     os_release_rwlock_write(a->va_lock);
     return reader == NV_ERR_TIMEOUT_RETRY && writer2 == NV_ERR_TIMEOUT_RETRY && independent == NV_OK &&
-        neko_nv_empty_file_check(a) && neko_nv_empty_file_check(b);
+        neko_nv_empty_file_check(a, role) && neko_nv_empty_file_check(b, role);
 }
 
-int neko_nv_empty_file_destroy(NekoNvEmptyFile *f)
+int neko_nv_empty_file_destroy(NekoNvEmptyFile *f, uint32_t role)
 {
     // Only the actual last File close reaches here, after every temporary
     // ref and weak watch are retired. No producer or client can enter. Do
     // not sleep in close, wait for RM or invent a teardown of live resources.
-    if (!f || !f->generation || !f->event_lock || !f->va_lock ||
+    if (!valid_owner(f, role) ||
         os_cond_acquire_rwlock_write(f->va_lock) != NV_OK) return 0;
     int ok = !f->file_mapping_list && nvfp_empty(&f->nvfp) && event_empty(f);
     os_release_rwlock_write(f->va_lock);

@@ -164,7 +164,7 @@ $(MOD)/nvidia.mmio.o: drivers/nvidia/mmio.cpp drivers/nvidia/mmio.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
-$(MOD)/nvidia.file_state.o: drivers/nvidia/file_state.cpp drivers/nvidia/file_state.h drivers/nvidia/process_os.h
+$(MOD)/nvidia.file_state.o: drivers/nvidia/file_state.cpp drivers/nvidia/file_state.h drivers/nvidia/process_os.h drivers/nvidia/rm_file_private.h drivers/nvidia/rm_start.h drivers/nvidia/port.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 

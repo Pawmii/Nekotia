@@ -1,5 +1,6 @@
 // Private anonymous native File lifetime of a real empty RM file-private
-// constructor. Not the published version-only control File, and never an RM
+// constructor, using the anonymous fixture role. The named control File now
+// owns the same actual constructor in its separate role, never an RM
 // client/device descriptor, producer, mapping, or authority.
 #include <neko/runtime.hpp>
 #include <neko/firmware_boot.hpp>
@@ -9,22 +10,20 @@
 using namespace neko;
 namespace {
 struct OpenRequest {
-    uint64_t generation;
     uint32_t fail_stage;
     NekoNvEmptyFileAttempt attempt;
 };
 // One serialized boot-thread fixture. Node context is stable static storage,
 // not a stack pointer that might outlive open; private ops are never named.
 OpenRequest request{};
-uint64_t next_generation = 1;
 bool fixture_running, opening;
 uint32_t completed;
 uint64_t actual_poll_checks;
 
 bool counts_match(uint32_t n) {
     NekoNvEmptyFileCounts c{};
-    neko_nv_empty_file_counts(&c);
-    return c.records == n && c.event_locks == n && c.va_locks == n;
+    return neko_nv_empty_file_counts(NEKO_NV_EMPTY_ANONYMOUS, &c) &&
+           c.records == n && c.event_locks == n && c.va_locks == n;
 }
 
 int64_t open_empty(void* supplied, uint32_t flags, void*& context) {
@@ -32,16 +31,16 @@ int64_t open_empty(void* supplied, uint32_t flags, void*& context) {
     if (!fixture_running || !opening || supplied != &request || flags != vfs::kRead)
         return proc::kErrAccess;
     NekoNvEmptyFile* owner = nullptr;
-    const int result = neko_nv_empty_file_create(request.generation, request.fail_stage, &request.attempt, &owner);
+    const int result = neko_nv_empty_file_create(request.fail_stage, &request.attempt, &owner);
     if (result == 1 && owner) { context = owner; return 0; }
     if (owner) panic("nvidia: unexpected partial private File owner");
-    return result == 0 ? proc::kErrNoMemory : proc::kErrIo;
+    return result == 0 ? proc::kErrNoMemory : result == -2 ? proc::kErrLimit : proc::kErrIo;
 }
 
 void close_empty(void* context, uint32_t) {
     // Actual last File reference. A nonempty/private active record cannot be
     // silently freed or passed to uninitialized rm_cleanup_file_private.
-    if (!neko_nv_empty_file_destroy(static_cast<NekoNvEmptyFile*>(context)))
+    if (!neko_nv_empty_file_destroy(static_cast<NekoNvEmptyFile*>(context), NEKO_NV_EMPTY_ANONYMOUS))
         panic("nvidia: private empty File retirement invariant failed");
 }
 
@@ -50,7 +49,7 @@ uint32_t poll_empty(void* context, uint32_t) {
     // The actual typed File callback reads its own real empty event state.
     // No producer or consumer is admitted, so a nonempty state is a bug;
     // never claim a synthetic GPU event or a writable/ready stream.
-    if (neko_nv_empty_file_poll(static_cast<NekoNvEmptyFile*>(context)) != 0)
+    if (neko_nv_empty_file_poll(static_cast<NekoNvEmptyFile*>(context), NEKO_NV_EMPTY_ANONYMOUS) != 0)
         panic("nvidia: unexpected event in unadmitted private File");
     __atomic_add_fetch(&actual_poll_checks, 1ull, __ATOMIC_RELAXED);
     return 0;
@@ -60,8 +59,8 @@ const vfs::PerOpenDeviceOps empty_ops{open_empty, close_empty, control_empty};
 int64_t open_private(uint32_t fail_stage, vfs::File*& file, NekoNvEmptyFileAttempt& attempt) {
     file = nullptr;
     attempt = {};
-    if (!fixture_running || opening || next_generation == ~uint64_t(0)) return proc::kErrIo;
-    request = {next_generation++, fail_stage, {}};
+    if (!fixture_running || opening) return proc::kErrIo;
+    request = {fail_stage, {}};
     opening = true;
     int64_t result = vfs::open_per_open_poll_object(&empty_ops, poll_empty, &request, vfs::kRead, file);
     opening = false;
@@ -114,8 +113,10 @@ bool lifetime_check() {
     old_generation = neko_nv_empty_file_generation(pa);
     b_generation = neko_nv_empty_file_generation(pb);
     if (!old_generation || b_generation <= old_generation ||
-        owner_of(b, old_generation) || !neko_nv_empty_file_check(pa) || !neko_nv_empty_file_check(pb) ||
-        !neko_nv_empty_file_lock_check(pa, pb)) goto done;
+        owner_of(b, old_generation) || !neko_nv_empty_file_check(pa, NEKO_NV_EMPTY_ANONYMOUS) ||
+        !neko_nv_empty_file_check(pb, NEKO_NV_EMPTY_ANONYMOUS) ||
+        neko_nv_empty_file_check(pa, NEKO_NV_EMPTY_CONTROL) ||
+        !neko_nv_empty_file_lock_check(pa, pb, NEKO_NV_EMPTY_ANONYMOUS)) goto done;
     if (vfs::open("/dev/null", vfs::kRead, wrong) < 0 || !wrong || owner_of(wrong) ||
         !vfs::supports_poll_events(a) || !vfs::supports_poll_events(b) ||
         vfs::control(a, 0, 0) != proc::kErrNotSupported ||
@@ -129,7 +130,7 @@ bool lifetime_check() {
     release(a);
     if (!counts_match(2) || !vfs::watch_attached(watch)) goto done;
     release(alias);
-    if (!counts_match(2) || !neko_nv_empty_file_check(owner_of(watched, old_generation)) ||
+    if (!counts_match(2) || !neko_nv_empty_file_check(owner_of(watched, old_generation), NEKO_NV_EMPTY_ANONYMOUS) ||
         vfs::poll(watched, vfs::kPollIn)) goto done;
     release(watched); // actual last close of A, watch retires before its private state
     pa = nullptr;
@@ -138,9 +139,9 @@ bool lifetime_check() {
     if (!open_checked(fresh) || !counts_match(2) || owner_of(fresh, old_generation) || vfs::watch_matches(watch, fresh)) goto done;
     pf = owner_of(fresh);
     if (!pf || neko_nv_empty_file_generation(pf) <= b_generation || !vfs::supports_poll_events(fresh) ||
-        !neko_nv_empty_file_check(pf) || vfs::poll(fresh, vfs::kPollIn | vfs::kPollOut)) goto done;
+        !neko_nv_empty_file_check(pf, NEKO_NV_EMPTY_ANONYMOUS) || vfs::poll(fresh, vfs::kPollIn | vfs::kPollOut)) goto done;
     release(fresh);
-    if (!counts_match(1) || !neko_nv_empty_file_check(owner_of(b, b_generation))) goto done;
+    if (!counts_match(1) || !neko_nv_empty_file_check(owner_of(b, b_generation), NEKO_NV_EMPTY_ANONYMOUS)) goto done;
     release(b);
     ok = counts_match(0) && __atomic_load_n(&actual_poll_checks, __ATOMIC_RELAXED) == prior_polls + 4;
 done:
@@ -154,7 +155,9 @@ done:
 }
 } // namespace
 
-extern "C" int neko_nv_empty_file_idle() { return !opening && !fixture_running && counts_match(0); }
+extern "C" int neko_nv_empty_file_idle() {
+    return !opening && !fixture_running && neko_nv_empty_file_all_cold();
+}
 
 extern "C" int neko_nv_empty_file_fixture() {
     if (!sysinfo::integration_test_requested() || proc::current() || exc::state()->irq_depth ||
@@ -170,6 +173,8 @@ extern "C" int neko_nv_empty_file_fixture() {
 
 extern "C" int neko_nv_empty_file_fixture_status() {
     // The actual two private startup passes, separated by base shutdown and
-    // restart, must both have completed. No mutation or new File after publish.
-    return __atomic_load_n(&completed, __ATOMIC_ACQUIRE) == 2 && neko_nv_empty_file_idle();
+    // restart, must both have completed. Named control owners may now be
+    // live; anonymous fixture state remains retired and immutable.
+    return __atomic_load_n(&completed, __ATOMIC_ACQUIRE) == 2 && !opening &&
+           !fixture_running && counts_match(0);
 }

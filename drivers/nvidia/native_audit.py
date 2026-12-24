@@ -1381,6 +1381,34 @@ def main():
              "_ZN4neko8user_pin7releaseEPKvRNS0_5LeaseEPNS0_11ReleaseInfoE")},
         "exact_vendor_cpu_pin_provider_raw_only": ("user_pages_os.o" in {p.name for p in raw_only}),
         "limitation": "actual native private realized user-page ownership and retained CPU-only backing lease; signed no-GPU integration diagnostic uses private aliases, exact vendor pin/unpin raw only, no NVIDIA RM registration/import authorization, DMA mapping, foreign process or arbitrary physical address"})
+    named_file_units = [p for p in providers if p.name == "nvidia.file_state.o"]
+    empty_file_units = [p for p in a.raw_provider if p.name == "rm_file_private.o"]
+    if named_file_units or empty_file_units:
+        if len(named_file_units) != 1 or len(empty_file_units) != 1:
+            raise RuntimeError("actual native named control and empty record source units must both exist")
+        named_imports = set(nm(named_file_units[0], undefined=True))
+        named_required = {"neko_nv_empty_control_file_create", "neko_nv_empty_file_destroy",
+                          "neko_nv_empty_file_check", "neko_nv_empty_file_poll"}
+        ordinary_node = "_ZN4neko3vfs28create_owned_per_open_deviceEPKcPKNS0_16PerOpenDeviceOpsEPvPKvRj"
+        poll_node = "_ZN4neko3vfs33create_owned_per_open_poll_deviceEPKcPKNS0_16PerOpenDeviceOpsEPFjPvjES6_PKvRj"
+        if (not named_required <= named_imports or ordinary_node not in named_imports or poll_node in named_imports or
+                not all(nm(empty_file_units[0]).get(n) == "T" for n in named_required)):
+            raise RuntimeError("named control File does not use the actual opaque empty owner or preserves an event-enabled node instead")
+        named_roots = named_required | {"neko_nv_empty_file_all_cold", "neko_nv_empty_file_counts",
+            "neko_nv_empty_file_fixture_status", "neko_nv_empty_file_idle", "neko_nv_control_file_idle",
+            "neko_nv_create_control_device", "neko_nv_control_publication_check", "neko_nv_ctl_checks", "neko_nv_ctl_pid_ref"}
+        retained = sorted(named_roots & set(prelink) & set(final))
+        if set(retained) != named_roots:
+            raise RuntimeError("actual named control native owner/anonymous history/retirement roots incomplete")
+        vendor_file_hooks = {"nv_get_file_private", "nv_put_file_private", "nv_get_state_ptr_from_nvfp",
+            "nv_acquire_file_va", "nv_release_file_va", "nv_get_event", "nv_post_event", "rm_cleanup_file_private"}
+        if vendor_file_hooks & (set(prelink) | set(final)):
+            raise RuntimeError("full vendor File/resource/event admission retained in signed version-only control probe")
+        report["native_foundations"].append({
+            "facility": "native-named-version-only-control-empty-nvfp-ownership",
+            "retained_private_lifecycle_symbols": retained,
+            "named_node_has_event_subscription": False,
+            "limitation": "genuine permanently empty pinned nvfp and native locks per actual named File, nonrecycled role-bound lifetime and last-close; version/PID only, poll0/epoll unsupported, no raw vendor getter, full RM cleanup, client, device, mapping, authorization or event grant"})
     if any(p.name == "port-core-native.o" for p in a.raw_provider):
         port_observers = {"portInitialize", "portShutdown", "portIsInitialized",
                           "neko_nv_port_native_refs", "neko_nv_log_vendor_start_status"}

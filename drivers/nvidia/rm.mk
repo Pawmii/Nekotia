@@ -224,7 +224,8 @@ $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/cache_os.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/device_facts_os.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/temp_file_os.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/rm_file_private.c))
-$(OUTPUTDIR)/rm_file_private.o: $(NEKO_NV)/rm_file_private.h
+$(OUTPUTDIR)/rm_file_private.o: $(NEKO_NV)/rm_file_private.h $(NEKO_NV)/port.h $(NEKO_NV)/rm_start.h
+$(OUTPUTDIR)/port.o: $(NEKO_NV)/rm_file_private.h $(NEKO_NV)/file_state.h
 # Production has no RM user-page import/registration. The signed
 # synchronous diagnostic exercises the exact source under private names;
 # audit_native.mk separately builds its genuine vendor ABI raw only.
@@ -288,6 +289,7 @@ $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)
 		-u nv_pci_read_gpu_pdi_from_dvsec -u nv_get_current_irq_type -u nv_get_current_irq_priv_data -u neko_nv_device_facts_check -u neko_nv_device_facts_check_adapter \
 		-u os_allocate_temporary_file -u os_close_file -u os_read_file -u os_write_file -u os_get_max_user_va -u neko_nv_temp_abi_check \
 		-u neko_nv_empty_file_create -u neko_nv_empty_file_destroy -u neko_nv_empty_file_generation -u neko_nv_empty_file_poll -u neko_nv_empty_file_check -u neko_nv_empty_file_lock_check -u neko_nv_empty_file_counts \
+		-u neko_nv_empty_control_file_create -u neko_nv_empty_file_all_cold \
 		-u neko_nv_user_pages_fixture \
 		-u os_get_monotonic_time_ns -u os_get_monotonic_time_ns_hr -u os_page_shift -u os_page_size -u os_dbg_init \
 		-u neko_nv_cc_platform_start -u neko_nv_cc_platform_ready -u neko_nv_cc_platform_check \

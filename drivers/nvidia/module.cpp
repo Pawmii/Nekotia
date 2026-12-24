@@ -100,7 +100,8 @@ bool stop_prerequisites() {
     // Reverse ownership, before publication only. Never tear down the
     // parent of an owner that failed to release; don't hide an incomplete
     // unwind by continuing into the allocator's last-reference shutdown.
-    if (published_stage != PublishedStage::NotPublished || !neko_nv_empty_file_idle() || !neko_nv_timer_idle()) return false;
+    if (published_stage != PublishedStage::NotPublished || !neko_nv_empty_file_idle() ||
+        !neko_nv_control_file_idle() || !neko_nv_timer_idle()) return false;
     if (resources.control) {
         if (!neko_nv_control_events_stop()) return false;
         resources.control = false;
@@ -613,6 +614,8 @@ int64_t driver_load() {
             panic("nvidia: private GPU manager child tree still owned at failed module load");
         if (!neko_nv_fabric_child_boot_clean())
             panic("nvidia: private Fabric child tree still owned at failed module load");
+        if (!neko_nv_empty_file_idle() || !neko_nv_control_file_idle())
+            panic("nvidia: actual native File ownership still live at failed module load");
         // The base's true zero-ref/child-owner predicate also covers early
         // failures (including unsuccessful vendor or TLS stop) that could
         // otherwise return with actual module-owned state still live.

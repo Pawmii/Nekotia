@@ -16,6 +16,8 @@
 #include "sys_child_boot.h"
 #include "gpumgr_child_boot.h"
 #include "fabric_child_boot.h"
+#include "rm_file_private.h"
+#include "file_state.h"
 #include "native_init_patch.h"
 
 #ifdef __use_altstack__
@@ -222,7 +224,8 @@ static int native_base_dependents(void)
            !neko_nv_rmapi_lock_boot_clean() || !neko_nv_rmapi_cache_boot_clean() ||
            !neko_nv_server_boot_clean() || !neko_nv_oplog_boot_clean() ||
            !neko_nv_sys_export_cache_boot_clean() || !neko_nv_sys_child_boot_clean() ||
-           !neko_nv_gpumgr_child_boot_clean() || !neko_nv_fabric_child_boot_clean() || SYS_GET_INSTANCE();
+           !neko_nv_gpumgr_child_boot_clean() || !neko_nv_fabric_child_boot_clean() ||
+           !neko_nv_empty_file_idle() || !neko_nv_control_file_idle() || SYS_GET_INSTANCE();
 }
 
 int neko_nv_port_base_idle(void)

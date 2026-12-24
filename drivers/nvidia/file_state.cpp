@@ -1,18 +1,21 @@
-// Native per-open control handle. This is deliberately NOT an nv_file_private_t
-// yet: full RM handle/event/attachment/mapping cleanup is unavailable until
-// the resource server is initialized. Current operations are limited to the
-// real upstream version ABI and an observational diagnostic.
+// Native version-only per-open control owner. Each actual File owns the
+// genuine pinned empty nv_file_private_t and native event/VA locks through
+// an opaque preadmission object, never an RM client or event producer.
 #include "../module.hpp"
 #include <neko/firmware_boot.hpp>
 #include "bridge.h"
 #include "file_state.h"
 #include "process_os.h"
+#include "rm_file_private.h"
+#include "rm_start.h"
+#include "port.h"
 
 using namespace neko;
 namespace {
 constexpr char path[] = "/dev/nvidiactl";
 constexpr uint32_t kMaxCount = 0x7fffffffu;
 struct ControlState {
+    NekoNvEmptyFile* empty;
     uint32_t accepted;
     sync::SpinLock pid_lock;
     void* retained_pid;
@@ -21,18 +24,53 @@ uint64_t live_states;
 uint8_t control_owner; // private cookie, not a user authority
 uint32_t control_generation;
 bool unpublished_fixture_passed;
+uint8_t control_fixture_cookie;
+bool control_fixture_running;
 
-int64_t open_control(void*, uint32_t, void*& state) {
-    state = heap::alloc_zeroed(sizeof(ControlState));
-    if (!state) return proc::kErrNoMemory;
+bool owner_empty(const ControlState* s) {
+    return s && neko_nv_empty_file_check(s->empty, NEKO_NV_EMPTY_CONTROL) &&
+           neko_nv_empty_file_poll(s->empty, NEKO_NV_EMPTY_CONTROL) == 0;
+}
+
+int64_t open_control(void* node, uint32_t, void*& state) {
+    state = nullptr;
+    // Named opens arrive only from the protected node's publication, which
+    // binds control_generation under the VFS namespace lock. The exact
+    // integration boot fixture uses a private, unreachable anonymous node.
+    const bool admitted = !node ? control_generation != 0 :
+        node == &control_fixture_cookie && control_fixture_running &&
+        !control_generation && sysinfo::integration_test_requested() && !proc::current();
+    if (!admitted || neko_nv_in_irq() || !neko_nv_can_sleep()) return proc::kErrAccess;
+    auto* s = static_cast<ControlState*>(heap::alloc_zeroed(sizeof(ControlState)));
+    if (!s) return proc::kErrNoMemory;
+    // Same actual three-stage C constructor as the private anonymous test,
+    // strict control role, no injected failure parameter or RM admission.
+    const int result = neko_nv_empty_control_file_create(&s->empty);
+    if (result != 1) {
+        if (s->empty) panic("nvidia: unexpected partial control File owner");
+        heap::free(s);
+        return result == 0 ? proc::kErrNoMemory : result == -2 ? proc::kErrLimit : proc::kErrIo;
+    }
+    if (!owner_empty(s)) {
+        if (!neko_nv_empty_file_destroy(s->empty, NEKO_NV_EMPTY_CONTROL))
+            panic("nvidia: actual control construction left an unverified File owner");
+        heap::free(s);
+        return proc::kErrIo;
+    }
     __atomic_add_fetch(&live_states, 1ull, __ATOMIC_RELAXED);
+    state = s; // transfer only the complete actual object to VFS
     return 0;
 }
 
 void close_control(void* context, uint32_t) {
     auto* s = static_cast<ControlState*>(context);
-    // Last VFS reference: no racing control operation can still use this
-    // token. Release it even if a process exited without explicit put.
+    // VFS last strong ref (or its own failed File allocation inverse).
+    // Every user ioctl/diagnostic holds the exact File; no producer or RM
+    // mapping/client was admitted. Destroy verifies actual uncontended
+    // empty ownership without waiting or calling full RM cleanup.
+    if (!s || !neko_nv_empty_file_destroy(s->empty, NEKO_NV_EMPTY_CONTROL))
+        panic("nvidia: actual empty control File retirement invariant failed");
+    // The retained historical PID is still the ordinary File's property.
     neko_nv_pid_token_put(s->retained_pid);
     heap::free(s);
     __atomic_sub_fetch(&live_states, 1ull, __ATOMIC_RELAXED);
@@ -40,6 +78,8 @@ void close_control(void* context, uint32_t) {
 
 int64_t control_version(void* context, uint32_t, uint64_t request, uint64_t arg) {
     if (request != NEKO_NV_VERSION_IOCTL) return proc::kErrNotSupported;
+    auto* s = static_cast<ControlState*>(context);
+    if (!owner_empty(s)) return proc::kErrIo;
     NvVersion params{};
     auto* user = reinterpret_cast<void*>(arg);
     if (!proc::copy_from_user(&params, user, sizeof(params))) return proc::kErrBadAddress;
@@ -48,7 +88,6 @@ int64_t control_version(void* context, uint32_t, uint64_t request, uint64_t arg)
     if (!proc::copy_to_user(user, &params, sizeof(params))) return proc::kErrBadAddress;
     if (!match) return proc::kErrBadArgument;
 
-    auto* s = static_cast<ControlState*>(context);
     uint32_t count = __atomic_load_n(&s->accepted, __ATOMIC_RELAXED);
     // Count only successful negotiations, not an attempted user copy or a
     // mismatched version. Keep a nonnegative result representable by ioctl.
@@ -60,39 +99,92 @@ int64_t control_version(void* context, uint32_t, uint64_t request, uint64_t arg)
 
 const vfs::PerOpenDeviceOps ops{open_control, close_control, control_version};
 
-uint64_t live_count() { return __atomic_load_n(&live_states, __ATOMIC_RELAXED); }
+uint64_t live_count() { return __atomic_load_n(&live_states, __ATOMIC_ACQUIRE); }
+
+// Only the serialized prepublication owner can compare independently
+// updated construction/retirement counters; ordinary opens may race.
+bool named_counts_match(uint64_t n) {
+    NekoNvEmptyFileCounts c{};
+    return neko_nv_empty_file_counts(NEKO_NV_EMPTY_CONTROL, &c) &&
+           c.records == n && c.event_locks == n && c.va_locks == n && live_count() == n;
+}
+
+ControlState* control_state(vfs::File* held) {
+    return static_cast<ControlState*>(vfs::per_open_context(held, &ops));
+}
+
+bool checked_empty(vfs::File* held) {
+    // No named event subscription. The actual inner pending state is
+    // observed under its native spinlock, not inferred from VFS defaults.
+    return owner_empty(control_state(held)) && !vfs::supports_poll_events(held) &&
+           vfs::poll(held, vfs::kPollIn | vfs::kPollOut) == 0;
+}
+
+void release(vfs::File*& file) {
+    vfs::close(file);
+    file = nullptr;
+}
 
 bool check_lifetime() {
-    // No published path may point at this module until every fallible
-    // fixture operation has completed. The native anonymous opens use the
-    // identical actual PerOpenDeviceOps, File allocation/rollback and close.
-    uint64_t before = live_count();
-    vfs::File *a = nullptr, *b = nullptr;
-    int64_t e = vfs::open_per_open_object(&ops, nullptr, vfs::kRead | vfs::kWrite, a);
-    if (e < 0) return false;
-    bool one = live_count() == before + 1;
-    e = vfs::open_per_open_object(&ops, nullptr, vfs::kRead, b);
-    if (e < 0) {
-        vfs::close(a);
+    // The actual same open/close ops run through an unpublished native
+    // File before any user can reach the path. Only this private cookie
+    // admits construction while the actual named node is still absent.
+    if (control_generation || control_fixture_running || proc::current() ||
+        !sysinfo::integration_test_requested() || !neko_nv_empty_file_idle() || !named_counts_match(0))
         return false;
-    }
-    void* state_a = vfs::per_open_context(a, &ops);
-    void* state_b = vfs::per_open_context(b, &ops);
-    auto* alias = vfs::dup(a);
-    bool ok = one && state_a && state_b && state_a != state_b &&
-              alias == a && vfs::per_open_context(alias, &ops) == state_a &&
-              live_count() == before + 2;
-    vfs::close(a);
-    ok &= live_count() == before + 2;
-    vfs::close(alias);
-    ok &= live_count() == before + 1;
-    vfs::close(b);
-    return ok && live_count() == before;
+    control_fixture_running = true;
+    vfs::File *a = nullptr, *b = nullptr, *alias = nullptr, *fresh = nullptr, *watched = nullptr;
+    vfs::FileWatch watch;
+    bool ok = [&] {
+        if (vfs::open_per_open_object(&ops, &control_fixture_cookie, vfs::kRead | vfs::kWrite, a) != 0 ||
+            !named_counts_match(1) || !checked_empty(a) ||
+            vfs::open_per_open_object(&ops, &control_fixture_cookie, vfs::kRead, b) != 0 ||
+            !named_counts_match(2) || !checked_empty(b)) return false;
+        auto* sa = control_state(a);
+        auto* sb = control_state(b);
+        const uint64_t ga = neko_nv_empty_file_generation(sa->empty);
+        const uint64_t gb = neko_nv_empty_file_generation(sb->empty);
+        if (sa == sb || sa->empty == sb->empty || !ga || gb <= ga ||
+            neko_nv_empty_file_check(sa->empty, NEKO_NV_EMPTY_ANONYMOUS) ||
+            neko_nv_empty_file_poll(sa->empty, NEKO_NV_EMPTY_ANONYMOUS) != -1 ||
+            !neko_nv_empty_file_lock_check(sa->empty, sb->empty, NEKO_NV_EMPTY_CONTROL)) return false;
+        alias = vfs::try_dup(a);
+        if (alias != a || control_state(alias) != sa || vfs::watch_attach(a, watch) != 0 ||
+            !vfs::watch_matches(watch, a) || vfs::watch_matches(watch, b)) return false;
+        watched = vfs::watch_acquire(watch);
+        if (watched != a) return false;
+        release(a);
+        release(alias);
+        if (!named_counts_match(2) || !vfs::watch_attached(watch) || !checked_empty(watched) ||
+            control_state(watched) != sa) return false;
+        release(watched);
+        watched = vfs::watch_acquire(watch);
+        if (watched || vfs::watch_attached(watch) || !named_counts_match(1)) return false;
+        if (vfs::open_per_open_object(&ops, &control_fixture_cookie, vfs::kRead, fresh) != 0 ||
+            !named_counts_match(2) || !checked_empty(fresh) || vfs::watch_matches(watch, fresh) ||
+            neko_nv_empty_file_generation(control_state(fresh)->empty) <= gb) return false;
+        release(fresh);
+        if (!named_counts_match(1) || !checked_empty(b)) return false;
+        release(b);
+        return named_counts_match(0);
+    }();
+    vfs::watch_detach(watch);
+    release(watched); release(alias); release(a); release(b); release(fresh);
+    control_fixture_running = false;
+    if (!ok || !named_counts_match(0) || !neko_nv_empty_file_idle()) return false;
+    term::write("[nvidia] actual control File prepublication empty nvfp ownership, independent locks and last-close verified; no RM admission or event channel\n");
+    return true;
 }
+} // namespace
+
+extern "C" int neko_nv_control_file_idle() {
+    return !control_generation && !control_fixture_running && named_counts_match(0);
 }
 
 extern "C" int64_t neko_nv_create_control_device() {
     if (control_generation) return proc::kErrExists;
+    if (!neko_nv_control_file_idle() || !neko_nv_empty_file_idle() ||
+        neko_nv_in_irq() || !neko_nv_can_sleep() || !neko_nv_control_events_check()) return proc::kErrIo;
     if (sysinfo::integration_test_requested()) {
         unpublished_fixture_passed = check_lifetime();
         if (!unpublished_fixture_passed) return proc::kErrIo;
@@ -106,14 +198,31 @@ extern "C" int64_t neko_nv_create_control_device() {
 extern "C" int64_t neko_nv_control_publication_check() {
     if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
     if (!unpublished_fixture_passed || !control_generation) return proc::kErrIo;
-    // Observational verification of the actual distinct *named* endpoint,
-    // never an RM client, device usage pin, capability, or access grant.
-    vfs::File* file = nullptr;
+    // Observe an actual distinct named File, pinned by exact native refs.
+    // Never compare shared postpublication allocation counts: other ordinary
+    // opens may legitimately run concurrently. No subscription is published.
+    vfs::File *file = nullptr, *alias = nullptr, *watched = nullptr;
+    vfs::FileWatch watch;
     int64_t result = vfs::open(path, vfs::kRead, file);
     if (result < 0) return result;
-    result = vfs::check_owned_per_open(file, path, &ops, &control_owner, control_generation);
-    vfs::close(file);
-    return result == 0 ? 1 : result;
+    bool ok = [&] {
+        if (vfs::check_owned_per_open(file, path, &ops, &control_owner, control_generation) != 0 ||
+            !checked_empty(file)) return false;
+        auto* s = control_state(file);
+        const uint64_t generation = neko_nv_empty_file_generation(s->empty);
+        alias = vfs::try_dup(file);
+        if (!generation || alias != file || vfs::watch_attach(file, watch) != 0) return false;
+        release(file);
+        if (!checked_empty(alias) || control_state(alias) != s ||
+            neko_nv_empty_file_generation(s->empty) != generation ||
+            vfs::check_owned_per_open(alias, path, &ops, &control_owner, control_generation) != 0) return false;
+        release(alias); // actual final close; the weak watch must retire
+        watched = vfs::watch_acquire(watch);
+        return !watched && !vfs::watch_attached(watch);
+    }();
+    vfs::watch_detach(watch);
+    release(watched); release(alias); release(file);
+    return ok ? 1 : proc::kErrIo;
 }
 
 extern "C" int64_t neko_nv_ctl_checks(int64_t fd) {
@@ -127,6 +236,7 @@ extern "C" int64_t neko_nv_ctl_checks(int64_t fd) {
     }
     // The reference pins the state even if another thread closes/reuses fd.
     auto* s = static_cast<ControlState*>(context);
+    if (!owner_empty(s)) { vfs::close(file); return proc::kErrIo; }
     uint32_t count = __atomic_load_n(&s->accepted, __ATOMIC_RELAXED);
     vfs::close(file);
     return count;
@@ -143,6 +253,7 @@ extern "C" int64_t neko_nv_ctl_pid_ref(int64_t fd, uint32_t command) {
         return proc::kErrBadFd;
     }
     auto* s = static_cast<ControlState*>(context);
+    if (!owner_empty(s)) { vfs::close(file); return proc::kErrIo; }
     if (command == 0) {
         // Acquire only the caller's own PID. A user-supplied integer is
         // never converted to a Process or PID reference.
