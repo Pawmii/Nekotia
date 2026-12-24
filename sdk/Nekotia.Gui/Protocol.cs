@@ -14,9 +14,13 @@ namespace Nekotia.Gui;
 /// After composing, the server sends Frame, so animations can pace themselves.
 ///
 /// Client → server: Hello, CreateWindow (+ shm), Attach (+ shm, new size), Damage, SetTitle, Destroy, Move,
-/// ClipboardSet (+ shm), ClipboardGet.
+/// ClipboardSet (+ shm), ClipboardGet, Notify (+ shm), DragStart (+ shm).
 /// Server → client: Welcome, Configure (please use this size), Close (the user asked), Focus, Key, Pointer, Frame,
-/// Release, ClipboardData (+ shm). The clipboard lives in the server: text survives the program that copied it.
+/// Release, ClipboardData (+ shm), DragOver, DragLeave, Drop (+ shm). The clipboard lives in the server: text survives the program that copied it.
+///
+/// Dragging: a client whose window holds the pointer (a button went down in it) may send DragStart with a text, as a
+/// rule the path of a file. From then on the desktop moves the text: the window under the pointer gets DragOver, and
+/// DragLeave or Drop in the end; the source gets the button's release at once. A desktop may ignore Notify and DragStart.
 /// </summary>
 public static class Protocol
 {
@@ -33,9 +37,11 @@ public static class Protocol
     public const uint Move = 7;           // Window, X/Y — a request; the server decides
     public const uint ClipboardSet = 8;   // Width = bytes of UTF-8 text; attached: shared memory holding it
     public const uint ClipboardGet = 9;   // → ClipboardData
+    public const uint Notify = 10;        // Text = title, Width = bytes of text; attached: shm with it (or nothing)
+    public const uint DragStart = 11;     // Window, Text = label, Width = bytes of text; attached: shm with it
 
     // server → client
-    public const uint Welcome = 101;      // Width/Height = screen size, Value = version
+    public const uint Welcome = 101;      // Width/Height = screen size, Value = version, Text = the desktop's name
     public const uint Configure = 102;    // Window, Width/Height: the size the server wants (maximise, resize)
     public const uint Close = 103;        // Window: the user closed it (the client destroys it, or not)
     public const uint Focus = 104;        // Window, Value = 1 focused / 0 not
@@ -44,6 +50,11 @@ public static class Protocol
     public const uint Frame = 107;        // Window: the last Damage is on screen
     public const uint Release = 108;      // Window, Value = buffer the server no longer reads (double buffering)
     public const uint ClipboardData = 109;  // Width = bytes; attached: shared memory with the text (nothing when empty)
+    public const uint DragOver = 110;     // Window, X/Y: something is dragged over it
+    public const uint DragLeave = 111;    // Window: not any more
+    public const uint Drop = 112;         // Window, X/Y, Width = bytes; attached: shm with the text (App.DropText)
+
+    public const int MaxNote = 256, MaxDrag = 1024;   // bytes of text, with the NUL
 
     // Pointer kinds (Message.Code of Pointer)
     public const uint PointerMove = 0, PointerButton = 1, PointerWheel = 2, PointerEnter = 3, PointerLeave = 4;

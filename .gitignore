@@ -3,5 +3,7 @@
 bin/
 obj/
 /third_party/limine-bin/
+# a desktop with its own repository, cloned here to be built with the system
+/user/kotatsu/
 *.swp
 .idea/
