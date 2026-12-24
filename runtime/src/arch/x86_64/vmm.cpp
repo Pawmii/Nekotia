@@ -6,6 +6,7 @@
 //   * the kernel image with per-section permissions (.text RX, .rodata R, data RW, NX)
 // then enables EFER.NXE and CR0.WP and switches CR3. Limine's tables are not used afterwards.
 #include "arch.hpp"
+#include "device_mmio_internal.hpp"
 
 #include <neko/process.hpp>
 #include <neko/sched.hpp>
@@ -51,6 +52,46 @@ uint64_t g_stack_guards[64];
 uint32_t g_stack_count = 0;
 uint64_t g_kernel_phys = 0;
 sync::SpinLock g_vm_lock;  // recursive: the heap grower maps pages while holding it
+
+#if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
+// Private, single-issuer device aperture lease. Keep the physical exclusion
+// even between maps and forever on quarantine. No ordinary VMM path may
+// create an alias or manipulate a leaf inside this arena while compiled in.
+constexpr uint64_t kMaxOwnedBytes = 32ull << 20;
+constexpr uint32_t kMaxOwnedRetired = 40; // <=17 PTs + <=2 PDs for 32MiB (+ guard)
+struct OwnedAperture {
+    uint64_t owner, physical, bytes;
+    uint64_t offset, length, va, installed;
+    owned_mmio::Access access;
+    bool quarantined;
+    uint32_t retired_count;
+    uint64_t* retired[kMaxOwnedRetired];
+};
+OwnedAperture g_owned{};
+uint64_t g_owned_next = kOwnedMmioBase + kPage;
+
+bool spans_overlap(uint64_t a, uint64_t n, uint64_t b, uint64_t m) {
+    // All supplied ranges below have independently checked bounded ends.
+    return n && m && a < b + m && b < a + n;
+}
+bool owned_arena_va(uint64_t virt) {
+    return virt >= kOwnedMmioBase && virt < kOwnedMmioEnd;
+}
+bool owned_physical(uint64_t physical, uint64_t bytes) {
+    return g_owned.owner && spans_overlap(physical, bytes, g_owned.physical, g_owned.bytes);
+}
+bool owned_generic_mmio_allowed(uint64_t physical, uint64_t bytes) {
+    if (!bytes) return true;
+    constexpr uint64_t limit = kAddress | (kPage - 1);
+    if (physical > limit || bytes - 1 > limit - physical) return false;
+    const uint64_t first = physical & ~(kPage - 1);
+    const uint64_t last = (physical + bytes + kPage - 1) & ~(kPage - 1);
+    if (owned_physical(first, last - first) || first > ~uint64_t(0) - g_hhdm ||
+        last > ~uint64_t(0) - g_hhdm) return false;
+    return !spans_overlap(g_hhdm + first, last - first,
+                           kOwnedMmioBase, kOwnedMmioEnd - kOwnedMmioBase);
+}
+#endif
 
 // Private user pin leases share the VMM lock with page-table changes. PMM
 // retains the underlying order-0 frame independently of its PTE. Never store
@@ -338,6 +379,9 @@ void invalidate_mapping(uint64_t virt) {
 
 bool map(uint64_t virt, uint64_t phys, PageFlags flags) {
     sync::ScopedLock vm_guard(g_vm_lock);
+#if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
+    if (owned_arena_va(virt) || owned_physical(phys & kAddress, kPage)) return false;
+#endif
     uint64_t* pte = entry_in(root(), virt & ~(kPage - 1), 0, true, temporary(virt));
     if (!pte) {
         if (temporary(virt)) invalidate_mapping(virt); // unwind a partially allocated path
@@ -351,6 +395,9 @@ bool map(uint64_t virt, uint64_t phys, PageFlags flags) {
 
 bool unmap(uint64_t virt) {
     sync::ScopedLock vm_guard(g_vm_lock);
+#if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
+    if (owned_arena_va(virt)) return false;
+#endif
     uint64_t* pte = entry(virt, 0, false);
     if (!pte || !(*pte & kPresent)) return false;
     *pte = 0;
@@ -360,6 +407,9 @@ bool unmap(uint64_t virt) {
 
 bool protect(uint64_t virt, PageFlags flags) {
     sync::ScopedLock vm_guard(g_vm_lock);
+#if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
+    if (owned_arena_va(virt)) return false;
+#endif
     uint64_t* pte = entry(virt, 0, false);
     if (!pte || !(*pte & kPresent)) return false;
     *pte = (*pte & kAddress) | leaf_flags(flags, false);
@@ -405,6 +455,9 @@ bool map_fresh(uint64_t virt, size_t size, PageFlags flags) {
 
 void* map_mmio(uint64_t phys, size_t size) {
     sync::ScopedLock vm_guard(g_vm_lock);
+#if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
+    if (!owned_generic_mmio_allowed(phys, size)) return nullptr;
+#endif
     uint64_t first = phys & ~(kPage - 1);
     uint64_t last = (phys + size + kPage - 1) & ~(kPage - 1);
     for (uint64_t p = first; p < last; p += kPage) {
@@ -482,6 +535,9 @@ bool remove_probe_pages(uint64_t virt, uint64_t bytes) {
 bool map_io_probe_ro(uint64_t virt, uint64_t phys, uint64_t bytes) {
     sync::ScopedLock guard(g_vm_lock);
     if (!probe_range(virt, phys, bytes)) return false;
+#if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
+    if (owned_physical(phys, bytes)) return false;
+#endif
     // Reject *all* existing HHDM aliases, including 2 MiB RAM mappings and
     // write-combining firmware framebuffer mappings. Never change their types.
     for (uint64_t off = 0; off < bytes; off += kPage)
@@ -513,6 +569,233 @@ bool unmap_io_probe_ro(uint64_t virt, uint64_t phys, uint64_t bytes) {
     if (!is_io_probe_ro(virt, phys, bytes)) return false;
     return remove_probe_pages(virt, bytes);
 }
+
+
+#if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
+namespace owned_mmio {
+namespace {
+// Scan native page-table *entries*, not device memory. Reject on any alias
+// (even identically UC), malformed/unknown table level or bounded-work
+// exhaustion. The fixture is before userspace, with every boot CPU online;
+// no process-specific lower-half root can contain an unobserved mapping.
+constexpr uint64_t kAliasWalkBudget = 2ull << 20;
+bool no_alias_table(uint64_t* t, int level, uint32_t first, uint64_t physical,
+                    uint64_t bytes, uint64_t& budget) {
+    for (uint32_t i = first; i < 512; ++i) {
+        if (!budget) return false;
+        --budget;
+        uint64_t e = t[i];
+        if (!(e & kPresent)) continue;
+        if (!level || ((e & kHuge) && (level == 1 || level == 2))) {
+            const uint64_t size = 1ull << (12 + level * 9);
+            const uint64_t base = e & kAddress & ~(size - 1);
+            if (spans_overlap(physical, bytes, base, size)) return false;
+            continue;
+        }
+        if ((e & kHuge) || !(e & kAddress) ||
+            !no_alias_table(table(e), level - 1, 0, physical, bytes, budget)) return false;
+    }
+    return true;
+}
+
+bool fixture_vm_ready() {
+    // This is a private pre-userspace lease, not a new public raw MMIO API.
+    uint64_t cr0;
+    __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+    return (cr0 & (1ull << 16)) && device_mmio::fixture_profile_authorized() && g_ready && g_nx && g_wc &&
+           g_pml4 && (cpu::read_cr3() & kAddress) == pmm::virt_to_phys(g_pml4) &&
+           smp::online_count() == arch::smp_started() &&
+           // The selected PAT index 3 must mean strong UC, not UC- or WC.
+           ((rdmsr(0x277) >> 24) & 0xff) == 0;
+}
+
+bool aperture_range(uint64_t physical, uint64_t bytes) {
+    constexpr uint64_t limit = 1ull << 52;
+    return physical >= (1ull << 20) && bytes && bytes <= kMaxOwnedBytes &&
+           !(physical & (kPage - 1)) && !(bytes & (kPage - 1)) &&
+           physical < limit && bytes <= limit - physical;
+}
+bool map_range(uint64_t offset, uint64_t bytes, Access access) {
+    return (access == Access::ReadOnly || access == Access::ReadWrite) &&
+           bytes && !(offset & (kPage - 1)) && !(bytes & (kPage - 1)) &&
+           offset < g_owned.bytes && bytes <= g_owned.bytes - offset;
+}
+bool owner_matches(uint64_t owner) {
+    return owner && g_owned.owner == owner && !g_owned.quarantined;
+}
+bool mapping_matches(uint64_t owner, uint64_t offset, uint64_t bytes, Access access, uint64_t va) {
+    return owner_matches(owner) && g_owned.va && g_owned.va == va &&
+           g_owned.offset == offset && g_owned.length == bytes && g_owned.access == access;
+}
+
+bool owned_leaf(uint64_t va, uint64_t phys, Access access) {
+    if (!owned_arena_va(va) || !g_nx) return false;
+    auto* t = root();
+    auto* active = table(cpu::read_cr3());
+    uint32_t slot = (va >> 39) & 0x1ffu;
+    uint64_t top = t[slot];
+    // All kernel-half top-level entries were installed before user roots
+    // can copy them. The dedicated arena must be supervisor at the top.
+    if ((top & (kPresent | kWritable | kUser | kHuge)) != (kPresent | kWritable) ||
+        (active[slot] & (kAddress | kPresent | kWritable | kUser | kHuge)) !=
+        (top & (kAddress | kPresent | kWritable | kUser | kHuge))) return false;
+    for (int l = 3; l > 0; --l) {
+        uint64_t e = t[(va >> (12 + 9*l)) & 0x1ff];
+        if ((e & (kPresent | kWritable | kHuge)) != (kPresent | kWritable)) return false;
+        t = table(e);
+    }
+    uint64_t e = t[(va >> 12) & 0x1ff];
+    constexpr uint64_t fields = kAddress | kPresent | kWritable | kGlobal | kUser | kNoExecute |
+                                kPat4K | kWriteThrough | kCacheDisable | kForeign;
+    const uint64_t required = phys | kPresent | kGlobal | kNoExecute | kWriteThrough | kCacheDisable |
+                              (access == Access::ReadWrite ? kWritable : 0);
+    return (e & fields) == required;
+}
+
+bool valid_locked(uint64_t owner, uint64_t offset, uint64_t bytes, Access access, uint64_t va) {
+    if (!mapping_matches(owner, offset, bytes, access, va) || g_owned.installed != bytes ||
+        translate(va - kPage) != ~0ull || translate(va + bytes) != ~0ull)
+        return false;
+    for (uint64_t off = 0; off < bytes; off += kPage)
+        if (!owned_leaf(va + off, g_owned.physical + offset + off, access)) return false;
+    return true;
+}
+
+// Withdraw only the exact installed prefix, including empty partial table
+// paths from allocation failure. Keep explicitly recorded detached frames and
+// the entire aperture/VA on any unverified generation. Never use the generic
+// void shootdown/unmap/reclaim path for an owned mapping.
+bool withdraw(bool force_quarantine) {
+    const uint64_t va = g_owned.va, bytes = g_owned.length;
+    bool known = va && bytes && g_owned.installed <= bytes;
+    if (!known) {
+        g_owned.quarantined = true;
+        return false;
+    }
+    for (uint64_t off = 0; off < g_owned.installed; off += kPage) {
+        uint64_t* pte = entry(va + off, 0, false);
+        if (!pte || !owned_leaf(va + off, g_owned.physical + g_owned.offset + off, g_owned.access)) {
+            known = false;
+            continue; // no guessing or clearing someone else's mapping
+        }
+        *pte = 0;
+    }
+    for (uint64_t off = 0; off < bytes; off += kPage) {
+        for (int level = 1; level <= 2; ++level) {
+            auto* parent = entry(va + off, level, false);
+            if (!parent || !(*parent & kPresent)) continue;
+            if (*parent & kHuge) { known = false; break; }
+            auto* child = table(*parent);
+            uint32_t i = 0;
+            while (i < 512 && !(child[i] & kPresent)) ++i;
+            if (i != 512) break;
+            if (g_owned.retired_count >= kMaxOwnedRetired) { known = false; break; }
+            g_owned.retired[g_owned.retired_count++] = child;
+            *parent = 0;
+        }
+    }
+    smp::tlb_flush_local(va, bytes / kPage);
+    const bool acknowledged = smp::tlb_shootdown_range_checked(va, bytes / kPage);
+    if (!known || !acknowledged || force_quarantine) {
+        g_owned.quarantined = true;
+        return false; // detached table pages are retained; VA/PA not reusable
+    }
+    for (uint32_t i = 0; i < g_owned.retired_count; ++i) {
+        pmm::free_page(g_owned.retired[i]);
+        g_owned.retired[i] = nullptr;
+        --g_table_pages;
+    }
+    g_owned.retired_count = 0;
+    g_owned.offset = g_owned.length = g_owned.va = g_owned.installed = 0;
+    return true;
+}
+} // namespace
+
+Result acquire(uint64_t owner, uint64_t physical, uint64_t bytes) {
+    // No process roots exist in this one issuer's boot phase. Check before
+    // taking the VMM lock, rather than introducing proc->VMM lock inversion.
+    if (!owner || proc::current() || proc::count() || !aperture_range(physical, bytes))
+        return Result::Denied;
+    sync::ScopedLock guard(g_vm_lock);
+    if (g_owned.owner || !fixture_vm_ready()) return Result::Denied;
+    for (uint32_t i = 0; i < 256; ++i)
+        if (g_pml4[i] & kPresent) return Result::Denied;
+    uint64_t budget = kAliasWalkBudget;
+    if (!no_alias_table(g_pml4, 3, 256, physical, bytes, budget)) return Result::Denied;
+    g_owned.owner = owner;
+    g_owned.physical = physical;
+    g_owned.bytes = bytes;
+    return Result::Ok;
+}
+
+Result map(uint64_t owner, uint64_t offset, uint64_t bytes, Access access, uint64_t& virtual_base) {
+    sync::ScopedLock guard(g_vm_lock);
+    if (!owner_matches(owner) || !fixture_vm_ready() || g_owned.va || virtual_base ||
+        !map_range(offset, bytes, access) || g_owned_next >= kOwnedMmioEnd ||
+        bytes > kOwnedMmioEnd - g_owned_next - kPage) return Result::Denied;
+    const uint64_t va = g_owned_next;
+    // VA is consumed (including a guard page) even if allocation fails.
+    g_owned_next += bytes + kPage;
+    if (translate(va - kPage) != ~0ull || translate(va + bytes) != ~0ull) {
+        g_owned.quarantined = true;
+        return Result::Quarantined;
+    }
+    for (uint64_t off = 0; off < bytes; off += kPage) {
+        if (translate(va + off) != ~0ull) {
+            g_owned.quarantined = true;
+            return Result::Quarantined;
+        }
+    }
+    g_owned.va = va;
+    g_owned.offset = offset;
+    g_owned.length = bytes;
+    g_owned.access = access;
+    const PageFlags flags = PageFlags::Uncached |
+                            (access == Access::ReadWrite ? PageFlags::Write : PageFlags::None);
+    for (uint64_t off = 0; off < bytes; off += kPage) {
+        uint64_t* pte = entry_in(root(), va + off, 0, true, true);
+        if (!pte) return withdraw(false) ? Result::Denied : Result::Quarantined;
+        if (*pte & kPresent) {
+            withdraw(true);
+            return Result::Quarantined;
+        }
+        *pte = (g_owned.physical + offset + off) | leaf_flags(flags, false);
+        g_owned.installed += kPage;
+    }
+    smp::tlb_flush_local(va, bytes / kPage);
+    if (!smp::tlb_shootdown_range_checked(va, bytes / kPage)) {
+        withdraw(true);
+        return Result::Quarantined;
+    }
+    if (!valid_locked(owner, offset, bytes, access, va))
+        return withdraw(false) ? Result::Denied : Result::Quarantined;
+    virtual_base = va;
+    return Result::Ok;
+}
+
+bool valid(uint64_t owner, uint64_t offset, uint64_t bytes, Access access, uint64_t va) {
+    sync::ScopedLock guard(g_vm_lock);
+    return valid_locked(owner, offset, bytes, access, va);
+}
+
+Result unmap(uint64_t owner, uint64_t offset, uint64_t bytes, Access access, uint64_t va) {
+    sync::ScopedLock guard(g_vm_lock);
+    if (!mapping_matches(owner, offset, bytes, access, va)) return Result::Denied;
+    if (!valid_locked(owner, offset, bytes, access, va)) {
+        g_owned.quarantined = true;
+        return Result::Quarantined;
+    }
+    return withdraw(false) ? Result::Ok : Result::Quarantined;
+}
+
+bool release(uint64_t owner) {
+    sync::ScopedLock guard(g_vm_lock);
+    if (!owner_matches(owner) || g_owned.va || g_owned.installed || g_owned.retired_count) return false;
+    g_owned = {};
+    return true;
+}
+} // namespace owned_mmio
+#endif
 
 bool grow_heap(size_t min_bytes) {
     sync::ScopedLock vm_guard(g_vm_lock);
@@ -661,6 +944,12 @@ int64_t space_copy(uint64_t* from, uint64_t* to, const proc::SharedMapping* maps
                         mem::copy(page, pmm::phys_to_virt(phys), kPage);
                         phys = pmm::virt_to_phys(page);
                     }
+#if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
+                    if (owned_physical(phys, kPage)) {
+                        if (!foreign) pmm::free_page(pmm::phys_to_virt(phys));
+                        return proc::kErrIo;
+                    }
+#endif
                     uint64_t* dst = entry_in(to, virt, 0, true, true);
                     if (!dst || (*dst & kPresent) || (!foreign && !pmm::user_backing::adopt(phys))) {
                         if (!foreign) pmm::free_page(pmm::phys_to_virt(phys));
@@ -681,6 +970,9 @@ bool space_map(uint64_t* pml4, uint64_t virt, uint64_t phys, PageFlags flags) {
     if (!pml4 || pml4 == g_pml4 || virt >= proc::kUserEnd ||
         (virt & (kPage - 1)) || (phys & ~kAddress)) return false;
     sync::ScopedLock vm_guard(g_vm_lock);
+#if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
+    if (owned_physical(phys, kPage)) return false;
+#endif
     uint64_t* pte = entry_in(pml4, virt, 0, true, true);
     if (!pte || (*pte & kPresent)) return false;
     if (has(flags, PageFlags::Shared)) {

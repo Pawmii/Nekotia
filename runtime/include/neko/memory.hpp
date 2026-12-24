@@ -80,6 +80,7 @@ void* phys_to_virt(uint64_t phys);
 //   0xffffd00000000000  free for VirtualMemory.Map (tests, drivers); 0xffffd80000000000: virtio-gpu buffers
 //   0xffffd90000000000  NVIDIA kernel mappings of scattered pages (1 TiB)
 //   0xffffda0000000000  lifetime-scoped read-only MMIO probes (1 TiB)
+//   0xffffdb0000000000  private owned-device UC mapping arena (1 TiB, fixture builds only)
 //   0xffffe00000000000  kernel stacks, each below an unmapped guard page
 //   0xffffffff80000000  kernel image: .text RX, .rodata R, .data/.bss RW (NX)
 //   0xffffffffa0000000  signed .drv modules (sized at link time, guard page after each image)
@@ -119,6 +120,12 @@ void* map_mmio(uint64_t phys, size_t size);
 // The virtual range is reserved for these monotonic, non-reused aliases.
 constexpr uint64_t kIoProbeBase = 0xffffda0000000000ull;
 constexpr uint64_t kIoProbeEnd  = 0xffffdb0000000000ull;
+#if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
+// Reserved exclusive VAs in the isolated device-owner profile. No public
+// map/unmap entry for this range; the native private service owns it.
+constexpr uint64_t kOwnedMmioBase = 0xffffdb0000000000ull;
+constexpr uint64_t kOwnedMmioEnd  = 0xffffdc0000000000ull;
+#endif
 bool map_io_probe_ro(uint64_t virt, uint64_t phys, uint64_t bytes);
 bool is_io_probe_ro(uint64_t virt, uint64_t phys, uint64_t bytes);
 // false => ownership and VA must remain quarantined; no page-table reclamation

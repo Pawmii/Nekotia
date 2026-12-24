@@ -58,6 +58,10 @@ OwnerRecord owner{};
 uint64_t next_generation = 1;
 struct MapLease { uint64_t owner, generation; };
 struct ViewLease { uint64_t owner, mapping, generation; };
+struct BorrowedView {
+    const volatile uint8_t* read;
+    volatile uint8_t* write; // null for a read-only mapping
+};
 struct Mapping {
     uint64_t generation, owner, offset, length; // exact original byte extent
     uint64_t rounded_offset, rounded_length, virtual_base;
@@ -105,24 +109,31 @@ bool abandon(const pci::FixtureBarFact& fact, uint64_t reservation) {
     return true;
 }
 
+ClaimResult claim_denied(const char* cause) {
+    term::write("[owned-mmio] claim denied: "); term::write(cause); term::write("\n");
+    return ClaimResult::Denied;
+}
+
 // Only the boot fixture can issue this owner; no real GPU issuer exists.
 ClaimResult claim_fixture(OwnerLease& lease, uint32_t& observed_command) {
     sync::MutexGuard guard(owner_lock);
     if (owner.generation || owner.reservation || owner.quarantined || lease.generation ||
-        !profile_enabled || proc::current() || proc::count() ||
-        !pci::fixture_verify_pci_inventory()) return ClaimResult::Denied;
+        !profile_enabled || proc::current() || proc::count()) return claim_denied("owner/profile/process state");
+    if (!pci::fixture_verify_pci_inventory()) return claim_denied("bounded PCI inventory");
 
     uint32_t fixture = pci::kMaxDevices;
     for (uint32_t i = 0; i < pci::count(); ++i) {
         const auto* d = pci::get(i);
         if (d && d->vendor_id == 0x1b36 && d->device_id == 0x0005) {
-            if (fixture != pci::kMaxDevices) return ClaimResult::Denied;
+            if (fixture != pci::kMaxDevices) return claim_denied("duplicate emulated test device");
             fixture = i;
         }
     }
     pci::FixtureBarFact fact{};
-    if (fixture >= pci::count() || !pci::fixture_bar_fact(fixture, fact) ||
-        !physical_unclaimed(fact.base, fact.bytes)) return ClaimResult::Denied;
+    if (fixture >= pci::count() || !pci::fixture_bar_fact(fixture, fact))
+        return claim_denied("live emulated BAR identity/resource");
+    if (!physical_unclaimed(fact.base, fact.bytes)) return claim_denied("boot memory range");
+    term::write("[owned-mmio] live PCI command "); term::write_udec(fact.command); term::write("\n");
 
     uint64_t token = 0;
     auto reserved = pci::reserve(fixture, &reservation_identity, pci::ReservationPurpose::Preattach, token);
@@ -136,13 +147,14 @@ ClaimResult claim_fixture(OwnerLease& lease, uint32_t& observed_command) {
             observed_command = fact.command;
             return ClaimResult::FirmwareActiveDma;
         }
-        return ClaimResult::Denied;
+        term::write("[owned-mmio] reservation denial "); term::write_udec(uint32_t(reserved)); term::write("\n");
+        return claim_denied("cooperative PCI exclusion");
     }
     if (!token || !pci::fixture_bar_fact(fixture, after) || !same_bar(fact, after) ||
         (fact.command & 4u) || !pci::reservation_current(fixture, &reservation_identity,
                                                         pci::ReservationPurpose::Preattach, token)) {
         if (token) abandon(fact, token);
-        return ClaimResult::Denied;
+        return claim_denied("changed BAR/command/reservation");
     }
     if (!(fact.command & 2u)) { // firmware didn't enable memory decoding
         if (!abandon(fact, token)) return ClaimResult::Denied;
@@ -159,7 +171,7 @@ ClaimResult claim_fixture(OwnerLease& lease, uint32_t& observed_command) {
     if (acquired != MapResult::Ok) {
         if (acquired == MapResult::Quarantined) owner = {generation, token, fact, 0, true};
         else abandon(fact, token);
-        return ClaimResult::Denied;
+        return claim_denied("VMM alias/CPU/UC admission");
     }
     owner = {generation, token, fact, 0, false};
     lease = {generation};
@@ -220,17 +232,17 @@ bool map_fixture(OwnerLease lease, uint64_t offset, uint64_t bytes, Access acces
     return true;
 }
 
-bool borrow_view(OwnerLease lease, MapLease map, Access access, ViewLease& out,
-                 volatile uint8_t*& bytes) {
+bool borrow_view(OwnerLease lease, MapLease map, Access access, ViewLease& out, BorrowedView& bytes) {
     sync::MutexGuard guard(owner_lock);
-    if (out.owner || out.mapping || out.generation || bytes || !mapping_matches(lease, map) ||
+    if (out.owner || out.mapping || out.generation || bytes.read || bytes.write || !mapping_matches(lease, map) ||
         !current_locked(lease) || mapped.view_generation || access != mapped.access ||
         !next_view || next_view == ~uint64_t(0) ||
         !vmm::owned_mmio::valid(lease.generation, mapped.rounded_offset, mapped.rounded_length,
                                 mapped.access, mapped.virtual_base)) return false;
     mapped.view_generation = next_view++;
     out = {lease.generation, map.generation, mapped.view_generation};
-    bytes = reinterpret_cast<volatile uint8_t*>(mapped.virtual_base + mapped.offset - mapped.rounded_offset);
+    auto* view = reinterpret_cast<volatile uint8_t*>(mapped.virtual_base + mapped.offset - mapped.rounded_offset);
+    bytes = {view, access == Access::ReadWrite ? view : nullptr};
     return true;
 }
 
@@ -334,6 +346,16 @@ void run_fixture_profile() {
     if (claim != ClaimResult::Reserved || !lease.generation || !(command & 2u) || (command & 4u))
         fixture_fail("owner/provenance/alias admission");
 
+    // All ordinary native mapping paths must refuse the active physical
+    // aperture and protected VA arena, before the fixture touches a register.
+    if (vmm::translate(vmm::kOwnedMmioEnd) != ~0ull ||
+        vmm::translate(vmm::kIoProbeBase) != ~0ull ||
+        vmm::map(vmm::kOwnedMmioEnd, owner.bar.base, vmm::PageFlags::Uncached) ||
+        vmm::map_mmio(owner.bar.base, kPage) ||
+        vmm::map_io_probe_ro(vmm::kIoProbeBase, owner.bar.base, kPage) ||
+        vmm::map(vmm::kOwnedMmioBase, owner.bar.base, vmm::PageFlags::Uncached))
+        fixture_fail("generic alias/arena exclusion");
+
     MapLease map{}, rejected{};
     const OwnerLease wrong{~uint64_t(0)};
     if (map_fixture(wrong, 0, kPage, Access::ReadWrite, Cache::Uncached, rejected) ||
@@ -348,21 +370,23 @@ void run_fixture_profile() {
         release_fixture(lease)) fixture_fail("mapping/owner lifetime");
 
     ViewLease view{}, rejected_view{};
-    volatile uint8_t* regs = nullptr;
-    if (borrow_view(lease, map, Access::ReadOnly, rejected_view, regs) || regs ||
-        !borrow_view(lease, map, Access::ReadWrite, view, regs) || !regs ||
+    BorrowedView regs{};
+    if (borrow_view(lease, map, Access::ReadOnly, rejected_view, regs) || regs.read || regs.write ||
+        !borrow_view(lease, map, Access::ReadWrite, view, regs) || !regs.read || !regs.write ||
         unmap_fixture(lease, map, kPage) ||
         return_view(wrong, map, view))
         fixture_fail("view authorization/lifetime");
-    const uint64_t first_va = reinterpret_cast<uint64_t>(regs);
+    const uint64_t first_va = reinterpret_cast<uint64_t>(regs.write);
+    if (vmm::unmap(first_va) || vmm::protect(first_va, vmm::PageFlags::None))
+        fixture_fail("generic arena mutation");
     // Borrowed view pins the mapping; no hardware producer or other driver
     // can enter the fixture while the native reservation remains held.
-    if (!fixture_count(regs)) fixture_fail("documented no-eventfd counter");
+    if (!fixture_count(regs.write)) fixture_fail("documented no-eventfd counter");
     if (!return_view(lease, map, view)) fixture_fail("view return");
-    regs = nullptr;
+    regs = {};
     if (return_view(lease, map, view) || unmap_fixture(lease, map, kPage - 1) ||
         !unmap_fixture(lease, map, kPage) || vmm::translate(first_va) != ~0ull ||
-        borrow_view(lease, map, Access::ReadWrite, rejected_view, regs) || regs)
+        borrow_view(lease, map, Access::ReadWrite, rejected_view, regs) || regs.read || regs.write)
         fixture_fail("strict teardown/stale view");
 
     MapLease second{};
@@ -370,9 +394,9 @@ void run_fixture_profile() {
     // Exercise original byte-length tracking and a fresh RO VA/permissions
     // without touching a register through this second mapping.
     if (!map_fixture(lease, 3, 17, Access::ReadOnly, Cache::Uncached, second) ||
-        !borrow_view(lease, second, Access::ReadOnly, second_view, regs) || !regs)
+        !borrow_view(lease, second, Access::ReadOnly, second_view, regs) || !regs.read || regs.write)
         fixture_fail("read-only remap");
-    const uint64_t second_va = reinterpret_cast<uint64_t>(regs) - 3;
+    const uint64_t second_va = reinterpret_cast<uint64_t>(regs.read) - 3;
     if (first_va == second_va || unmap_fixture(lease, second, 17) ||
         !return_view(lease, second, second_view) ||
         !unmap_fixture(lease, second, 17) || vmm::translate(second_va) != ~0ull ||
