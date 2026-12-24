@@ -342,14 +342,14 @@ uint32_t events_of(uint32_t events, uint32_t ready) {
     return result; // no invented EPOLLERR or device event
 }
 
-uint64_t direct_timer_cap(vfs::File* held, uint64_t timeout_ms, bool bounded_slice = false) {
+uint64_t direct_timer_cap(vfs::File* held, uint64_t timeout_ms) {
     auto* t = static_cast<TimerFd*>(vfs::object_context(held, &kTimerFdOps));
     if (!t) return timeout_ms;
     sync::ScopedLock guard(t->lock);
     if (!t->next_ms) return timeout_ms;
-    uint64_t now = now_of(t);
-    uint64_t left = bounded_slice ? timer_wait_slice(t->next_ms, now) :
-                    t->next_ms > now ? t->next_ms - now : 0;
+    // A cap limits only one wait slice. Both Linux poll and epoll
+    // rescan until actual readiness or their original overall timeout.
+    const uint64_t left = timer_wait_slice(t->next_ms, now_of(t));
     return left < timeout_ms ? left : timeout_ms;
 }
 
@@ -381,7 +381,7 @@ uint32_t scan(Epoll* ep, EpollEvent* out, uint32_t max, uint64_t& timer_cap, boo
         const auto& item = list[k];
         const uint32_t wanted = wanted_of(item.events);
         uint32_t ev = events_of(item.events, vfs::poll(item.file, wanted));
-        if (wanted & vfs::kPollIn) timer_cap = direct_timer_cap(item.file, timer_cap, true);
+        if (wanted & vfs::kPollIn) timer_cap = direct_timer_cap(item.file, timer_cap);
         if (ev && got < max) {
             sync::ScopedLock guard(ep->lock);
             auto& it = ep->list[item.slot];

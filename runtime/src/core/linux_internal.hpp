@@ -48,7 +48,8 @@ int64_t timerfd_create(int clock, uint32_t flags);
 int64_t timerfd_settime(uint64_t fd, bool absolute, uint64_t value_ms, uint64_t interval_ms, uint64_t& old_value_ms,
                         uint64_t& old_interval_ms);
 int64_t timerfd_gettime(uint64_t fd, uint64_t& value_ms, uint64_t& interval_ms);
-uint64_t poll_timeout_cap(vfs::File* f, uint64_t timeout_ms);  // a wait on f must end by its timer's expiry
+// Actual held File and current timer state; cap one wait slice, never the caller's overall timeout.
+uint64_t poll_timeout_cap(vfs::File* f, uint64_t timeout_ms);
 int64_t memfd_create(uint32_t flags);
 bool memfd_truncate(uint64_t fd, uint64_t size, int64_t& result);  // false: not a memfd
 bool memfd_size_of(vfs::File* f, uint64_t& size);

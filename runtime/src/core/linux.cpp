@@ -566,8 +566,15 @@ constexpr int16_t POLLIN = 1, POLLPRI = 2, POLLOUT = 4, POLLERR = 8, POLLHUP = 1
 
 // Waits for `count` (fd, wanted) pairs; ready[i] gets Linux revents. Number ready, or -errno.
 int64_t poll_fds(const int32_t* fds, const int16_t* events, int16_t* revents, uint32_t count, uint64_t timeout_ms) {
+    // The caller's timeout is an overall budget, not the first observed
+    // timer's expiry. Keep a finite request distinct from the no-deadline
+    // sentinel and avoid overflowing the absolute monotonic deadline.
+    constexpr uint64_t kWaitSliceMs = 60000;
+    const bool infinite = timeout_ms == ~0ull;
+    const uint64_t start = time::uptime_ms();
+    const uint64_t until = timeout_ms > ~0ull - start ? ~0ull : start + timeout_ms;
     vfs::File* files[kMaxPollFds];
-    uint32_t wanted[kMaxPollFds], ready[kMaxPollFds];
+    uint32_t wanted[kMaxPollFds];
     uint32_t index[kMaxPollFds];
     uint32_t n = 0;
     int64_t invalid = 0;
@@ -585,29 +592,62 @@ int64_t poll_fds(const int32_t* fds, const int16_t* events, int16_t* revents, ui
             continue;
         }
         files[n] = f;
-        timeout_ms = events::poll_timeout_cap(f, timeout_ms);  // timerfds: nothing else wakes us when they fire
-        wanted[n] = ((events[i] & (POLLIN | POLLPRI | 0x40)) ? vfs::kPollIn : 0) | ((events[i] & (POLLOUT | 0x100)) ? vfs::kPollOut : 0);
+        // Ordinary readable data is not POLLPRI. There is no separate
+        // priority-readiness provider in the native VFS interface.
+        wanted[n] = ((events[i] & (POLLIN | 0x40)) ? vfs::kPollIn : 0) | ((events[i] & (POLLOUT | 0x100)) ? vfs::kPollOut : 0);
         index[n++] = i;
     }
-    int64_t r = 0;
-    if (n) r = vfs::poll_wait(files, wanted, ready, n, invalid ? 0 : timeout_ms);
-    else if (!invalid && timeout_ms) {  // nothing to wait for: just the time
+    int64_t count_ready = invalid;
+    if (n) {
+        for (;;) {
+            // A rearm/disarm can happen while either scan is in progress.
+            // Observe first, then register the wait only if that revision
+            // still matches. Every iteration uses the same held Files,
+            // never a renewed lookup of the original numeric descriptors.
+            const uint64_t observed = vfs::poll_revision();
+            count_ready = invalid;
+            for (uint32_t k = 0; k < n; ++k) {
+                uint32_t ready = vfs::poll(files[k], wanted[k]);
+                int16_t ev = 0;
+                if (ready & vfs::kPollIn) ev |= int16_t(events[index[k]] & (POLLIN | 0x40));
+                if (ready & vfs::kPollOut) ev |= int16_t(events[index[k]] & (POLLOUT | 0x100));
+                if (ready & vfs::kPollHup) ev |= POLLHUP;
+                revents[index[k]] = ev;
+                if (ev) ++count_ready;
+            }
+            if (count_ready || !timeout_ms) break;
+            if (sched::interrupt_pending(sched::current())) { count_ready = -EINTR; break; }
+            const uint64_t cap_start = time::uptime_ms();
+            if (!infinite && cap_start >= until) break;
+
+            // An armed timer needs a real deadline wake because its
+            // expiration itself does not issue vfs::notify(). Recompute
+            // its cap on every scan, including timers inside epoll.
+            // A timer not requested for reading must not shorten a wait.
+            uint64_t cap = ~0ull;
+            for (uint32_t k = 0; k < n; ++k) {
+                if (wanted[k] & vfs::kPollIn) cap = events::poll_timeout_cap(files[k], cap);
+            }
+            uint64_t now = time::uptime_ms();
+            if (!infinite && now >= until) continue; // one final readiness scan
+            if (cap != ~0ull) {
+                // Account conservatively for time spent obtaining the
+                // caps. An early slice only rescans, never returns zero.
+                uint64_t elapsed = now - cap_start;
+                cap = elapsed < cap ? cap - elapsed : 0;
+            }
+            if (!infinite && until - now < cap) cap = until - now;
+            if (!cap) continue; // timer due since the scan; check readiness
+            if (cap != ~0ull && cap > kWaitSliceMs) cap = kWaitSliceMs;
+            const int64_t changed = vfs::wait_poll_change(observed, cap);
+            if (changed < 0) { count_ready = ret(changed); break; }
+            // Notification or expiry/slice: rescan actual object state.
+        }
+    } else if (!invalid && timeout_ms) {  // nothing to wait for: just the time
         if (timeout_ms == ~0ull) return -EINTR;  // would never end; a signal is the only way out
         sched::sleep_ms(timeout_ms);
     }
-    int64_t count_ready = invalid;
-    for (uint32_t k = 0; k < n; ++k) {
-        if (r >= 0) {
-            int16_t ev = 0;
-            if (ready[k] & vfs::kPollIn) ev |= int16_t(events[index[k]] & (POLLIN | 0x40));
-            if (ready[k] & vfs::kPollOut) ev |= int16_t(events[index[k]] & (POLLOUT | 0x100));
-            if (ready[k] & vfs::kPollHup) ev |= POLLHUP;
-            revents[index[k]] = ev;
-            if (ev) ++count_ready;
-        }
-        vfs::close(files[k]);
-    }
-    if (r < 0) return ret(r);
+    for (uint32_t k = 0; k < n; ++k) vfs::close(files[k]);
     return count_ready;
 }
 
