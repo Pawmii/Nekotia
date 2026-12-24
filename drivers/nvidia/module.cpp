@@ -18,6 +18,7 @@
 #include "file_state.h"
 #include "spdm_os.h"
 #include "dma_topology.h"
+#include "process_os.h"
 
 using namespace neko;
 
@@ -26,11 +27,6 @@ using namespace neko;
 // has a pre-scheduler fallback. Fatal NMI/CPU exceptions do not call the RM.
 extern "C" int neko_nv_in_irq() { return exc::state()->irq_depth != 0; }
 
-extern "C" uint32_t neko_nv_pid() { return proc::current_pid(); }
-extern "C" void neko_nv_process_name(char* dest, uint32_t size) {
-    auto* p = proc::current();
-    str::copy(dest, p ? reinterpret_cast<const char*>(p->name) : "kernel", size);
-}
 extern "C" void neko_nv_log_number(uint32_t value) { term::write_dec(value); }
 extern "C" void neko_nv_log(const char* message) { term::write(message); }
 
@@ -70,7 +66,7 @@ bool start_prerequisites() {
 
 bool check_prerequisites() {
     if (!neko_nv_thread_state_check() || !neko_nv_registry_check() || !neko_nv_log_check() ||
-        !neko_nv_nvlink_check())
+        !neko_nv_nvlink_check() || !neko_nv_process_kernel_check())
         return false;
     term::write("[nvidia] upstream NVLink empty init/unload passed (no fabric enabled)\n");
     return true;
@@ -210,6 +206,9 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
         case 0xd030:
             if (arg > 2) return proc::kErrBadArgument;
             return neko_nv_dma_topology_check(static_cast<int>(arg)) ? 1 : proc::kErrIo;
+        case 0xd031: return neko_nv_ctl_pid_ref(static_cast<int32_t>(static_cast<uint32_t>(arg)),
+                                               static_cast<uint32_t>(arg >> 32));
+        case 0xd032: return neko_nv_process_info(arg);
         default: return proc::kErrNotSupported;
     }
 }

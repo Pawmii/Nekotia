@@ -52,10 +52,11 @@ $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/pci.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/mmio.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/adapter_state.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/nvlink_os.c))
+$(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/process_os.c))
 include $(NEKO_NV)/mbedtls.mk
 # coreInitializeRm -> sysConstruct -> threadStateGlobalAlloc. Retain only this
 # real prerequisite, not unresolved GPU/OBJSYS or full RM startup entry points.
-RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread_state.o tls.o map.o os_init.o system.o log_boot.o nvlog-printf-native.o nvlog.o registry_boot.o registry.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o)
+RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread_state.o tls.o map.o os_init.o system.o log_boot.o nvlog-printf-native.o nvlog.o registry_boot.o registry.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o process_os.o)
 PORT_OBJS := $(call BUILD_OBJECT_LIST,$(filter src/libraries/nvport/%.c,$(SRCS)))
 $(OUTPUTDIR)/neko-runtime.o: $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/gsp.o $(OUTPUTDIR)/kernel-gsp-native.o $(OUTPUTDIR)/nvassert-early.o $(OUTPUTDIR)/nvstatus.o $(OUTPUTDIR)/osapi-native.o $(OUTPUTDIR)/pci.o $(OUTPUTDIR)/mmio.o $(RM_THREAD_OBJS) $(PORT_OBJS) $(NEKO_SPDM_OBJS) $(NEKO_NV)/rm.mk
 	$(LD) -r --gc-sections -u neko_nv_port_start -u neko_nv_port_stop -u neko_nv_port_check \
@@ -72,6 +73,9 @@ $(OUTPUTDIR)/neko-runtime.o: $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDI
 		-u os_cond_acquire_rwlock_read -u os_cond_acquire_rwlock_write -u os_release_rwlock_read -u os_release_rwlock_write \
 		-u os_get_cpu_count -u os_get_cpu_number -u os_get_cpu_frequency -u os_is_efi_enabled \
 		-u os_memcpy_from_user -u os_memcpy_to_user -u neko_nv_user_copy_check \
+		-u neko_nv_process_snapshot -u neko_nv_process_kernel_check -u neko_nv_pid_token_get -u neko_nv_pid_token_value -u neko_nv_pid_token_put \
+		-u os_get_euid -u os_get_current_process_flags -u os_get_pid_info -u os_put_pid_info -u os_find_ns_pid -u os_is_init_ns \
+		-u os_is_administrator -u os_check_access \
 		-u neko_nv_mmio_check_abi -u os_map_kernel_space -u os_unmap_kernel_space \
 		-u neko_nv_adapter_create -u neko_nv_adapter_destroy -u neko_nv_adapter_state_check -u neko_nv_adapter_conversion_check \
 		-u neko_nv_dma_report_ga106 -u neko_nv_dma_attach_pending -u neko_nv_dma_detach_pending -u neko_nv_dma_pending_request -u nv_set_dma_address_size \
