@@ -238,6 +238,9 @@ COMPILED_REPLACEMENTS = {
                        ("threadStateGlobalAlloc", "threadStateGlobalFree", "neko_nv_thread_native_idle")),
     "os_stubs.o": ("os-stubs-native.o", "os_stubs.c",
                    ("osInitGetAcpiTable", "osGetAcpiTable")),
+    "locks.o": ("gpu-lock-native.o", "locks.c",
+                ("rmGpuLockInfoInit", "rmGpuLockInfoDestroy", "neko_nv_gpu_lock_native_idle",
+                 "neko_nv_gpu_lock_native_empty_ready")),
 }
 
 # Exact verified input and generated source provenance for the native
@@ -286,6 +289,38 @@ def native_init_provenance(manifest, source_dir, raw_by_name):
         result[obj] = row
     return result
 
+
+
+# Independent exact source/manifest for the genuine global lock-registry
+# lifecycle derivative. The existing startup manifest keeps its own scope.
+GPU_LOCK_SOURCE = "src/kernel/core/locks.c"
+GPU_LOCK_SHA = "5fe7602495678926921119c3c69a03b4febc243fc53e7e52000bc661a3a5ee62"
+
+
+def gpu_lock_provenance(manifest, source_dir, raw_by_name):
+    obj = raw_by_name.get("gpu-lock-native.o")
+    helper = raw_by_name.get("gpu_lock_boot.o")
+    if not obj and not helper:
+        if manifest:
+            raise RuntimeError("GPU-lock manifest without actual derivative providers")
+        return {}
+    if not obj or not helper or not manifest:
+        raise RuntimeError("actual GPU-lock derivative, helper and independent provenance required")
+    data = json.loads(manifest.read_text())
+    rows = data.get("units", [])
+    if data.get("vendor_version") != "620.73.04" or data.get("generator_sha256") != hashlib.sha256(
+            (source_dir / "gpu_lock_patch.py").read_bytes()).hexdigest() or len(rows) != 1:
+        raise RuntimeError("unverified GPU-lock derivative generator provenance")
+    row = rows[0]
+    if (manifest.resolve().parent.parent != obj.resolve().parent or helper.resolve().parent != obj.resolve().parent or
+            row.get("generated") != "locks.c" or row.get("original") != GPU_LOCK_SOURCE or
+            row.get("original_sha256") != GPU_LOCK_SHA or row.get("generated_sha256") != hashlib.sha256(
+                (manifest.parent / "locks.c").read_bytes()).hexdigest() or not row.get("changes") or
+            not source_identity(helper, "gpu_lock_boot.c") or
+            not all(nm(helper).get(n) == "T" for n in ("neko_nv_gpu_lock_boot_check", "neko_nv_gpu_lock_boot_clean",
+                                                       "neko_nv_gpu_lock_alloc_fault"))):
+        raise RuntimeError("unverified exact native global GPU-lock fixture/derivative")
+    return {obj.name: row}
 
 
 def source_identity(path, filename):
@@ -425,10 +460,17 @@ def annotate_raw_link(raw_link, kernel):
         name for name in missing if name.startswith(("__x86_indirect_thunk_", "__x86_return_thunk")))
 
 
-def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=None):
+def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=None, gpu_lock_manifest=None):
     raw_by_name = {p.name: p for p in raw}
     raw_names = set(raw_by_name)
     provenance = native_init_provenance(native_init_manifest, source_dir, raw_by_name)
+    provenance.update(gpu_lock_provenance(gpu_lock_manifest, source_dir, raw_by_name))
+    if "gpu-lock-native.o" in raw_names:
+        originals = [p for p in vendor_units if p.name == "locks.o"]
+        if (len(originals) != 1 or not source_identity(originals[0], "locks.c") or
+                not all(nm(originals[0]).get(n) == "T" for n in ("rmGpuLockInfoInit", "rmGpuLockInfoDestroy")) or
+                "neko_nv_gpu_lock_native_idle" in nm(originals[0])):
+            raise RuntimeError("expected exactly one actual original pinned locks.c native compilation unit")
     selected, replacements = [], []
     release_only = []
     # Full native closure uses the ordinary upstream assertion implementation
@@ -570,6 +612,7 @@ def main():
     ap.add_argument("--vendor-manifest", type=Path)
     ap.add_argument("--source-dir", type=Path)
     ap.add_argument("--native-init-manifest", type=Path)
+    ap.add_argument("--gpu-lock-manifest", type=Path)
     ap.add_argument("providers", type=Path, nargs="*")
     a = ap.parse_args()
     if a.self_test:
@@ -677,6 +720,18 @@ def main():
              "_ZN4neko8user_pin7releaseEPKvRNS0_5LeaseEPNS0_11ReleaseInfoE")},
         "exact_vendor_cpu_pin_provider_raw_only": ("user_pages_os.o" in {p.name for p in raw_only}),
         "limitation": "actual native private realized user-page ownership and retained CPU-only backing lease; signed no-GPU integration diagnostic uses private aliases, exact vendor pin/unpin raw only, no NVIDIA RM registration/import authorization, DMA mapping, foreign process or arbitrary physical address"})
+    if any(p.name == "gpu-lock-native.o" for p in a.raw_provider):
+        lock_roots = {"rmGpuLockInfoInit", "rmGpuLockInfoDestroy", "neko_nv_gpu_lock_boot_check",
+                      "neko_nv_gpu_lock_boot_clean", "neko_nv_gpu_lock_native_idle",
+                      "neko_nv_gpu_lock_native_empty_ready", "neko_nv_early_assertions_clear"}
+        retained = sorted(lock_roots & set(prelink) & set(final))
+        if set(retained) != lock_roots:
+            raise RuntimeError("actual signed private global GPU-lock registry lifecycle incomplete")
+        report["native_foundations"].append({
+            "facility": "pinned-global-GPU-lock-registry-lifetime",
+            "retained_private_lifecycle_symbols": retained,
+            "raw_replacement_source": GPU_LOCK_SOURCE,
+            "limitation": "actual version-pinned global constructor/destructor and failure ownership, private no-OBJSYS fixture only; no real GPU lock acquire, driver/device ownership or successful full RM startup claimed; raw audit selects the single authentic derivative, not both vendor units"})
     report.update(schema_version=1, roots=list(ROOTS),
                   vendor_artifact=a.vendor.name, module_provider_artifacts=[p.name for p in providers],
                   raw_pre_gc_provider_artifacts=[p.name for p in a.raw_provider],
@@ -695,7 +750,7 @@ def main():
         if not vendor_units or any(not p.is_file() for p in vendor_units):
             raise RuntimeError("native upstream object manifest missing or incomplete")
         raw_inputs, replacements, raw_aliases, release_only = select_raw(
-            vendor_units, a.raw_provider + raw_only, providers, a.source_dir, a.native_init_manifest)
+            vendor_units, a.raw_provider + raw_only, providers, a.source_dir, a.native_init_manifest, a.gpu_lock_manifest)
         report["raw_combined_link"] = link_attempt(a.ld, a.out, raw_inputs, "raw-combined")
         report["raw_combined_link"]["vendor_unit_count"] = len(vendor_units)
         report["raw_combined_link"]["input_object_count"] = len(raw_inputs)

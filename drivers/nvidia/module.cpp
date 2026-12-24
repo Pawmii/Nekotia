@@ -43,6 +43,7 @@
 #include "rm_file_private.h"
 #include "rm_timer_os.h"
 #include "tdisp_platform.h"
+#include "gpu_lock_boot.h"
 
 using namespace neko;
 
@@ -203,6 +204,19 @@ bool check_base_resource_handoff() {
              neko_nv_log_vendor_absent() && neko_nv_control_events_absent();
     }
     if (ok) {
+        // Actual global GPU-lock registry constructor/destructor, private
+        // root-only fixture. The two expected allocation failures must leave
+        // tracked native ownership cold; no GPU lock or OBJSYS is acquired.
+        ok = neko_nv_gpu_lock_boot_check();
+        // The loader releases the module pages on a negative driver_load.
+        // An objectively unclean owner/baseline cannot be retired that way.
+        // Expected failures with proven cold ownership take normal rollback.
+        if (!neko_nv_gpu_lock_boot_clean())
+            panic("nvidia: global GPU-lock registry ownership unverified; refuse module retirement");
+        ok &= neko_nv_port_base_check() && neko_nv_caps_root_check() && neko_nv_log_sink_check() &&
+              neko_nv_log_vendor_absent() && neko_nv_control_events_absent();
+    }
+    if (ok) {
         // Actual NvLog/TLS reference and DBG lock, before any global
         // thread-state database. Check actual nested reference and lock
         // identity, and distinct native sink + root ownership.
@@ -225,6 +239,8 @@ bool check_base_resource_handoff() {
              !neko_nv_thread_state_check() && neko_nv_caps_root_check();
     }
     // Roll back the unpublished root-only profile to actual cold state.
+    if (!neko_nv_gpu_lock_boot_clean())
+        panic("nvidia: global GPU-lock registry owner still live before base rollback");
     if (vendor && !neko_nv_log_vendor_stop()) return false;
     if (root && !neko_nv_caps_root_stop()) return false;
     if (sink && !neko_nv_log_sink_stop()) return false;
