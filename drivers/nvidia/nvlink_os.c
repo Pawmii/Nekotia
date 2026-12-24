@@ -12,7 +12,7 @@
 #include "port.h"
 #include "nvlink_os_bridge.h"
 
-void rcdbRmAssert(NvU32 line, NvU64 ip);
+void neko_nv_early_rcdb_assert(uint32_t line, uint64_t ip);
 
 void *nvlink_malloc(NvLength size)
 {
@@ -43,7 +43,7 @@ void nvlink_assert(int condition)
     // and record the failure in the early RM assertion latch. This callback
     // has no source line parameter; do not misreport the caller's line.
     neko_nv_log("[nvidia] NVLink assertion failed\n");
-    rcdbRmAssert(0, (NvU64)(uintptr_t)__builtin_return_address(0));
+    neko_nv_early_rcdb_assert(0, 0);
 }
 
 static __attribute__((noreturn)) void lock_violation(const char *message)
