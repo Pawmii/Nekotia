@@ -2,7 +2,7 @@
 # Build the isolated open-source SDK, never executing any package code or test binary.
 set -euo pipefail
 mode=${1:-offline}
-case "$mode" in offline|--fetch) ;; *) echo "usage: bash tests/drivers/nvidia/vkprobe-oss.sh [--fetch]" >&2; exit 2;; esac
+case "$mode" in offline|--fetch|--guest-overlay) ;; *) echo "usage: bash tests/drivers/nvidia/vkprobe-oss.sh [--fetch|--guest-overlay]" >&2; exit 2;; esac
 cd "$(dirname "$0")/../../.."
 base="$PWD/build/vkprobe-oss"; cache="$base/download"; lock=tests/drivers/nvidia/vkprobe-oss.lock
 umask 077
@@ -41,7 +41,7 @@ mkdir -p "$work/headers" "$sdk/include" "$sdk/crt" "$sdk/licenses" "$lib"
 bsdtar -xzf "$cache/Khronos.tar.gz" -C "$work/headers" --strip-components=1
 while read -r name version sha path; do
     [[ $name == \#* || -z $name ]] && continue
-    mkdir "$pkg/$name" -p
+    mkdir -p "$pkg/$name"
     member=$(bsdtar -tf "$cache/$name.deb" | grep -E '^data\.tar\.[a-z0-9]+$')
     bsdtar -xOf "$cache/$name.deb" "$member" | bsdtar -xf - -C "$pkg/$name"
     cp "$pkg/$name/usr/share/doc/$name/copyright" "$sdk/licenses/$name.copyright"
@@ -59,3 +59,18 @@ llvm-nm --dynamic --undefined-only "$work/out/vkprobe" > "$work/vkprobe.imports"
 grep -E 'Requesting program interpreter|NEEDED' "$work/vkprobe.readelf"
 grep -E 'vkEnumeratePhysicalDevices|vkCreateDevice|vkCmdCopyImageToBuffer|vkWaitForFences' "$work/vkprobe.imports"
 echo "ELF built, NOT executed. Reproducible fixture directory: $work"
+if [[ $mode == --guest-overlay ]]; then
+    # Only the four pinned OSS ELF objects, the locally-built probe, a test marker and license texts.
+    # Use Debian's default loader search directory as well as the ELF interpreter's exact path.
+    stage="$work/guest"
+    dirs="$stage/lib/x86_64-linux-gnu"
+    mkdir -p "$stage/bin" "$stage/etc" "$stage/lib64" "$dirs" "$stage/usr/share/licenses/vkprobe"
+    cp "$lib/ld-linux-x86-64.so.2" "$stage/lib64/"
+    cp "$lib"/{libc.so.6,libm.so.6,libvulkan.so.1} "$dirs/"
+    cp "$work/out/vkprobe" "$stage/bin/vkprobe"
+    cp -R "$sdk/licenses/." "$stage/usr/share/licenses/vkprobe/"
+    printf 'OSS glibc/Vulkan loader only; no ICD\n' > "$stage/etc/vkprobe-loader-test"
+    tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf "$work/guest.tar" -C "$stage" .
+    mv -fT "$work/guest.tar" "$base/guest-overlay.tar"
+    echo "private integration overlay: $base/guest-overlay.tar"
+fi

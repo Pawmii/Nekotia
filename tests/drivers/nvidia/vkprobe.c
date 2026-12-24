@@ -143,7 +143,9 @@ cleanup:
     return ok;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int loader_only = argc == 2 && !strcmp(argv[1], "--loader-only");
+    if (argc != 1 && !loader_only) { fputs("usage: vkprobe [--loader-only]\n", stderr); return 2; }
     setvbuf(stdout, NULL, _IONBF, 0);
     puts("vkprobe: reached main");
     int ok = 0;
@@ -153,13 +155,27 @@ int main(void) {
         (PFN_vkEnumerateInstanceVersion)vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion");
     uint32_t version = VK_API_VERSION_1_0;
     if (get_version) VK_OK(get_version(&version));
+    printf("vkprobe: loader API %u.%u.%u\n", VK_VERSION_MAJOR(version), VK_VERSION_MINOR(version),
+           VK_VERSION_PATCH(version));
     if (version < VK_API_VERSION_1_2) { fprintf(stderr, "vkprobe: loader below Vulkan 1.2 (%#x)\n",version); goto cleanup; }
     VkApplicationInfo app = {.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName="Nekotia vkprobe",
         .apiVersion=VK_API_VERSION_1_2};
     VkInstanceCreateInfo ci = {.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo=&app};
-    VK_OK(vkCreateInstance(&ci,NULL,&inst));
+    VkResult created = vkCreateInstance(&ci,NULL,&inst);
+    if (loader_only && created == VK_ERROR_INCOMPATIBLE_DRIVER) {
+        puts("vkprobe: OSS loader-only passed: no ICD (vkCreateInstance=-9)");
+        return 0;
+    }
+    if (created != VK_SUCCESS) {
+        fprintf(stderr, "vkprobe: vkCreateInstance: VkResult %d\n", (int)created); goto cleanup;
+    }
     uint32_t count = 0;
     VK_OK(vkEnumeratePhysicalDevices(inst,&count,NULL));
+    if (loader_only) {
+        if (!count) { ok = 1; puts("vkprobe: OSS loader-only passed: physical device count 0"); }
+        else fprintf(stderr, "vkprobe: expected no device on OSS-only image, found %u\n", count);
+        goto cleanup;
+    }
     printf("vkprobe: %u physical device(s)\n",count);
     if (!count || count > 256) { fputs("vkprobe: no device or invalid inventory\n",stderr); goto cleanup; }
     devices = calloc(count,sizeof(*devices));

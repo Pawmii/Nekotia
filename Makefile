@@ -259,6 +259,26 @@ nvidia-private-overlay:
 $(BUILD)/initrd.tar: nvidia-private-overlay
 endif
 
+# Real, unmodified open glibc/loader; no vendor ICD. Independent of all regular ISO targets.
+.PHONY: test-vulkan-loader
+test-vulkan-loader:
+	$(MAKE) BUILD=build/vulkan-oss-loader NVIDIA=0 NV_LOADER_SMOKE=1 test
+	@for mode in bios uefi; do log=build/vulkan-oss-loader/test-$$mode.log; \
+	    grep -aFq 'vkprobe: OSS loader-only passed:' "$$log" && grep -aFq '[vkloader] guest exit 0' "$$log" || exit 1; done
+
+ifeq ($(NV_LOADER_SMOKE),1)
+ifneq ($(NVIDIA):$(BUILD),0:build/vulkan-oss-loader)
+$(error NV_LOADER_SMOKE requires the isolated test-vulkan-loader build)
+endif
+ifeq ($(strip $(OVMF)),)
+$(error test-vulkan-loader requires OVMF and both BIOS/UEFI results)
+endif
+.PHONY: vulkan-oss-overlay
+vulkan-oss-overlay:
+	bash tests/drivers/nvidia/vkprobe-oss.sh --guest-overlay
+$(BUILD)/initrd.tar: vulkan-oss-overlay
+endif
+
 initrd: $(BUILD)/initrd.tar
 
 $(BUILD)/initrd.tar: $(DRIVER_FILES) $(DRIVER_LICENSES) $(NV_FIRMWARE) $(USER_BINS) $(LINUX_BINS) $(LINUX_LIBS) $(PORT_BINS) $(PORT_CERTS) $(INITRD_FILES) $(FONT)
@@ -278,6 +298,7 @@ $(BUILD)/initrd.tar: $(DRIVER_FILES) $(DRIVER_LICENSES) $(NV_FIRMWARE) $(USER_BI
 	$(if $(PORT_NETSURF_RES),mkdir -p $(BUILD)/initrd_root/usr/share && cp -r $(PORT_NETSURF_RES) $(BUILD)/initrd_root/usr/share/netsurf)
 	tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf $@ -C $(BUILD)/initrd_root .
 	$(if $(filter 1,$(NV_PRIVATE_STACK)),tar --concatenate --file=$@ build/nvidia-userspace-overlay.tar)
+	$(if $(filter 1,$(NV_LOADER_SMOKE)),tar --concatenate --file=$@ build/vkprobe-oss/guest-overlay.tar)
 	@echo "initrd: $@ ($$(du -h $@ | cut -f1), $$(tar -tf $@ | wc -l) entries)"
 
 $(BUILD)/limine.conf: boot/limine.conf

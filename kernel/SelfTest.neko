@@ -92,6 +92,12 @@ public static unsafe class SelfTest
         Networking();
         UserMode();
         Nvidia();
+        if (Kernel.IntegrationTests && !Kernel.Info->Hosted && Vfs.Exists("/etc/vkprobe-loader-test"))
+        {
+            long status = RunAndWait("vkprobe", "--loader-only");
+            Terminal.WriteLine($"[vkloader] guest exit {status}");
+            Check(status == 0, "Vulkan: real glibc/loader reached no-ICD result (not GPU support)");
+        }
         return _failed;
     }
 
