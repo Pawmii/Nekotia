@@ -812,7 +812,16 @@ TEST_DISK_FLAGS = -drive file=$(TEST_DISK),if=none,id=disk0,format=raw -device v
                   -device usb-mouse,bus=xhci.0,port=2.1 \
                   -drive file=$(TEST_USB),if=none,id=stick0,format=raw -device usb-storage,bus=xhci.0,port=2.2,drive=stick0
 
-test: $(BUILD)/nekotia-test.iso
+# The private host backend exercises the same bounded UART transmit loop.
+.PHONY: test-serial-tx
+test-serial-tx: $(BUILD)/host/serial-tx-test
+	@"$<"
+
+$(BUILD)/host/serial-tx-test: tests/drivers/serial_tx_test.cpp runtime/src/arch/x86_64/serial_tx_internal.hpp runtime/include/neko/serial.hpp runtime/include/neko/types.hpp
+	@mkdir -p "$(@D)"
+	$(CXX) -std=c++20 -O2 -DNEKO_HOSTED=1 -Iruntime/include -Wall -Wextra -Werror "$<" -o "$@"
+
+test: $(BUILD)/nekotia-test.iso test-serial-tx
 	@rm -f $(TEST_DISK) $(TEST_FAT); truncate -s 8M $(TEST_DISK); truncate -s 64M $(TEST_FAT); rm -f $(TEST_SATA) $(TEST_NVME); truncate -s 8M $(TEST_SATA); truncate -s 8M $(TEST_NVME); rm -f $(TEST_USB); truncate -s 8M $(TEST_USB); scripts/make-ext-images.sh $(BUILD) >/dev/null
 	@echo "== QEMU (BIOS)"; timeout $(TEST_TIMEOUT) $(QEMU) $(TEST_FLAGS) $(TEST_NV_BAR_FIXTURE) $(TEST_DEADLINE_FLAGS) $(TEST_MMIO_FLAGS) $(TEST_DISK_FLAGS) -cdrom $< > $(BUILD)/test-bios.log 2>&1; \
 	  status=$$?; sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' $(BUILD)/test-bios.log | grep -aE '^(  (ok|FAIL)|selftest)'; \
@@ -820,6 +829,8 @@ test: $(BUILD)/nekotia-test.iso
 	@if [ -n "$(OVMF)" ]; then echo "== QEMU (UEFI)"; timeout $(TEST_TIMEOUT) $(QEMU) $(TEST_FLAGS) $(TEST_NV_BAR_FIXTURE) $(TEST_DEADLINE_FLAGS) $(TEST_MMIO_FLAGS) $(TEST_DISK_FLAGS) -bios $(OVMF) -cdrom $< > $(BUILD)/test-uefi.log 2>&1; \
 	  status=$$?; sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' $(BUILD)/test-uefi.log | grep -aE '^selftest'; \
 	  if [ $$status -ne 1 ]; then echo "test (UEFI): FAILED (status $$status, log: $(BUILD)/test-uefi.log)"; exit 1; fi; fi
+	@set -eu; for mode in bios $(if $(OVMF),uefi); do log="$(BUILD)/test-$$mode.log"; \
+	  awk '{sub(/\r$$/, ""); if ($$0 == "[serial] native UART TX probe") { probes++; first=NR; } if ($$0 == "[serial] local TX drain verified (not receiver)") { drains++; second=NR; }} END {exit !(probes == 1 && drains == 1 && first < second)}' "$$log" || { echo "test ($$mode): FAILED (missing, duplicate or unordered UART TX/drain evidence, log: $$log)"; exit 1; }; done
 	@echo "== FAT32 image written by the kernel (scripts/fatcheck.py)"; python3 -I scripts/fatcheck.py $(TEST_FAT) | tail -4 && \
 	  test "$$(python3 -I scripts/fatcheck.py $(TEST_FAT) --cat 'Kept by selftest/Привет, мир.txt')" = persisted
 	@echo "test: all passed (BIOS$(if $(OVMF), + UEFI), FAT32 image checked)"
