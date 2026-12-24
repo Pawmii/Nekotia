@@ -37,6 +37,9 @@ public static unsafe class App
     static int _screenWidth, _screenHeight;
     static uint _nextId = 1;
     static Font _font;
+    static SmoothFont _small, _ui, _large;
+    static byte* _drop;          // the text of the last Drop
+    static byte* _serverName;
     static Message* _pending;    // messages that arrived while Present waited for a Release
     static int _pendingHead, _pendingCount;
 
@@ -59,6 +62,50 @@ public static unsafe class App
         }
     }
 
+    /// <summary>Smooth text for labels (Rubik 14), small print (12) and headings (22), loaded when first asked for.</summary>
+    public static SmoothFont* UiFont
+    {
+        get
+        {
+            fixed (SmoothFont* f = &_ui) {
+                return Loaded(f, "/usr/share/fonts/rubik-14.nkf");
+            }
+        }
+    }
+
+    public static SmoothFont* SmallFont
+    {
+        get
+        {
+            fixed (SmoothFont* f = &_small) {
+                return Loaded(f, "/usr/share/fonts/rubik-12.nkf");
+            }
+        }
+    }
+
+    public static SmoothFont* LargeFont
+    {
+        get
+        {
+            fixed (SmoothFont* f = &_large) {
+                return Loaded(f, "/usr/share/fonts/rubik-22.nkf");
+            }
+        }
+    }
+
+    static SmoothFont* Loaded(SmoothFont* f, string path)
+    {
+        if (!f->Loaded)
+            SmoothFont.Load(path, out *f);
+        return f;
+    }
+
+    /// <summary>The text that came with the last Protocol.Drop.</summary>
+    public static byte* DropText => _drop;
+
+    /// <summary>The name of the running desktop.</summary>
+    public static byte* ServerName => _serverName;
+
     /// <summary>Connects to the display server: 0, or a negative error (ErrNotFound: no desktop is running).</summary>
     public static long Connect()
     {
@@ -67,6 +114,8 @@ public static unsafe class App
             return fd;
         _fd = (int)fd;
         _pending = Memory.NewArray<Message>(PendingMax);
+        _drop = Memory.NewArray<byte>(Protocol.MaxDrag);
+        _serverName = Memory.NewArray<byte>(64);
         Message m = default;
         m.Type = Protocol.Hello;
         m.Value = Protocol.Version;
@@ -83,6 +132,7 @@ public static unsafe class App
         }
         _screenWidth = m.Width;
         _screenHeight = m.Height;
+        Memory.Copy(_serverName, m.Text, 63);
         Font.Load(Font.DefaultPath, out _font);
         return 0;
     }
@@ -99,12 +149,30 @@ public static unsafe class App
         return Process.ErrBusy;
     }
 
-    /// <summary>One message from the channel (waits); files that come along are not expected and closed.</summary>
+    /// The file that came with a message: a Drop's text is read, anything else is not expected; closed in any case.
+    static void TakeFile(Message* m, int fd)
+    {
+        if (m->Type == Protocol.Drop) {
+            long want = m->Width < Protocol.MaxDrag - 1 ? m->Width : Protocol.MaxDrag - 1;
+            long n = 0;
+            if (fd >= 0 && want > 0) {
+                File.Seek(fd, 0, File.SeekSet);
+                n = File.ReadBytes(fd, _drop, (ulong)want);
+            }
+            _drop[n < 0 ? 0 : n] = 0;
+        }
+        if (fd >= 0)
+            File.Close(fd);
+    }
+
+    /// <summary>One message from the channel (waits).</summary>
     static long Receive(Message* m)
     {
         int fdOut = -1;
         long n = Channel.Receive(_fd, m, (ulong)sizeof(Message), &fdOut);
-        if (fdOut >= 0)
+        if (n > 0)
+            TakeFile(m, fdOut);
+        else if (fdOut >= 0)
             File.Close(fdOut);
         return n;
     }
@@ -304,8 +372,7 @@ public static unsafe class App
             if (n <= 0)
                 return 0;
             if (got.Type != Protocol.ClipboardData) {
-                if (fdOut >= 0)
-                    File.Close(fdOut);
+                TakeFile(&got, fdOut);
                 if (got.Type != Protocol.Release)
                     Keep(&got);
                 continue;
@@ -322,6 +389,47 @@ public static unsafe class App
             buffer[length] = 0;
             return length;
         }
+    }
+
+    /// Sends `m` with `length` bytes of text in shared memory.
+    static long SendText(Message* m, byte* text, long length)
+    {
+        long shm = -1;
+        if (length > 0) {
+            shm = SharedMemory.Create((ulong)length);
+            if (shm < 0)
+                return shm;
+            File.WriteBytes((int)shm, text, (ulong)length);
+        }
+        m->Width = (int)length;
+        long r = Send(m, (int)shm);
+        if (shm >= 0)
+            File.Close((int)shm);
+        return r < 0 ? r : 0;
+    }
+
+    /// <summary>Shows a notification on the desktop (Protocol.MaxNote bytes of text at most).</summary>
+    public static long Notify(byte* title, byte* text)
+    {
+        if (_fd < 0)
+            return Process.ErrBadFd;
+        Message m = default;
+        m.Type = Protocol.Notify;
+        m.SetText(title);
+        return SendText(&m, text, text == null ? 0 : (long)Str.Length(text));
+    }
+
+    /// <summary>
+    /// Lets the user carry <paramref name="text"/> (as a rule a file's path) to another window; call it while a
+    /// button is held in <paramref name="w"/>. The window it is dropped on gets Protocol.Drop.
+    /// </summary>
+    public static void StartDrag(ref Window w, byte* label, byte* text)
+    {
+        Message m = default;
+        m.Type = Protocol.DragStart;
+        m.Window = w.Id;
+        m.SetText(label);
+        SendText(&m, text, (long)Str.Length(text));
     }
 
     public static void SetTitle(ref Window w, byte* title)

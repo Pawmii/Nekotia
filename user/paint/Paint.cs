@@ -12,7 +12,7 @@ public static unsafe class Program
     const uint Paper = 0xFBF8F3;
 
     static Window* _win;
-    static Font* _font;
+    static SmoothFont* _font;
     static Canvas _picture;
     static uint _color = 0x2A2438;
     static int _size = 5;     // brush width; -1 = eraser
@@ -26,7 +26,7 @@ public static unsafe class Program
             Console.WriteLine("paint: no desktop is running (start one with `nekowm`)");
             return 1;
         }
-        _font = App.SystemFont;
+        _font = App.UiFont;
         _picture = Canvas.Create(1600, 1000);
         if (_picture.Pixels == null)
             return 1;

@@ -8,7 +8,7 @@ namespace AboutApp;
 public static unsafe class Program
 {
     static Window* _win;
-    static Font* _font;
+    static SmoothFont* _font;
     static bool _hover;
 
     public static int Main()
@@ -17,7 +17,7 @@ public static unsafe class Program
             Console.WriteLine("about: no desktop is running (start one with `nekowm`)");
             return 1;
         }
-        _font = App.SystemFont;
+        _font = App.UiFont;
         _win = Memory.New<Window>();
         if (App.CreateWindow("About Nekotia", 480, 360, Protocol.FlagFixedSize | Protocol.FlagCentered, out *_win) < 0)
             return 1;
@@ -85,7 +85,7 @@ public static unsafe class Program
         c->LineAA(cx + s * 0.9, cy + 8, cx + s * 0.45, cy + 12, 1.2, 0x8A3E6A);
 
         int x = 176;
-        _font->Draw(c, x, 54, "Nekotia", Theme.Text, 3);
+        App.LargeFont->Draw(c, x + 1, 84, "Nekotia", Theme.Text);
         byte* line = stackalloc byte[160];
         FirstLine("/proc/version", line, 160);
         // "Nekotia 0.4.0 — …": show the version part
@@ -102,16 +102,19 @@ public static unsafe class Program
         Text t = new Text(buf, 96);
         t.Write("version ");
         t.Write(version);
-        _font->Draw(c, x + 2, 110, buf, Theme.Accent);
-        _font->Draw(c, x + 2, 132, "a kernel in C#, translated to C++", Theme.TextMuted);
+        _font->Draw(c, x + 2, 110 + 8, buf, Theme.Accent);
+        _font->Draw(c, x + 2, 132 + 8, "a kernel in C#, translated to C++", Theme.TextMuted);
 
         int y = 186;
         Row(c, y, "Processor", "/proc/cpuinfo", "model name:");
         Row(c, y + 24, "Processors", "/proc/cpuinfo", "processors:");
         Row(c, y + 48, "Memory", "/proc/meminfo", "MemTotal:");
         Row(c, y + 72, "Display", "/proc/display", "fb0 ");
-        _font->Draw(c, 24, y + 96, "Desktop", Theme.TextMuted);
-        _font->Draw(c, 130, y + 96, "nekowm · CPU compositor", Theme.Text);
+        _font->Draw(c, 24, y + 96 + 8, "Desktop", Theme.TextMuted);
+        t = new Text(buf, 96);
+        t.Write(App.ServerName);
+        t.Write(" · CPU compositor");
+        _font->Draw(c, 130, y + 96 + 8, buf, Theme.Text);
 
         Theme.Button(c, _font, OkButton(), "OK", _hover ? 1 : 3);
         App.Present(ref *_win);
@@ -120,7 +123,7 @@ public static unsafe class Program
     /// "label   value" where value is what follows `key` on its line of `path`.
     static void Row(Canvas* c, int y, string label, string path, string key)
     {
-        _font->Draw(c, 24, y, label, Theme.TextMuted);
+        _font->Draw(c, 24, y + 8, label, Theme.TextMuted);
         byte* text = stackalloc byte[1024];
         text[0] = 0;
         long fd = File.Open(path, File.Read);
@@ -148,12 +151,12 @@ public static unsafe class Program
                     v++;
                 byte saved = *eol;
                 *eol = 0;
-                _font->DrawClipped(c, 130, y, v, Theme.Text, _win->Width - 150);
+                _font->Draw(c, 130, y + 8, v, Theme.Text, 255, _win->Width - 150);
                 *eol = saved;
                 return;
             }
             p = *eol == 0 ? eol : eol + 1;
         }
-        _font->Draw(c, 130, y, "—", Theme.Text);
+        _font->Draw(c, 130, y + 8, "—", Theme.Text);
     }
 }

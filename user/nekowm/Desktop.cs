@@ -105,6 +105,7 @@ public static unsafe class Desktop
             Console.WriteLine(Process.ErrorText(r));
             return 1;
         }
+        WindowServer.Name = "nekowm";
         if (!WindowServer.Start(Width, Height)) {
             _input.Close();
             Output->Close();

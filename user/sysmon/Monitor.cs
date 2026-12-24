@@ -18,7 +18,7 @@ public static unsafe class Program
     const int RowHeight = 20;
 
     static Window* _win;
-    static Font* _font;
+    static SmoothFont* _font;
     static Samples _history;
     static int _samples;
     static ulong _lastUptime, _lastIdle;
@@ -34,7 +34,7 @@ public static unsafe class Program
             Console.WriteLine("sysmon: no desktop is running (start one with `nekowm`)");
             return 1;
         }
-        _font = App.SystemFont;
+        _font = App.UiFont;
         _win = Memory.New<Window>();
         if (App.CreateWindow("System Monitor", 520, 470, 0, out *_win) < 0)
             return 1;
@@ -187,7 +187,7 @@ public static unsafe class Program
             y += 18;
             t = new Text(line, 96);
             t.Write($"kernel heap {heap} KiB");
-            _font->Draw(c, Pad, y, line, Theme.TextMuted);
+            _font->Draw(c, Pad, y + 8, line, Theme.TextMuted);
             y += 26;
         }
 
@@ -200,10 +200,10 @@ public static unsafe class Program
         t.Write($"Processes  {count}");
         Theme.Heading(c, _font, Pad, y, w - 2 * Pad, line);
         y += 24;
-        _font->Draw(c, Pad + 6, y, "PID", Theme.TextMuted);
-        _font->Draw(c, Pad + 56, y, "NAME", Theme.TextMuted);
-        _font->Draw(c, w - Pad - 210, y, "THREADS", Theme.TextMuted);
-        _font->Draw(c, w - Pad - 120, y, "MEMORY", Theme.TextMuted);
+        _font->Draw(c, Pad + 6, y + 8, "PID", Theme.TextMuted);
+        _font->Draw(c, Pad + 56, y + 8, "NAME", Theme.TextMuted);
+        _font->Draw(c, w - Pad - 210, y + 8, "THREADS", Theme.TextMuted);
+        _font->Draw(c, w - Pad - 120, y + 8, "MEMORY", Theme.TextMuted);
         y += 20;
         _listTop = y;
         int row = 0;
@@ -214,17 +214,17 @@ public static unsafe class Program
                 c->FillRoundRect(r, 4, 0x3A2F5C);
             else if (row == _hoverRow)
                 c->FillRoundRect(r, 4, Theme.Surface);
-            int ty = y + (RowHeight - _font->Height) / 2;
+            int ty = y + (RowHeight - 16) / 2;
             t = new Text(line, 96);
             t.WriteDec((long)p.Pid);
-            _font->Draw(c, Pad + 6, ty, line, Theme.Text);
-            _font->DrawClipped(c, Pad + 56, ty, p.Name, p.State == 0 ? Theme.Text : Theme.TextMuted, w - Pad * 2 - 56 - 220);
+            _font->Draw(c, Pad + 6, ty + 8, line, Theme.Text);
+            _font->Draw(c, Pad + 56, ty + 8, p.Name, p.State == 0 ? Theme.Text : Theme.TextMuted, 255, w - Pad * 2 - 56 - 220);
             t = new Text(line, 96);
             t.WriteDec((long)p.Threads);
-            _font->Draw(c, w - Pad - 210, ty, line, Theme.TextMuted);
+            _font->Draw(c, w - Pad - 210, ty + 8, line, Theme.TextMuted);
             t = new Text(line, 96);
             t.Write($"{p.MemoryKib} KiB");
-            _font->Draw(c, w - Pad - 120, ty, line, Theme.TextMuted);
+            _font->Draw(c, w - Pad - 120, ty + 8, line, Theme.TextMuted);
             y += RowHeight;
             row++;
         }

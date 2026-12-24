@@ -2,6 +2,7 @@
 """Bakes a TrueType font into the .nkf files SmoothFont reads (sdk/Nekotia.Gui/SmoothFont.cs).
 
     scripts/bake-font.py Rubik.ttf initrd/usr/share/fonts/rubik 12 14 22      (needs Pillow)
+    scripts/bake-font.py --chars=0123456789: Rubik.ttf digits 84                       only these characters
 
 Only needed to change the font or its sizes: the baked files are in the repository.
 
@@ -19,7 +20,7 @@ CHARS = sorted(set(range(0x20, 0x7F)) | set(range(0xA0, 0x100)) | set(range(0x40
                | {ord(c) for c in "–—‘’“”„•…€№"})
 
 
-def bake(ttf, size, path):
+def bake(ttf, size, path, chars=CHARS):
     font = ImageFont.truetype(ttf, size)
     if hasattr(font, "get_variation_axes"):
         try:
@@ -29,8 +30,8 @@ def bake(ttf, size, path):
     ascent, descent = font.getmetrics()
     cap = -font.getbbox("H", anchor="ls")[1]
     records, bitmaps = [], b""
-    base = 12 + 20 * len(CHARS)
-    for cp in CHARS:
+    base = 12 + 20 * len(chars)
+    for cp in chars:
         ch = chr(cp)
         x0, y0, x1, y1 = font.getbbox(ch, anchor="ls")
         w, h = max(0, x1 - x0), max(0, y1 - y0)
@@ -48,13 +49,16 @@ def bake(ttf, size, path):
                                    round(advance * 64), 0))
         bitmaps += data
     with open(path, "wb") as f:
-        f.write(b"NKF1" + struct.pack("<HHHH", ascent + descent, ascent, cap, len(CHARS)))
+        f.write(b"NKF1" + struct.pack("<HHHH", ascent + descent, ascent, cap, len(chars)))
         f.write(b"".join(records) + bitmaps)
-    print(f"{path}: {len(CHARS)} glyphs, line {ascent + descent}, cap {cap}")
+    print(f"{path}: {len(chars)} glyphs, line {ascent + descent}, cap {cap}")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 4:
+    args, wanted = sys.argv[1:], CHARS
+    if args and args[0].startswith("--chars="):
+        wanted = sorted({ord(c) for c in args.pop(0)[len("--chars="):]})
+    if len(args) < 3 or not wanted:
         sys.exit(__doc__)
-    for px in sys.argv[3:]:
-        bake(sys.argv[1], int(px), f"{sys.argv[2]}-{px}.nkf")
+    for px in args[2:]:
+        bake(args[0], int(px), f"{args[1]}-{px}.nkf", wanted)

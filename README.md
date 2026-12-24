@@ -175,7 +175,7 @@ shell, сетевой стек, `/proc`, драйверы клавиатуры �
 | Каталог | Что там |
 |---|---|
 | `kernel/` | ядро на C#: shell, сетевой стек (`Net/`), `/proc`, драйвер клавиатуры, системные вызовы, самотесты |
-| `user/` | программы для ring 3: `sh`, `ls`, `cat`, `grep`, `wc`, `httpd`, `fetch`, `nc`, `primes`…; рабочий стол `nekowm` и его приложения `term`, `files`, `sysmon`, `clock`, `paint`, `about` |
+| `user/` | программы для ring 3: `sh`, `ls`, `cat`, `grep`, `wc`, `httpd`, `fetch`, `nc`, `primes`…; рабочий стол `nekowm` и его приложения `term`, `files`, `sysmon`, `clock`, `paint`, `about`; `notify` — уведомление из shell |
 | `sdk/` | C# API: `Nekotia.Sdk` для ядра, `Nekotia.User` для программ, `Nekotia.Gui` — рендер, шрифты, оконный протокол |
 | `runtime/` | C++: загрузка, память, планировщик, процессы, драйверы, VFS, FAT32, рантайм программ |
 | `tools/nekoc/` | транслятор C# → C++ |

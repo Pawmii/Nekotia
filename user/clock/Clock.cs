@@ -9,7 +9,7 @@ namespace ClockApp;
 public static unsafe class Program
 {
     static Window* _win;
-    static Font* _font;
+    static SmoothFont* _font;
 
     public static int Main()
     {
@@ -17,7 +17,7 @@ public static unsafe class Program
             Console.WriteLine("clock: no desktop is running (start one with `nekowm`)");
             return 1;
         }
-        _font = App.SystemFont;
+        _font = App.UiFont;
         _win = Memory.New<Window>();
         if (App.CreateWindow("Clock", 260, 300, 0, out *_win) < 0)
             return 1;
@@ -81,7 +81,7 @@ public static unsafe class Program
             Text t = new Text(digits, 4);
             t.WriteDec((long)n);
             int tw = _font->Measure(digits);
-            _font->Draw(c, (int)(cx + Maths.Sin(a) * tr) - tw / 2, (int)(cy - Maths.Cos(a) * tr) - _font->Height / 2, digits, Theme.TextMuted);
+            _font->Draw(c, (int)(cx + Maths.Sin(a) * tr) - tw / 2, (int)(cy - Maths.Cos(a) * tr + 0.5), digits, Theme.TextMuted);
         }
 
         DateTime d = Clock.ToDate(now);
@@ -96,7 +96,7 @@ public static unsafe class Program
         byte* line = stackalloc byte[64];
         Text tx = new Text(line, 64);
         tx.Write($"{d.Hour:D2}:{d.Minute:D2}:{d.Second:D2}");
-        _font->DrawCentered(c, new Rect(0, h - footer, w, 24), line, Theme.Text, 1);
+        _font->DrawCentered(c, new Rect(0, h - footer, w, 24), line, Theme.Text);
         tx = new Text(line, 64);
         if (d.Year > 1970) {
             tx.Write(Clock.DayName(d.WeekDay));
@@ -106,7 +106,7 @@ public static unsafe class Program
         } else {
             tx.Write("no real-time clock: uptime");
         }
-        _font->DrawCentered(c, new Rect(0, h - footer + 22, w, 22), line, Theme.TextMuted, 1);
+        _font->DrawCentered(c, new Rect(0, h - footer + 22, w, 22), line, Theme.TextMuted);
     }
 
     static void Hand(Canvas* c, double cx, double cy, double angle, double length, double width, uint color)

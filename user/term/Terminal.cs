@@ -166,6 +166,9 @@ public static unsafe class Program
             case Protocol.Pointer:
                 OnPointer(m);
                 break;
+            case Protocol.Drop:
+                OnDrop();
+                break;
         }
         return true;
     }
@@ -273,6 +276,16 @@ public static unsafe class Program
         while ((cp = Font.NextCodepoint(ref s)) != 0)
             OnKey(cp == '\r' ? 0u : cp, 0);
         Memory.Free(text);
+    }
+
+    /// Dropped text (a file's path) is typed at the cursor. It never sends the line: that is for Enter.
+    static void OnDrop()
+    {
+        byte* s = App.DropText;
+        uint cp;
+        while ((cp = Font.NextCodepoint(ref s)) != 0)
+            OnKey(cp < ' ' || cp == 127 ? ' ' : cp, 0);
+        OnKey(' ', 0);
     }
 
     static void OnKey(uint cp, uint mods)

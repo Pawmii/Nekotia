@@ -85,6 +85,8 @@ public unsafe struct SmoothFont
     /// <summary>Width of one line of text in pixels.</summary>
     public int Measure(byte* text)
     {
+        if (!Loaded)
+            return 0;
         int pen = 0;
         byte* s = text;
         uint cp;
@@ -116,6 +118,8 @@ public unsafe struct SmoothFont
     /// </summary>
     public int Draw(Canvas* c, int x, int middle, byte* text, uint color, uint alpha = 255, int maxWidth = 0)
     {
+        if (!Loaded)
+            return 0;
         int baseline = middle + (CapHeight + 1) / 2;
         bool cut = maxWidth > 0 && Measure(text) > maxWidth;
         SmoothGlyph* dots = Find(0x2026);
@@ -149,4 +153,7 @@ public unsafe struct SmoothFont
             w = box.W;
         Draw(c, box.X + (box.W - w) / 2, box.Y + box.H / 2, text, color, alpha, box.W);
     }
+
+    public void DrawCentered(Canvas* c, Rect box, string text, uint color, uint alpha = 255) =>
+        DrawCentered(c, box, Str.Bytes(text), color, alpha);
 }
