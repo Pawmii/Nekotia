@@ -23,6 +23,7 @@
 #include "screen_os.h"
 #include "platform_os.h"
 #include "cc_platform.h"
+#include "caps_os.h"
 
 using namespace neko;
 
@@ -45,7 +46,8 @@ Adapter adapters[pci::kMaxDevices];
 uint32_t count, verified_firmware;
 
 bool stop_prerequisites() {
-    bool ok = neko_nv_hal_stop();
+    bool ok = neko_nv_caps_stop();
+    ok &= neko_nv_hal_stop();
     ok &= neko_nv_log_stop();
     ok &= neko_nv_registry_stop();
     neko_nv_thread_state_stop();
@@ -73,12 +75,21 @@ bool start_prerequisites() {
         return false;
     }
     term::write("[nvidia] upstream private NVOC GA106 HAL identification catalog allocated (no registered engine HAL)\n");
+    if (!neko_nv_caps_start()) {
+        term::write("[nvidia] system capability metadata registration unavailable; RM startup remains blocked\n");
+        neko_nv_hal_stop();
+        neko_nv_log_stop();
+        neko_nv_registry_stop();
+        neko_nv_thread_state_stop();
+        return false;
+    }
+    term::write("[nvidia] upstream RM system read-only capability metadata registered; no capability FD or native credential grant\n");
     return true;
 }
 
 bool check_prerequisites() {
     if (!neko_nv_thread_state_check() || !neko_nv_registry_check() || !neko_nv_log_check() || !neko_nv_hal_check() ||
-        !neko_nv_nvlink_check() || !neko_nv_process_kernel_check())
+        !neko_nv_nvlink_check() || !neko_nv_process_kernel_check() || !neko_nv_caps_check())
         return false;
     term::write("[nvidia] upstream NVLink empty init/unload passed (no fabric enabled)\n");
     return true;
@@ -143,12 +154,12 @@ int64_t driver_load() {
     term::write("[nvidia] NVPort and RM control event lock initialized\n");
     if (!start_prerequisites()) {
         neko_nv_port_stop();
-        return proc::kErrNoMemory;
+        return proc::kErrIo;
     }
     // Test the pinned upstream lifecycles before publication only. Registry,
     // thread-state and NvLog must be independently destroyed and recreated.
     if (sysinfo::integration_test_requested()) {
-        bool checked = check_prerequisites();
+        bool checked = vfs::owned_namespace_check() && check_prerequisites();
         bool stopped = stop_prerequisites();
         if (!checked || !stopped || !start_prerequisites()) {
             neko_nv_port_stop();
@@ -160,6 +171,7 @@ int64_t driver_load() {
             return proc::kErrIo;
         }
         term::write("[nvidia] upstream thread-state/TLS shutdown and restart passed (registry and NvLog included)\n");
+        term::write("[nvidia] protected namespace and system capability metadata unregister/restart passed\n");
     }
     for (uint32_t i = 0; i < pci::count(); ++i) {
         const auto* d = pci::get(i);
@@ -239,6 +251,9 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
         case 0xd034: return neko_nv_hal_check() ? 1 : proc::kErrIo;
         case 0xd035: return neko_nv_platform_check() ? 1 : proc::kErrIo;
         case 0xd036: return neko_nv_cc_platform_check() ? 1 : proc::kErrIo;
+        case 0xd037:
+            if (!arg) return neko_nv_caps_check() ? 1 : proc::kErrIo;
+            return neko_nv_caps_metadata_fd(arg - 1);
         case 0xd038:
             if (arg > 2) return proc::kErrBadArgument;
             return neko_nv_pci_reservation_check(static_cast<int>(arg)) ? 1 : proc::kErrIo;
