@@ -699,6 +699,12 @@ int main(int argc, char **argv) {
     int rng_state=ioctl(fd,0xd03c,0UL);
     CHECK(rng_state==0 || rng_state==1);
     if (no_gpu) CHECK(rng_state==0); // no VM timing/PRNG fallback accepted as native entropy
+    if (no_gpu) {
+        // Actual official P384 operation must deny unavailable native entropy
+        // in this guest. Hosted positive math is not native key readiness.
+        CHECK(ioctl(fd,0xd04f,0UL)==1);
+        CHECK(ioctl(fd,0xd04f,1UL)==-1 && errno==EINVAL);
+    }
     CHECK(ioctl(fd,0xd03c,1UL)==-1 && errno==EINVAL);
     printf("nvtest: native entropy source %s (availability only)\n",rng_state ? "available" : "unavailable");
     CHECK(ioctl(fd,0xd03b,0UL)==1); // actual host frame pins/compound/scatter lifetime, not VRAM or general PMA
