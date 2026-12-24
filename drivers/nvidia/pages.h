@@ -8,6 +8,8 @@ extern "C" {
 // Native, kernel-only equivalent of a page handle. RM hands out *pointers*
 // to these descriptors, not physical addresses or pointers to page contents.
 // Borrowed until the last allocation reference is dropped; not Linux struct page.
+// The RM allocation and CPU kernel-map handles themselves are now separate
+// opaque nonreused identities, never pointers to these internal records.
 typedef struct {
     uint64_t physical;
 } NekoNvHostFrame;
