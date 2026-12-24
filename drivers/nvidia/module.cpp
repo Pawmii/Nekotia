@@ -44,6 +44,7 @@
 #include "rm_timer_os.h"
 #include "tdisp_platform.h"
 #include "gpu_lock_boot.h"
+#include "rm_locks_boot.h"
 #include "rmapi_lock_boot.h"
 #include "rmapi_cache_os.h"
 #include "server_boot.h"
@@ -241,6 +242,16 @@ bool check_base_resource_handoff() {
         // Expected failures with proven cold ownership take normal rollback.
         if (!neko_nv_gpu_lock_boot_clean())
             panic("nvidia: global GPU-lock registry ownership unverified; refuse module retirement");
+        ok &= neko_nv_port_base_check() && neko_nv_caps_root_check() && neko_nv_log_sink_check() &&
+              neko_nv_log_vendor_absent() && neko_nv_control_events_absent();
+    }
+    if (ok) {
+        // Actual rmLocksAlloc/Free wrapper and its distinct receipt over
+        // the genuine, empty GPU-lock registry. The pinned legacy macros
+        // need no fake SYS and no GPU lock is acquired.
+        ok = neko_nv_rm_locks_boot_check();
+        if (!neko_nv_gpu_lock_boot_clean())
+            panic("nvidia: RM locks wrapper/inner registry still owned after private fixture");
         ok &= neko_nv_port_base_check() && neko_nv_caps_root_check() && neko_nv_log_sink_check() &&
               neko_nv_log_vendor_absent() && neko_nv_control_events_absent();
     }

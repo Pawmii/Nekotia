@@ -90,8 +90,16 @@ $(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_GPU_LOCK_SRC)/lo
 $(OUTPUTDIR)/gpu-lock-native.o: CFLAGS += -I$(NEKO_NV)
 $(OUTPUTDIR)/gpu-lock-native.o: $(NEKO_GPU_LOCK_SRC)/manifest.json $(NEKO_NV)/gpu_lock_boot.h
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/gpu_lock_boot.c))
-$(OUTPUTDIR)/gpu_lock_boot.o: $(NEKO_NV)/gpu_lock_boot.h $(NEKO_NV)/rm_start.h $(NEKO_NV)/native_init_patch.h $(NEKO_NV)/port.h $(NEKO_NV)/log.h $(NEKO_NV)/bridge.h
+$(OUTPUTDIR)/gpu_lock_boot.o: $(NEKO_NV)/gpu_lock_boot.h $(NEKO_NV)/rm_locks_boot.h $(NEKO_NV)/rm_start.h $(NEKO_NV)/native_init_patch.h $(NEKO_NV)/port.h $(NEKO_NV)/log.h $(NEKO_NV)/bridge.h
 $(OUTPUTDIR)/port.o: $(NEKO_NV)/gpu_lock_boot.h
+# Actual native outer RM locks wrapper (legacy macros do not evaluate an
+# OBJSYS in this pinned basic model). One original source alternative.
+NEKO_RM_LOCKS_SRC := $(OUTPUTDIR)/rm-locks-src
+$(NEKO_RM_LOCKS_SRC)/locks_common.c $(NEKO_RM_LOCKS_SRC)/manifest.json &: $(NEKO_NV)/rm_locks_boot_patch.py $(NEKO_NV)/rm_locks_boot.h $(NEKO_NV)/gpu_lock_boot.h src/kernel/core/locks_common.c generated/g_os_nvoc.h inc/kernel/core/locks.h
+	python3 -I $(NEKO_NV)/rm_locks_boot_patch.py --source $(CURDIR) --out $(NEKO_RM_LOCKS_SRC)
+$(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_RM_LOCKS_SRC)/locks_common.c,$(OUTPUTDIR)/rm-locks-native.o))
+$(OUTPUTDIR)/rm-locks-native.o: CFLAGS += -I$(NEKO_NV) -I$(CURDIR)/src/kernel/core
+$(OUTPUTDIR)/rm-locks-native.o: $(NEKO_RM_LOCKS_SRC)/manifest.json $(NEKO_NV)/rm_locks_boot.h $(NEKO_NV)/gpu_lock_boot.h $(NEKO_NV)/platform_os.h
 $(OUTPUTDIR)/rm_start.o: $(NEKO_NV)/rm_start.h
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/rm_start_hal.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/log_boot.c))
@@ -194,7 +202,7 @@ $(OUTPUTDIR)/tdisp-platform-diag.o: $(NEKO_NV)/tdisp_platform.h $(NEKO_NV)/cc_pl
 include $(NEKO_NV)/mbedtls.mk
 # coreInitializeRm -> sysConstruct -> threadStateGlobalAlloc. Retain only this
 # real prerequisite, not unresolved GPU/OBJSYS or full RM startup entry points.
-RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o gpu-lock-native.o gpu_lock_boot.o thread-state-native.o tls-native.o map.o os_init.o system-export-native.o sys_export_cache_boot.o log_boot.o nvlog-printf-native.o nvlog-native.o os-stubs-native.o mcfg_os.o registry_boot.o registry-native.o rmapi-lock-native.o rmapi_lock_boot.o rmapi-cache-native.o rmapi_cache_os.o rs-server-native.o sharing-native.o server_boot.o oplog-native.o oplog_boot.o list.o multimap.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o process_os.o rm_start_hal.o runtime.o g_object_nvoc.o g_hal_mgr_nvoc.o g_hal_nvoc.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o desktop_services_os.o optional_platform_os.o trace_os.o cache_os.o device_facts_os.o temp_file_os.o rm_file_private.o user-pages-diag.o tdisp-platform-diag.o)
+RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o gpu-lock-native.o rm-locks-native.o gpu_lock_boot.o thread-state-native.o tls-native.o map.o os_init.o system-export-native.o sys_export_cache_boot.o log_boot.o nvlog-printf-native.o nvlog-native.o os-stubs-native.o mcfg_os.o registry_boot.o registry-native.o rmapi-lock-native.o rmapi_lock_boot.o rmapi-cache-native.o rmapi_cache_os.o rs-server-native.o sharing-native.o server_boot.o oplog-native.o oplog_boot.o list.o multimap.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o process_os.o rm_start_hal.o runtime.o g_object_nvoc.o g_hal_mgr_nvoc.o g_hal_nvoc.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o desktop_services_os.o optional_platform_os.o trace_os.o cache_os.o device_facts_os.o temp_file_os.o rm_file_private.o user-pages-diag.o tdisp-platform-diag.o)
 # Exact original NVPort core unit with read-only private-ref observer only.
 PORT_OBJS := $(filter-out $(OUTPUTDIR)/core.o,$(call BUILD_OBJECT_LIST,$(filter src/libraries/nvport/%.c,$(SRCS)))) $(OUTPUTDIR)/port-core-native.o
 $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/gsp.o $(OUTPUTDIR)/kernel-gsp-native.o $(OUTPUTDIR)/nvassert-early.o $(OUTPUTDIR)/nvstatus.o $(OUTPUTDIR)/osapi-native.o $(OUTPUTDIR)/pci.o $(OUTPUTDIR)/mmio.o $(RM_THREAD_OBJS) $(PORT_OBJS) $(NEKO_SPDM_OBJS) $(NEKO_NV)/rm.mk
@@ -209,7 +217,7 @@ $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)
 		-u os_get_reclaimable_memory_usage -u nv_get_device_memory_config -u nv_dma_is_map_resource_usable -u neko_nv_memory_stats_check \
 		-u neko_nv_thread_state_start -u neko_nv_thread_state_stop -u neko_nv_thread_state_check \
 		-u neko_nv_thread_init_failure_check -u neko_nv_thread_init_failure_status \
-		-u neko_nv_gpu_lock_boot_check -u neko_nv_gpu_lock_boot_clean -u neko_nv_gpu_lock_native_idle -u neko_nv_gpu_lock_native_empty_ready -u rmGpuLockInfoInit -u rmGpuLockInfoDestroy -u neko_nv_early_assertions_clear \
+		-u neko_nv_gpu_lock_boot_check -u neko_nv_rm_locks_boot_check -u neko_nv_gpu_lock_boot_clean -u neko_nv_gpu_lock_native_idle -u neko_nv_gpu_lock_native_empty_ready -u rmGpuLockInfoInit -u rmGpuLockInfoDestroy -u neko_nv_early_assertions_clear \
 		-u neko_nv_log_init_failure_check -u neko_nv_log_init_failure_status \
 		-u neko_nv_hal_start -u neko_nv_hal_stop -u neko_nv_hal_match_ga106 -u neko_nv_hal_check \
 		-u neko_nv_log_start -u neko_nv_log_stop -u neko_nv_log_check -u neko_nv_log_apply_registry \

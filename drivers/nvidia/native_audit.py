@@ -268,6 +268,9 @@ COMPILED_REPLACEMENTS = {
     "registry.o": ("registry-native.o", "registry.c",
                    ("RmInitRegistry", "RmDestroyRegistry", "neko_nv_registry_native_idle",
                     "neko_nv_registry_native_generation")),
+    "locks_common.o": ("rm-locks-native.o", "locks_common.c",
+                       ("rmLocksAlloc", "rmLocksFree", "rmLocksAcquireAll", "rmLocksReleaseAll",
+                        "workItemLocksAcquire", "workItemLocksRelease", "neko_nv_rm_locks_native_owned")),
     "locks.o": ("gpu-lock-native.o", "locks.c",
                 ("rmGpuLockInfoInit", "rmGpuLockInfoDestroy", "neko_nv_gpu_lock_native_idle",
                  "neko_nv_gpu_lock_native_empty_ready")),
@@ -355,6 +358,44 @@ def gpu_lock_provenance(manifest, source_dir, raw_by_name):
                                                        "neko_nv_gpu_lock_alloc_fault"))):
         raise RuntimeError("unverified exact native global GPU-lock fixture/derivative")
     return {obj.name: row}
+
+
+# Actual mandatory native outer lock wrapper over the genuine inner registry.
+RM_LOCKS_SOURCE = "src/kernel/core/locks_common.c"
+RM_LOCKS_SHA = "ad3b81b1a07b7248d894439ed4e749c3a6b28b9c6b9391e93407c1b5dd08a5f0"
+RM_LOCKS_EVIDENCE = {
+    "generated/g_os_nvoc.h": "576546b0707c2cd7669b3a8ac38e028b1bdad9b340ebdd81fdec20a61094c33a",
+    "inc/kernel/core/locks.h": "b1a1210842e3ee3fe15deea769e0cbf4519144402ba78b537c8b845eba4ee9a8",
+}
+
+
+def rm_locks_provenance(manifest, source_dir, raw_by_name):
+    obj = raw_by_name.get("rm-locks-native.o")
+    helper = raw_by_name.get("gpu_lock_boot.o")
+    if not obj:
+        if manifest or (helper and "neko_nv_rm_locks_boot_check" in nm(helper)):
+            raise RuntimeError("actual outer RM locks wrapper derivative missing")
+        return {}
+    if not helper or not manifest or "gpu-lock-native.o" not in raw_by_name:
+        raise RuntimeError("actual RM locks wrapper and inner registry provider/fixture provenance required")
+    data = json.loads(manifest.read_text())
+    rows = data.get("units", [])
+    if (data.get("vendor_version") != "620.73.04" or len(rows) != 1 or
+            data.get("generator_sha256") != hashlib.sha256(
+                (source_dir / "rm_locks_boot_patch.py").read_bytes()).hexdigest() or
+            data.get("evidence_inputs") != RM_LOCKS_EVIDENCE):
+        raise RuntimeError("unverified pinned RM locks wrapper generator/macro evidence")
+    row = rows[0]
+    if (manifest.resolve().parent.parent != obj.resolve().parent or
+            helper.resolve().parent != obj.resolve().parent or
+            row.get("generated") != "locks_common.c" or row.get("original") != RM_LOCKS_SOURCE or
+            row.get("original_sha256") != RM_LOCKS_SHA or row.get("generated_sha256") != hashlib.sha256(
+                (manifest.parent / "locks_common.c").read_bytes()).hexdigest() or not row.get("changes") or
+            not source_identity(helper, "gpu_lock_boot.c") or
+            not all(nm(helper).get(n) == "T" for n in ("neko_nv_rm_locks_boot_check", "neko_nv_gpu_lock_boot_clean")) or
+            "neko_nv_rm_locks_native_owned" not in nm(helper, undefined=True)):
+        raise RuntimeError("unverified exact native RM locks wrapper/inner ownership fixture")
+    return {obj.name: {**row, "pinned_evidence_inputs": data["evidence_inputs"]}}
 
 
 # Actual pinned singleton empty-storage derivative, not event delivery.
@@ -739,11 +780,20 @@ def annotate_raw_link(raw_link, kernel):
 def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=None,
                gpu_lock_manifest=None, rmapi_cache_manifest=None, rmapi_lock_manifest=None,
                osinit_registry_manifest=None, server_boot_manifest=None, oplog_boot_manifest=None,
-               system_export_manifest=None):
+               system_export_manifest=None, rm_locks_manifest=None):
     raw_by_name = {p.name: p for p in raw}
     raw_names = set(raw_by_name)
     provenance = native_init_provenance(native_init_manifest, source_dir, raw_by_name)
     provenance.update(gpu_lock_provenance(gpu_lock_manifest, source_dir, raw_by_name))
+    provenance.update(rm_locks_provenance(rm_locks_manifest, source_dir, raw_by_name))
+    if "rm-locks-native.o" in raw_names:
+        originals = [p for p in vendor_units if p.name == "locks_common.o"]
+        if (len(originals) != 1 or not source_identity(originals[0], "locks_common.c") or
+                not all(nm(originals[0]).get(n) == "T" for n in
+                        ("rmLocksAlloc", "rmLocksFree", "rmLocksAcquireAll", "rmLocksReleaseAll",
+                         "workItemLocksAcquire", "workItemLocksRelease")) or
+                "neko_nv_rm_locks_native_owned" in nm(originals[0])):
+            raise RuntimeError("expected exactly one actual original pinned RM locks wrapper unit")
     provenance.update(rmapi_cache_provenance(rmapi_cache_manifest, source_dir, raw_by_name))
     provenance.update(rmapi_lock_provenance(rmapi_lock_manifest, source_dir, raw_by_name))
     provenance.update(osinit_registry_provenance(osinit_registry_manifest, source_dir, raw_by_name))
@@ -962,6 +1012,7 @@ def main():
     ap.add_argument("--source-dir", type=Path)
     ap.add_argument("--native-init-manifest", type=Path)
     ap.add_argument("--gpu-lock-manifest", type=Path)
+    ap.add_argument("--rm-locks-manifest", type=Path)
     ap.add_argument("--rmapi-cache-manifest", type=Path)
     ap.add_argument("--rmapi-lock-manifest", type=Path)
     ap.add_argument("--osinit-registry-manifest", type=Path)
@@ -1086,6 +1137,20 @@ def main():
             "retained_private_lifecycle_symbols": retained,
             "raw_replacement_source": "src/libraries/nvport/core/core.c",
             "limitation": "read-only actual private Port init count, actual native log startup status and private existing owner rollback; no refcount writes beyond original vendor initialization/shutdown, no full coreInitializeRm"})
+    if any(p.name == "rm-locks-native.o" for p in a.raw_provider):
+        wrapper_roots = {"rmLocksAlloc", "rmLocksFree", "neko_nv_rm_locks_native_owned",
+                         "neko_nv_rm_locks_boot_check", "neko_nv_gpu_lock_boot_clean",
+                         "rmGpuLockInfoInit", "rmGpuLockInfoDestroy"}
+        retained = sorted(wrapper_roots & set(prelink) & set(final))
+        if set(retained) != wrapper_roots:
+            raise RuntimeError("actual signed native RM locks wrapper/inner ownership incomplete")
+        if {"rmLocksAcquireAll", "rmLocksReleaseAll", "workItemLocksAcquire", "workItemLocksRelease"} & (set(prelink) | set(final)):
+            raise RuntimeError("actual RM lock acquisition/work operation retained in signed probe")
+        report["native_foundations"].append({
+            "facility": "pinned-native-RM-locks-wrapper-receipt",
+            "retained_private_lifecycle_symbols": retained,
+            "raw_replacement_source": RM_LOCKS_SOURCE,
+            "limitation": "actual mandatory outer wrapper receipt and inner empty GPU-lock registry lifecycle, duplicate and independent owner refusal; legacy macros do not evaluate SYS in pinned basic model, no actual GPU lock acquisition or OBJSYS"})
     if any(p.name == "system-export-native.o" for p in a.raw_provider):
         system_cache_roots = {"g_pSys", "neko_nv_sys_export_cache_boot_check",
             "neko_nv_sys_export_cache_boot_clean", "neko_nv_sys_export_cache_fixture_allowed",
@@ -1232,7 +1297,7 @@ def main():
             vendor_units, a.raw_provider + raw_only, providers, a.source_dir, a.native_init_manifest,
             a.gpu_lock_manifest, a.rmapi_cache_manifest, a.rmapi_lock_manifest,
             a.osinit_registry_manifest, a.server_boot_manifest, a.oplog_boot_manifest,
-            a.system_export_manifest)
+            a.system_export_manifest, a.rm_locks_manifest)
         report["raw_combined_link"] = link_attempt(a.ld, a.out, raw_inputs, "raw-combined")
         report["raw_combined_link"]["vendor_unit_count"] = len(vendor_units)
         report["raw_combined_link"]["input_object_count"] = len(raw_inputs)
