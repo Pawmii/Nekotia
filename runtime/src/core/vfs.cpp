@@ -1176,6 +1176,12 @@ struct PollWaiter {
 sync::SpinLock g_poll_lock;
 PollWaiter* g_pollers = nullptr;
 uint64_t g_poll_revision; // change sequence, not an object/capability identity
+constexpr uint64_t kPollWaitSliceMs = 60000;
+constexpr uint64_t poll_deadline(uint64_t now, uint64_t timeout) {
+    return timeout > ~uint64_t(0) - now ? ~uint64_t(0) : now + timeout;
+}
+static_assert(poll_deadline(123, ~uint64_t(0) - 1) == ~uint64_t(0));
+static_assert(poll_deadline(123, 456) == 579);
 
 void unlink_poller(PollWaiter& waiter) { // g_poll_lock held
     for (PollWaiter** p = &g_pollers; *p; p = &(*p)->next) {
@@ -1238,7 +1244,11 @@ int64_t poll_wait(File* const* files, const uint32_t* wanted, uint32_t* ready, u
         w.next = g_pollers;
         g_pollers = &w;
     }
-    uint64_t until = timeout_ms == ~0ull ? ~0ull : time::uptime_ms() + timeout_ms;
+    // A timer-derived relative timeout can be very large. Saturate the
+    // absolute deadline instead of wrapping, while keeping an explicitly
+    // finite request distinct from the no-deadline sentinel.
+    const bool infinite = timeout_ms == ~0ull;
+    const uint64_t until = poll_deadline(time::uptime_ms(), timeout_ms);
     int64_t result = 0;
     for (;;) {
         uint32_t n = 0;
@@ -1254,7 +1264,7 @@ int64_t poll_wait(File* const* files, const uint32_t* wanted, uint32_t* ready, u
             result = kErrInterrupted;
             break;
         }
-        if (until == ~0ull) {
+        if (infinite) {
             if (!w.wake.wait_interruptible()) {
                 result = kErrInterrupted;
                 break;
@@ -1262,12 +1272,18 @@ int64_t poll_wait(File* const* files, const uint32_t* wanted, uint32_t* ready, u
             continue;
         }
         uint64_t now = time::uptime_ms();
-        int got = now < until ? w.wake.wait_for(until - now) : 0;
+        uint64_t left = now < until ? until - now : 0;
+        uint64_t slice = left > kPollWaitSliceMs ? kPollWaitSliceMs : left;
+        int got = slice ? w.wake.wait_for(slice) : 0;
         if (got < 0) {
             result = kErrInterrupted;
             break;
         }
         if (got == 0) {
+            // A slice is only a bounded scheduler wait, NOT completion of
+            // the original poll timeout. Recheck real readiness/deadline.
+            // Preserve the existing pre-scheduler immediate final scan.
+            if (sched::running() && sched::current() && time::uptime_ms() < until) continue;
             for (uint32_t i = 0; i < count; ++i) {  // one last look
                 ready[i] = poll(files[i], wanted[i]);
                 if (ready[i]) ++result;
