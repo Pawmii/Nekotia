@@ -2,6 +2,7 @@
 #include "../module.hpp"
 #include <neko/firmware_boot.hpp>
 #include <neko/capability.hpp>
+#include <neko/user_pin.hpp>
 #include "bridge.h"
 #include "port.h"
 #include "pages.h"
@@ -351,6 +352,12 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
         case 0xd041:
             if (arg) return proc::kErrBadArgument;
             return neko_nv_trace_check() ? 1 : proc::kErrIo;
+        // Actual native private-user page test only. The native entry
+        // points themselves enforce the exact integration boot flag, own
+        // current process, bounded realized RAM and lease cleanup. These
+        // are not NVIDIA import/registration or DMA interfaces.
+        case 0xd042: return user_pin::diagnostic_begin_current(arg);
+        case 0xd043: return user_pin::diagnostic_step(arg);
         case 0xd044: return capability_fixture(arg);
         case 0xd045:
             if (arg) return proc::kErrBadArgument;

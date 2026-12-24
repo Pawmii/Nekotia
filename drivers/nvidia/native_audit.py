@@ -463,6 +463,11 @@ def main():
         "kernel_fixture_exported": "_ZN4neko10capability13fixture_checkEPNS_3vfs4FileES3_" in kernel,
         "vendor_capability_hooks_retained": {name: name in prelink and name in final for name in cap_hooks},
         "limitation": "private native authority/object identity and revocable typed VFS File references only; no GPU/Fabric issuance, UID policy, process fd slot lease/owner generation or exact vendor FD dup/close semantics; metadata grants no rights"}]
+    report["native_foundations"].append({
+        "facility": "kernel-current-process-private-user-page-pin-lease",
+        "integration_diagnostic_exports": {name: name in kernel for name in
+            ("_ZN4neko8user_pin24diagnostic_begin_currentEm", "_ZN4neko8user_pin15diagnostic_stepEm")},
+        "limitation": "actual native private realized user-page ownership and retained backing lease; integration fixture only, no NVIDIA user-page import or AMD/Intel DMA mapping, no foreign process or arbitrary physical address"})
     report.update(schema_version=1, roots=list(ROOTS),
                   vendor_artifact=a.vendor.name, module_provider_artifacts=[p.name for p in providers],
                   raw_pre_gc_provider_artifacts=[p.name for p in a.raw_provider],
