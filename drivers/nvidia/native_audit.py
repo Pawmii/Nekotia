@@ -409,6 +409,26 @@ def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=No
             raise RuntimeError("unverified early assertion alternative")
         release_only.append({"release_object": early.name, "full_native_vendor_unit": "nvassert.o",
                              "reason": "full native audit uses actual vendor RCDB journal; shipping early hook is pre-OBJSYS only"})
+    # Signed user pin diagnostics call the same actual CPU-only wrapper
+    # implementation under private names. Use its separately compiled
+    # exact vendor ABI raw provider, not both definitions or a fake grant.
+    user_diag = raw_by_name.get("user-pages-diag.o")
+    if user_diag is not None or "user_pages_os.o" in raw_by_name:
+        user_raw = raw_by_name.get("user_pages_os.o")
+        names = {"os_lock_user_pages", "os_unlock_user_pages"}
+        aliases = {"neko_nv_fixture_lock_user_pages", "neko_nv_fixture_unlock_user_pages"}
+        fixture = {"neko_nv_user_pages_fixture"}
+        if (not user_diag or not user_raw or
+                not source_identity(user_diag, "user_pages_os.c") or
+                not source_identity(user_raw, "user_pages_os.c") or
+                not all(nm(user_diag).get(n) == "T" for n in aliases | fixture) or
+                names & set(nm(user_diag)) or
+                not all(nm(user_raw).get(n) == "T" for n in names | fixture) or
+                aliases & set(nm(user_raw))):
+            raise RuntimeError("unverified CPU-only raw user pin provider or diagnostic alias")
+        release_only.append({"release_object": user_diag.name,
+            "full_native_provider": user_raw.name,
+            "reason": "same actual CPU-only source, private diagnostic names in shipping; exact vendor ABI raw-only, no RM registration or DMA"})
     for p in vendor_units:
         compiled = COMPILED_REPLACEMENTS.get(p.name)
         if compiled and compiled[0] in raw_names:
@@ -436,7 +456,7 @@ def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=No
         selected.append(p)
     # Do not feed the separately prelinked C closures into the raw link;
     # vendor units + raw adapter C objects supply their actual constituents.
-    selected += [p for p in raw if p.name != "nvassert-early.o"] + [p for p in providers if p.name not in {"nvidia.rm.o", "nvidia.port.o"}]
+    selected += [p for p in raw if p.name not in {"nvassert-early.o", "user-pages-diag.o"}] + [p for p in providers if p.name not in {"nvidia.rm.o", "nvidia.port.o"}]
     unique, aliases = unique_exact_inputs(selected)
     return unique, replacements, aliases, release_only
 
@@ -581,7 +601,12 @@ def main():
         "facility": "kernel-current-process-private-user-page-pin-lease",
         "integration_diagnostic_exports": {name: name in kernel for name in
             ("_ZN4neko8user_pin24diagnostic_begin_currentEm", "_ZN4neko8user_pin15diagnostic_stepEm")},
-        "limitation": "actual native private realized user-page ownership and retained backing lease; integration fixture only, no NVIDIA user-page import or AMD/Intel DMA mapping, no foreign process or arbitrary physical address"})
+        "native_cpu_lease_exports": {name: name in kernel for name in
+            ("_ZN4neko8user_pin15acquire_currentEPKvmjNS0_6AccessERNS0_5LeaseE",
+             "_ZN4neko8user_pin15inspect_currentEPKvNS0_5LeaseERNS0_4InfoE",
+             "_ZN4neko8user_pin7releaseEPKvRNS0_5LeaseEPNS0_11ReleaseInfoE")},
+        "exact_vendor_cpu_pin_provider_raw_only": ("user_pages_os.o" in {p.name for p in raw_only}),
+        "limitation": "actual native private realized user-page ownership and retained CPU-only backing lease; signed no-GPU integration diagnostic uses private aliases, exact vendor pin/unpin raw only, no NVIDIA RM registration/import authorization, DMA mapping, foreign process or arbitrary physical address"})
     report.update(schema_version=1, roots=list(ROOTS),
                   vendor_artifact=a.vendor.name, module_provider_artifacts=[p.name for p in providers],
                   raw_pre_gc_provider_artifacts=[p.name for p in a.raw_provider],

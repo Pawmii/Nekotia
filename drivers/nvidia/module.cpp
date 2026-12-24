@@ -36,6 +36,7 @@
 #include "cache_os.h"
 #include "device_facts_os.h"
 #include "temp_file_os.h"
+#include "user_pages_os.h"
 
 using namespace neko;
 
@@ -554,6 +555,12 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             // Harmless ordinary /dev/null reservations, no authority.
             // Native entry enforces the integration-only and owner/image gates.
             return proc::fd_reservation_diagnostic(arg);
+        case 0xd051:
+            // Signed, synchronous CPU-only private current-process pin test
+            // on the integration profile with no enumerated supported GPU.
+            // No vendor RM registration, token output, or DMA.
+            if (!sysinfo::integration_test_requested() || count) return proc::kErrNotSupported;
+            return neko_nv_user_pages_check(arg);
         case 0xd052:
             if (arg) return proc::kErrBadArgument;
             if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
