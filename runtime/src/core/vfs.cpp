@@ -1149,7 +1149,10 @@ int64_t map(File* f, uint64_t offset, uint64_t& phys, bool& write_combining) {
     if (offset & (pmm::kPageSize - 1)) return kErrBadArgument;
     if (!mapping_active(f) || !(f->flags & kRead)) return kErrAccess;
     int64_t result = f->node->ops->map(f->node->context, offset, phys, write_combining);
-    return result == 0 && phys == ~uint64_t(0) ? kErrIo : result;
+    // The native PMM never allocates frame zero; real framebuffer pages
+    // likewise cannot begin there. Neither an untouched output nor PA 0
+    // is a valid backing page from the current DeviceOps providers.
+    return result == 0 && (!phys || phys == ~uint64_t(0)) ? kErrIo : result;
 }
 
 int64_t control(File* f, uint64_t request, uint64_t arg) {
