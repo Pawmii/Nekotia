@@ -323,6 +323,104 @@ void* map_mmio(uint64_t phys, size_t size) {
     return reinterpret_cast<void*>(g_hhdm + phys);
 }
 
+namespace {
+constexpr uint64_t kMaxProbeBytes = 16 * kPage;
+
+bool probe_range(uint64_t virt, uint64_t phys, uint64_t bytes) {
+    // Check arithmetic and HHDM bounds before forming any virtual addresses.
+    return g_ready && g_nx && g_hhdm < kHeapBase && phys &&
+           !(virt & (kPage - 1)) && !(phys & (kPage - 1)) && !(bytes & (kPage - 1)) &&
+           bytes && bytes <= kMaxProbeBytes && virt >= kIoProbeBase &&
+           virt < kIoProbeEnd && bytes <= kIoProbeEnd - virt &&
+           phys <= kAddress && bytes - 1 <= (kAddress | (kPage - 1)) - phys &&
+           phys < kHeapBase - g_hhdm && bytes <= kHeapBase - g_hhdm - phys;
+}
+
+bool probe_leaf(uint64_t virt, uint64_t phys) {
+    auto* pte = entry(virt, 0, false);
+    // The current CR3 (including a userspace process invoking a signed driver)
+    // must see the same shared high-half PDPT initialized before space creation.
+    auto* active = table(cpu::read_cr3());
+    uint32_t slot = (virt >> 39) & 0x1FFu;
+    uint64_t top = root()[slot];
+    if ((top & (kPresent | kUser)) != kPresent ||
+        (active[slot] & (kAddress | kPresent | kUser)) != (top & (kAddress | kPresent | kUser)))
+        return false;
+    constexpr uint64_t fields = kAddress | kPresent | kWritable | kUser | kNoExecute |
+                                kPat4K | kWriteThrough | kCacheDisable;
+    // PAT index 3 (PCD=PWT=1, PAT=0) is UC in the programmed PAT and reset layout.
+    constexpr uint64_t required = kPresent | kNoExecute | kWriteThrough | kCacheDisable;
+    return pte && (*pte & fields) == (phys | required);
+}
+
+bool remove_probe_pages(uint64_t virt, uint64_t bytes) {
+    uint64_t* retired[2 * kMaxProbeBytes / kPage];
+    size_t count = 0;
+    for (uint64_t off = 0; off < bytes; off += kPage) {
+        auto* pte = entry(virt + off, 0, false);
+        if (pte && (*pte & kPresent)) *pte = 0;
+    }
+    // Detach empty PT/PD before flushing remote paging-structure caches. The
+    // PDPT itself is shared across CR3s and must always be kept.
+    for (uint64_t off = 0; off < bytes; off += kPage) {
+        for (int level = 1; level <= 2; ++level) {
+            auto* parent = entry(virt + off, level, false);
+            if (!parent || !(*parent & kPresent)) continue;
+            if (*parent & kHuge) break;
+            auto* child = table(*parent);
+            size_t i = 0;
+            while (i < 512 && !(child[i] & kPresent)) ++i;
+            if (i != 512) break;
+            *parent = 0;
+            retired[count++] = child;
+        }
+    }
+    smp::tlb_flush_local(virt, bytes / kPage);
+    if (!smp::tlb_shootdown_range_checked(virt, bytes / kPage))
+        return false; // retain detached page-table frames permanently
+    for (size_t i = 0; i < count; ++i) {
+        pmm::free_page(retired[i]);
+        --g_table_pages;
+    }
+    return true;
+}
+} // namespace
+
+bool map_io_probe_ro(uint64_t virt, uint64_t phys, uint64_t bytes) {
+    sync::ScopedLock guard(g_vm_lock);
+    if (!probe_range(virt, phys, bytes)) return false;
+    // Reject *all* existing HHDM aliases, including 2 MiB RAM mappings and
+    // write-combining firmware framebuffer mappings. Never change their types.
+    for (uint64_t off = 0; off < bytes; off += kPage)
+        if (translate(virt + off) != ~0ull || translate(g_hhdm + phys + off) != ~0ull) return false;
+    for (uint64_t off = 0; off < bytes; off += kPage) {
+        auto* pte = entry_in(root(), virt + off, 0, true, true);
+        if (!pte) {
+            // No alias has been published. Detach and reclaim only after a
+            // verified TLB flush; a failed flush quarantines these tables.
+            remove_probe_pages(virt, bytes);
+            return false;
+        }
+        *pte = (phys + off) | leaf_flags(PageFlags::Uncached, false);
+        invalidate(virt + off);
+    }
+    return true;
+}
+
+bool is_io_probe_ro(uint64_t virt, uint64_t phys, uint64_t bytes) {
+    sync::ScopedLock guard(g_vm_lock);
+    if (!probe_range(virt, phys, bytes)) return false;
+    for (uint64_t off = 0; off < bytes; off += kPage)
+        if (!probe_leaf(virt + off, phys + off)) return false;
+    return true;
+}
+
+bool unmap_io_probe_ro(uint64_t virt, uint64_t phys, uint64_t bytes) {
+    sync::ScopedLock guard(g_vm_lock);
+    if (!is_io_probe_ro(virt, phys, bytes)) return false;
+    return remove_probe_pages(virt, bytes);
+}
+
 bool grow_heap(size_t min_bytes) {
     sync::ScopedLock vm_guard(g_vm_lock);
     uint64_t chunk = (min_bytes > kHeapChunk ? min_bytes : kHeapChunk);

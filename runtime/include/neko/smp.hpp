@@ -59,6 +59,9 @@ uint32_t cpu_count();  // CPUs reported by the bootloader (online or not)
 // holds while it shoots down, would otherwise wait for each other.
 void tlb_shootdown(uint64_t virt);                     // invlpg on every other CPU
 void tlb_shootdown_range(uint64_t virt, uint64_t pages);  // a range (a full flush when it is large)
+// True only when every online CPU has acknowledged this generation.
+// Caller already invalidates locally; false requires quarantining the unmapped resources.
+bool tlb_shootdown_range_checked(uint64_t virt, uint64_t pages);
 void tlb_flush_local(uint64_t virt, uint64_t pages);   // this CPU only
 extern volatile uint64_t g_tlb_seq;
 void tlb_service_slow();

@@ -79,6 +79,7 @@ void* phys_to_virt(uint64_t phys);
 //   0xffffc00000000000  kernel heap, grows upwards
 //   0xffffd00000000000  free for VirtualMemory.Map (tests, drivers); 0xffffd80000000000: virtio-gpu buffers
 //   0xffffd90000000000  NVIDIA kernel mappings of scattered pages (1 TiB)
+//   0xffffda0000000000  lifetime-scoped read-only MMIO probes (1 TiB)
 //   0xffffe00000000000  kernel stacks, each below an unmapped guard page
 //   0xffffffff80000000  kernel image: .text RX, .rodata R, .data/.bss RW (NX)
 //   0xffffffffa0000000  signed .drv modules (sized at link time, guard page after each image)
@@ -111,6 +112,18 @@ bool map_fresh(uint64_t virt, size_t size, PageFlags flags);
 
 // Makes [phys, phys + size) reachable at HHDM + phys as uncached memory and returns that address.
 void* map_mmio(uint64_t phys, size_t size);
+
+// Read-only, supervisor, NX, strong-UC MMIO probe mappings. Caller must prove
+// that phys is a unique device MMIO aperture, not RAM, and retain the lifetime.
+// Reject physical pages already mapped in HHDM (including framebuffer/other drivers).
+// The virtual range is reserved for these monotonic, non-reused aliases.
+constexpr uint64_t kIoProbeBase = 0xffffda0000000000ull;
+constexpr uint64_t kIoProbeEnd  = 0xffffdb0000000000ull;
+bool map_io_probe_ro(uint64_t virt, uint64_t phys, uint64_t bytes);
+bool is_io_probe_ro(uint64_t virt, uint64_t phys, uint64_t bytes);
+// false => ownership and VA must remain quarantined; no page-table reclamation
+// without complete remote TLB acknowledgment.
+bool unmap_io_probe_ro(uint64_t virt, uint64_t phys, uint64_t bytes);
 
 // A kernel stack of `size` bytes with an unmapped guard page below; returns the top (initial rsp).
 uint64_t create_stack(size_t size);

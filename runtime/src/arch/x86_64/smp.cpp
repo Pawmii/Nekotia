@@ -26,6 +26,9 @@ volatile uint64_t g_tlb_start = 0;
 volatile uint64_t g_tlb_pages = 0;
 volatile uint32_t g_tlb_pending = 0;
 volatile uint32_t g_tlb_lock = 0;
+// Protected by g_tlb_lock. An unacknowledged strict generation must not be
+// overwritten; its caller may need to quarantine retired mappings.
+uint64_t g_tlb_strict_seq = 0;
 
 void set_gs_base(Cpu* c) {
     uint64_t v = reinterpret_cast<uint64_t>(c);
@@ -59,36 +62,79 @@ void tlb_flush_local(uint64_t virt, uint64_t pages) {
 
 void tlb_service_slow() {
     Cpu* c = this_cpu();
-    uint64_t seq = __atomic_load_n(&g_tlb_seq, __ATOMIC_ACQUIRE);
     uint64_t flags = cpu::save_and_disable_interrupts();  // not twice for one request (IPI on top of a spin loop)
-    if (c->tlb_seen != seq) {
+    uint64_t seq = __atomic_load_n(&g_tlb_seq, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&c->tlb_seen, __ATOMIC_RELAXED) != seq) {
         tlb_flush_local(g_tlb_start, g_tlb_pages);
-        c->tlb_seen = seq;
         __atomic_sub_fetch(&g_tlb_pending, 1, __ATOMIC_ACQ_REL);
+        // Independent generation acknowledgment after local invalidation and
+        // pending-counter update; a strict caller does not trust the counter.
+        __atomic_store_n(&c->tlb_seen, seq, __ATOMIC_RELEASE);
     }
     cpu::restore_interrupts(flags);
 }
 
-void tlb_shootdown_range(uint64_t virt, uint64_t pages) {
-    if (!g_percpu_ready || pages == 0) return;
+namespace {
+bool acknowledged(uint64_t seq) {
+    for (uint32_t i = 0; i < kMaxCpus; ++i) {
+        if (g_cpus[i].online && __atomic_load_n(&g_cpus[i].tlb_seen, __ATOMIC_ACQUIRE) != seq)
+            return false;
+    }
+    return true;
+}
+
+bool wait_acknowledged(uint64_t seq) {
+    for (uint64_t i = 0; i < 50000000; ++i) {
+        if (acknowledged(seq)) return true;
+        cpu::pause();
+    }
+    return acknowledged(seq);
+}
+
+bool shootdown(uint64_t virt, uint64_t pages, bool strict) {
+    if (!g_percpu_ready || pages == 0) return true;
     uint32_t others = online_count() - 1;
-    if (others == 0) return;
+    if (others == 0) return true;
     // One request at a time; while waiting for our turn, carry out the request of whoever has it.
     while (__atomic_exchange_n(&g_tlb_lock, 1u, __ATOMIC_ACQUIRE)) {
         tlb_service();
         cpu::pause();
     }
-    tlb_service();  // a request may have completed just as we got the lock: nothing pending for us now
+    tlb_service();
+    if (g_tlb_strict_seq) {
+        if (!wait_acknowledged(g_tlb_strict_seq)) {
+            __atomic_store_n(&g_tlb_lock, 0u, __ATOMIC_RELEASE);
+            // Existing void callers immediately reclaim pages, so returning
+            // normally without a shootdown would be unsafe. Only an actual
+            // failed previous strict generation can trigger this fail-stop.
+            if (!strict) panic("smp: outstanding strict TLB shootdown");
+            return false;
+        }
+        g_tlb_strict_seq = 0;
+    }
     g_tlb_start = virt;
     g_tlb_pages = pages;
     __atomic_store_n(&g_tlb_pending, others, __ATOMIC_SEQ_CST);
     uint64_t seq = __atomic_add_fetch(&g_tlb_seq, 1, __ATOMIC_SEQ_CST);
-    this_cpu()->tlb_seen = seq;  // the caller has flushed its own TLB
+    __atomic_store_n(&this_cpu()->tlb_seen, seq, __ATOMIC_RELEASE);  // caller already flushed local TLB
+    if (strict) g_tlb_strict_seq = seq;
     arch::send_ipi_all_others(arch::kVectorTlb, false);
-    // Bounded wait: a CPU stuck with interrupts off outside any spin loop must not hang us for ever.
-    for (uint64_t i = 0; i < 50000000 && __atomic_load_n(&g_tlb_pending, __ATOMIC_ACQUIRE); ++i) cpu::pause();
+    bool done = true;
+    if (strict) {
+        done = wait_acknowledged(seq);
+        if (done) g_tlb_strict_seq = 0;
+    } else {
+        // Existing clients keep the bounded counter-based path.
+        for (uint64_t i = 0; i < 50000000 && __atomic_load_n(&g_tlb_pending, __ATOMIC_ACQUIRE); ++i) cpu::pause();
+    }
     __atomic_store_n(&g_tlb_lock, 0u, __ATOMIC_RELEASE);
+    return done;
 }
+} // namespace
+
+void tlb_shootdown_range(uint64_t virt, uint64_t pages) { shootdown(virt, pages, false); }
+
+bool tlb_shootdown_range_checked(uint64_t virt, uint64_t pages) { return shootdown(virt, pages, true); }
 
 void tlb_shootdown(uint64_t virt) { tlb_shootdown_range(virt, 1); }
 
