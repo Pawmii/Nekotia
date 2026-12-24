@@ -3,7 +3,7 @@
 
 // Minimal Mbed TLS 3.6.2 kernel configuration for the standard primitives
 // needed by the portable libspdm ABI. No OS I/O, entropy fallback, TLS,
-// certificates, hardware instruction dispatch, or userspace allocator.
+// certificate validation, hardware instruction dispatch, or userspace allocator.
 #define MBEDTLS_PLATFORM_C
 #define MBEDTLS_PLATFORM_MEMORY
 #define MBEDTLS_PLATFORM_NO_STD_FUNCTIONS
@@ -18,6 +18,8 @@
 #define MBEDTLS_AES_C
 #define MBEDTLS_AES_ROM_TABLES
 #define MBEDTLS_GCM_C
+#define MBEDTLS_BASE64_C
+#define MBEDTLS_ASN1_PARSE_C
 
 void *neko_spdm_calloc(size_t count, size_t size);
 void neko_spdm_free(void *memory);

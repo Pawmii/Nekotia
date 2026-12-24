@@ -6,13 +6,17 @@ NEKO_MBEDTLS_SRC := $(OUTPUTDIR)/mbedtls-source/mbedtls-3.6.2
 NEKO_MBEDTLS_READY := $(NEKO_MBEDTLS_SRC)/.neko-ready
 NEKO_MBEDTLS_LICENSE := $(NEKO_MBEDTLS_SRC)/LICENSE
 NEKO_MBEDTLS_CONFIG := $(NEKO_NV)/spdm_os_config.h
-NEKO_MBEDTLS_NAMES := aes block_cipher gcm md sha256 sha512 hkdf constant_time platform_util
+NEKO_MBEDTLS_NAMES := aes block_cipher gcm md sha256 sha512 hkdf constant_time platform_util asn1parse base64
 NEKO_MBEDTLS_OBJS := $(addprefix $(OUTPUTDIR)/mbedtls-,$(addsuffix .o,$(NEKO_MBEDTLS_NAMES)))
 NEKO_SPDM_OBJS := $(OUTPUTDIR)/spdm_os.o $(NEKO_MBEDTLS_OBJS)
 NEKO_SPDM_EXPORTS := neko_nv_spdm_check \
 	libspdm_hmac_sha256_new libspdm_hmac_sha256_free libspdm_hmac_sha256_set_key \
 	libspdm_hmac_sha256_update libspdm_hmac_sha256_final \
+	libspdm_hmac_sha256_all libspdm_hmac_sha384_all \
+	libspdm_hkdf_sha256_extract libspdm_hkdf_sha384_extract \
 	libspdm_hkdf_sha256_expand libspdm_hkdf_sha384_expand \
+	libspdm_aead_aes_gcm_encrypt libspdm_aead_aes_gcm_decrypt \
+	libspdm_asn1_get_tag libspdm_encode_base64 libspdm_decode_base64 \
 	libspdm_aead_gcm_prealloc libspdm_aead_free libspdm_aead_aes_gcm_encrypt_prealloc \
 	libspdm_aead_aes_gcm_decrypt_prealloc \
 	libspdm_sha256_new libspdm_sha256_free libspdm_sha256_init libspdm_sha256_update \

@@ -11,6 +11,8 @@
 #include "mbedtls/md.h"
 #include "mbedtls/hkdf.h"
 #include "mbedtls/gcm.h"
+#include "mbedtls/asn1.h"
+#include "mbedtls/base64.h"
 #include "mbedtls/platform_util.h"
 #include "spdm_os.h"
 #include "port.h"
@@ -207,6 +209,60 @@ bool libspdm_hmac_sha256_final(void *c, uint8_t *out)
     return digest_final(c, MBEDTLS_MD_SHA256, true, out, 32);
 }
 
+// Exact libspdm 3.5.0 one-shot contract, using the established Mbed TLS HMAC
+// API. The fixed-size digest is committed only after a successful library
+// result. No custom HMAC or cloning of undocumented HMAC state.
+static bool hmac_all(mbedtls_md_type_t type, const void *data, size_t size,
+                     const uint8_t *key, size_t key_size, uint8_t *out)
+{
+    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(type);
+    size_t length = md ? mbedtls_md_get_size(md) : 0;
+    uint8_t tmp[64] = {0};
+    if (!length || length > sizeof(tmp) || !buffer_ok(data, size) ||
+        !buffer_ok(key, key_size) || !buffer_ok(out, length)) return false;
+    int r = mbedtls_md_hmac(md, key ? key : &empty_byte, key_size,
+                            data ? data : &empty_byte, size, tmp);
+    if (!r) memcpy(out, tmp, length);
+    mbedtls_platform_zeroize(tmp, sizeof(tmp));
+    return r == 0;
+}
+bool libspdm_hmac_sha256_all(const void *data, size_t size, const uint8_t *key,
+                             size_t key_size, uint8_t *out)
+{
+    return hmac_all(MBEDTLS_MD_SHA256, data, size, key, key_size, out);
+}
+bool libspdm_hmac_sha384_all(const void *data, size_t size, const uint8_t *key,
+                             size_t key_size, uint8_t *out)
+{
+    return hmac_all(MBEDTLS_MD_SHA384, data, size, key, key_size, out);
+}
+
+static bool hkdf_extract(mbedtls_md_type_t type, const uint8_t *ikm, size_t ikm_size,
+                         const uint8_t *salt, size_t salt_size, uint8_t *prk, size_t prk_size)
+{
+    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(type);
+    size_t length = md ? mbedtls_md_get_size(md) : 0;
+    uint8_t tmp[64] = {0};
+    // Extract has exactly HashLen output (unlike Expand's variable size).
+    if (!length || length > sizeof(tmp) || prk_size != length ||
+        !buffer_ok(ikm, ikm_size) || !buffer_ok(salt, salt_size) ||
+        !buffer_ok(prk, length)) return false;
+    int r = mbedtls_hkdf_extract(md, salt, salt_size, ikm ? ikm : &empty_byte, ikm_size, tmp);
+    if (!r) memcpy(prk, tmp, length);
+    mbedtls_platform_zeroize(tmp, sizeof(tmp));
+    return r == 0;
+}
+bool libspdm_hkdf_sha256_extract(const uint8_t *ikm, size_t ikm_size, const uint8_t *salt,
+                                 size_t salt_size, uint8_t *prk, size_t prk_size)
+{
+    return hkdf_extract(MBEDTLS_MD_SHA256, ikm, ikm_size, salt, salt_size, prk, prk_size);
+}
+bool libspdm_hkdf_sha384_extract(const uint8_t *ikm, size_t ikm_size, const uint8_t *salt,
+                                 size_t salt_size, uint8_t *prk, size_t prk_size)
+{
+    return hkdf_extract(MBEDTLS_MD_SHA384, ikm, ikm_size, salt, salt_size, prk, prk_size);
+}
+
 static bool hkdf_expand(mbedtls_md_type_t type, const uint8_t *prk, size_t prk_size,
                         const uint8_t *info, size_t info_size, uint8_t *out, size_t out_size)
 {
@@ -328,6 +384,99 @@ bool libspdm_aead_aes_gcm_decrypt_prealloc(void *context,
     return r == 0;
 }
 
+// The non-preallocated ABI uses the exact same authenticated GCM provider
+// and quarantine rules. Its context is owned for the duration of one call.
+bool libspdm_aead_aes_gcm_encrypt(const uint8_t *key, size_t key_size,
+        const uint8_t *iv, size_t iv_size, const uint8_t *aad, size_t aad_size,
+        const uint8_t *input, size_t size, uint8_t *tag, size_t tag_size,
+        uint8_t *output, size_t *output_size)
+{
+    if (!output_size) return false;
+    void *context = NULL;
+    if (!libspdm_aead_gcm_prealloc(&context)) { *output_size = 0; return false; }
+    bool ok = libspdm_aead_aes_gcm_encrypt_prealloc(context, key, key_size, iv, iv_size,
+                   aad, aad_size, input, size, tag, tag_size, output, output_size);
+    libspdm_aead_free(context);
+    return ok;
+}
+bool libspdm_aead_aes_gcm_decrypt(const uint8_t *key, size_t key_size,
+        const uint8_t *iv, size_t iv_size, const uint8_t *aad, size_t aad_size,
+        const uint8_t *input, size_t size, const uint8_t *tag, size_t tag_size,
+        uint8_t *output, size_t *output_size)
+{
+    if (!output_size) return false;
+    void *context = NULL;
+    if (!libspdm_aead_gcm_prealloc(&context)) { *output_size = 0; return false; }
+    bool ok = libspdm_aead_aes_gcm_decrypt_prealloc(context, key, key_size, iv, iv_size,
+                   aad, aad_size, input, size, tag, tag_size, output, output_size);
+    libspdm_aead_free(context);
+    return ok;
+}
+
+// Only an elementary ASN.1 tag/length primitive; parsing a tag is NOT
+// certificate validation, key extraction or trust-chain verification.
+bool libspdm_asn1_get_tag(uint8_t **ptr, const uint8_t *end, size_t *length, uint32_t tag)
+{
+    if (!ptr || !length || !*ptr || !end || tag > UINT8_MAX ||
+        (tag & 0x1f) == 0x1f || overlaps(ptr, sizeof(*ptr), length, sizeof(*length)))
+        return false;
+    uintptr_t first = (uintptr_t)*ptr, last = (uintptr_t)end;
+    if (first >= last || !buffer_ok(*ptr, last - first) ||
+        overlaps(ptr, sizeof(*ptr), *ptr, last - first) ||
+        overlaps(length, sizeof(*length), *ptr, last - first)) return false;
+    uint8_t *cursor = *ptr;
+    size_t parsed = 0;
+    if (mbedtls_asn1_get_tag(&cursor, end, &parsed, (int)tag) ||
+        (uintptr_t)cursor < first || (uintptr_t)cursor > last ||
+        parsed > last - (uintptr_t)cursor) return false;
+    *ptr = cursor;
+    *length = parsed;
+    return true;
+}
+
+// Preserve Mbed TLS's ordinary encode/decode buffer-size query contract.
+// Stage only a bounded-by-capacity result; the destination remains untouched
+// on malformed input, short buffer or allocation failure. No certificate
+// policy or validity decision is made by this text conversion primitive.
+static bool base64(bool encode, const uint8_t *src, uint8_t *dst, size_t size, size_t *length)
+{
+    if (!length || !buffer_ok(src, size)) return false;
+    size_t capacity = *length;
+    if ((dst && !buffer_ok(dst, capacity)) || overlaps(length, sizeof(*length), src, size) ||
+        (dst && overlaps(length, sizeof(*length), dst, capacity))) return false;
+    const uint8_t *input = src ? src : &empty_byte;
+    size_t needed = 0;
+    int r = encode ? mbedtls_base64_encode(NULL, 0, &needed, input, size) :
+                     mbedtls_base64_decode(NULL, 0, &needed, input, size);
+    if (!r && !needed) { *length = 0; return true; } // empty result
+    if (r != MBEDTLS_ERR_BASE64_BUFFER_TOO_SMALL || !needed) { *length = 0; return false; }
+    if (!dst || needed > capacity) { *length = needed; return false; }
+    uint8_t *tmp = neko_spdm_calloc(1, needed);
+    if (!tmp) { *length = 0; return false; }
+    size_t written = 0;
+    r = encode ? mbedtls_base64_encode(tmp, needed, &written, input, size) :
+                 mbedtls_base64_decode(tmp, needed, &written, input, size);
+    // Mbed TLS encodes a terminating NUL outside its returned character
+    // count; decode has no implicit terminator. Match that exact convention.
+    bool ok = r == 0 && written <= needed && (!encode || (written < needed && tmp[written] == 0));
+    if (ok) memcpy(dst, tmp, written + (encode ? 1 : 0));
+    *length = ok ? written : 0;
+    mbedtls_platform_zeroize(tmp, needed);
+    neko_spdm_free(tmp);
+    return ok;
+}
+bool libspdm_encode_base64(const uint8_t *src, uint8_t *dst, size_t size, size_t *length)
+{
+    return base64(true, src, dst, size, length);
+}
+bool libspdm_decode_base64(const uint8_t *src, uint8_t *dst, size_t size, size_t *length)
+{
+    return base64(false, src, dst, size, length);
+}
+
+// libspdm_check_crypto_backend stays unresolved until a complete, vetted
+// certificate/key/trust backend is available. These standard primitives
+// alone never advertise an operational authenticated SPDM session.
 // libspdm_random_bytes is supplied by the separate rng_os provider, whose
 // native CPU source policy fails closed on ineligible or unavailable entropy.
 // These interoperable crypto primitives never supply a timing/PRNG fallback.
@@ -509,14 +658,143 @@ static bool check_gcm(bool negative)
     return ok;
 }
 
+static bool unchanged(const uint8_t *bytes, size_t length, uint8_t marker)
+{
+    for (size_t i = 0; i < length; ++i) if (bytes[i] != marker) return false;
+    return true;
+}
+
+static bool check_hmac_all_extract(bool negative)
+{
+    // RFC 4231 case 1 for both one-shot HMACs. SHA-384 Extract with the
+    // same public IKM/salt has the specified RFC 4231 HMAC result.
+    static const uint8_t hmac256[32] =
+        "\xb0\x34\x4c\x61\xd8\xdb\x38\x53\x5c\xa8\xaf\xce\xaf\x0b\xf1\x2b"
+        "\x88\x1d\xc2\x00\xc9\x83\x3d\xa7\x26\xe9\x37\x6c\x2e\x32\xcf\xf7";
+    static const uint8_t hmac384[48] =
+        "\xaf\xd0\x39\x44\xd8\x48\x95\x62\x6b\x08\x25\xf4\xab\x46\x90\x7f"
+        "\x15\xf9\xda\xdb\xe4\x10\x1e\xc6\x82\xaa\x03\x4c\x7c\xeb\xc5\x9c"
+        "\xfa\xea\x9e\xa9\x07\x6e\xde\x7f\x4a\xf1\x52\xe8\xb2\xfa\x9c\xb6";
+    // RFC 5869 test case 1 and case 3 Extract (including omitted salt).
+    static const uint8_t prk256[32] =
+        "\x07\x77\x09\x36\x2c\x2e\x32\xdf\x0d\xdc\x3f\x0d\xc4\x7b\xba\x63"
+        "\x90\xb6\xc7\x3b\xb5\x0f\x9c\x31\x22\xec\x84\x4a\xd7\xc2\xb3\xe5";
+    static const uint8_t prk_empty_salt[32] =
+        "\x19\xef\x24\xa3\x2c\x71\x7b\x16\x7f\x33\xa9\x1d\x6f\x64\x8b\xdf"
+        "\x96\x59\x67\x76\xaf\xdb\x63\x77\xac\x43\x4c\x1c\x29\x3c\xcb\x04";
+    uint8_t key[22], salt[13], out[64];
+    memset(key, 0x0b, sizeof(key));
+    for (size_t i = 0; i < sizeof(salt); ++i) salt[i] = (uint8_t)i;
+    memset(out, 0xa5, sizeof(out));
+    if (!libspdm_hmac_sha256_all("Hi There", 8, key, 20, out) || memcmp(out, hmac256, 32) ||
+        !unchanged(out + 32, sizeof(out) - 32, 0xa5) ||
+        !libspdm_hmac_sha384_all("Hi There", 8, key, 20, out) || memcmp(out, hmac384, 48) ||
+        !unchanged(out + 48, sizeof(out) - 48, 0xa5) ||
+        !libspdm_hkdf_sha256_extract(key, sizeof(key), salt, sizeof(salt), out, 32) || memcmp(out, prk256, 32) ||
+        !libspdm_hkdf_sha256_extract(key, sizeof(key), NULL, 0, out, 32) || memcmp(out, prk_empty_salt, 32) ||
+        !libspdm_hkdf_sha384_extract((const uint8_t *)"Hi There", 8, key, 20, out, 48) ||
+        memcmp(out, hmac384, 48) || !unchanged(out + 48, sizeof(out) - 48, 0xa5)) return false;
+    if (!negative) return true;
+    memset(out, 0xa5, sizeof(out));
+    if (libspdm_hmac_sha256_all(NULL, 1, key, sizeof(key), out) ||
+        libspdm_hmac_sha384_all("a", 1, NULL, 1, out) ||
+        libspdm_hkdf_sha256_extract(key, sizeof(key), salt, sizeof(salt), out, 31) ||
+        libspdm_hkdf_sha384_extract(key, sizeof(key), NULL, 1, out, 48) ||
+        libspdm_hkdf_sha384_extract(key, sizeof(key), salt, sizeof(salt), out, 49) ||
+        !unchanged(out, sizeof(out), 0xa5)) return false;
+    // Exercise the actual erase hook on public scratch bytes.
+    mbedtls_platform_zeroize(out, sizeof(out));
+    return unchanged(out, sizeof(out), 0);
+}
+
+static bool check_gcm_nonprealloc(bool negative)
+{
+    // Standard NIST GCM public zero-key/IV/input case, using the one-shot
+    // ABI instead of the preallocated one. No vendor/session data.
+    static const uint8_t cipher[16] = "\x03\x88\xda\xce\x60\xb6\xa3\x92\xf3\x28\xc2\xb9\x71\xb2\xfe\x78";
+    static const uint8_t expected_tag[16] = "\xab\x6e\x47\xd4\x2c\xec\x13\xbd\xf5\x3a\x67\xb2\x12\x57\xbd\xdf";
+    uint8_t key[16] = {0}, iv[12] = {0}, plain[16] = {0}, out[16], tag[16], recovered[16];
+    size_t n = sizeof(out);
+    if (!libspdm_aead_aes_gcm_encrypt(key, sizeof(key), iv, sizeof(iv), NULL, 0,
+                                     plain, sizeof(plain), tag, sizeof(tag), out, &n) ||
+        n != sizeof(out) || memcmp(out, cipher, sizeof(out)) || memcmp(tag, expected_tag, sizeof(tag))) return false;
+    n = sizeof(recovered);
+    if (!libspdm_aead_aes_gcm_decrypt(key, sizeof(key), iv, sizeof(iv), NULL, 0,
+                                     out, sizeof(out), tag, sizeof(tag), recovered, &n) ||
+        n != sizeof(recovered) || memcmp(recovered, plain, sizeof(plain))) return false;
+    if (!negative) return true;
+    tag[0] ^= 1;
+    memset(recovered, 0xa5, sizeof(recovered));
+    n = sizeof(recovered);
+    if (libspdm_aead_aes_gcm_decrypt(key, sizeof(key), iv, sizeof(iv), NULL, 0,
+                                     out, sizeof(out), tag, sizeof(tag), recovered, &n) || n ||
+        !unchanged(recovered, sizeof(recovered), 0xa5)) return false;
+    memset(out, 0xa5, sizeof(out));
+    memset(tag, 0x5a, sizeof(tag));
+    n = sizeof(out) - 1;
+    return !libspdm_aead_aes_gcm_encrypt(key, sizeof(key), iv, sizeof(iv), NULL, 0,
+                                        plain, sizeof(plain), tag, sizeof(tag), out, &n) && !n &&
+           unchanged(out, sizeof(out), 0xa5) && unchanged(tag, sizeof(tag), 0x5a);
+}
+
+static bool check_encodings(bool negative)
+{
+    // RFC 4648 public base64 examples; elementary DER SEQUENCE(INTEGER 5).
+    // These objects are not certificates and have no trust semantics.
+    static const uint8_t text[] = "foo";
+    static const uint8_t encoded[] = "Zm9v";
+    uint8_t out[8], decoded[8];
+    memset(out, 0xa5, sizeof(out));
+    memset(decoded, 0xa5, sizeof(decoded));
+    size_t n = 0;
+    if (libspdm_encode_base64(text, NULL, 3, &n) || n != sizeof(encoded)) return false;
+    n = sizeof(out);
+    if (!libspdm_encode_base64(text, out, 3, &n) || n != 4 || memcmp(out, encoded, sizeof(encoded)) ||
+        !unchanged(out + sizeof(encoded), sizeof(out) - sizeof(encoded), 0xa5)) return false;
+    n = 0;
+    if (libspdm_decode_base64(encoded, NULL, 4, &n) || n != 3) return false;
+    n = sizeof(decoded);
+    if (!libspdm_decode_base64(encoded, decoded, 4, &n) || n != 3 || memcmp(decoded, text, 3) ||
+        !unchanged(decoded + 3, sizeof(decoded) - 3, 0xa5)) return false;
+    n = sizeof(decoded);
+    if (!libspdm_decode_base64((const uint8_t *)"Zg==", decoded, 4, &n) || n != 1 || decoded[0] != 'f') return false;
+    n = sizeof(out);
+    if (!libspdm_encode_base64(NULL, out, 0, &n) || n) return false;
+    uint8_t der[] = {0x30, 0x03, 0x02, 0x01, 0x05};
+    uint8_t *cursor = der;
+    n = 0;
+    if (!libspdm_asn1_get_tag(&cursor, der + sizeof(der), &n, 0x30) || n != 3 || cursor != der + 2 ||
+        !libspdm_asn1_get_tag(&cursor, der + sizeof(der), &n, 0x02) || n != 1 || cursor != der + 4 || *cursor != 5)
+        return false;
+    if (!negative) return true;
+    // Capacity and malformed-input failures cannot publish a partial result.
+    memset(out, 0xa5, sizeof(out));
+    n = 4;
+    if (libspdm_encode_base64(text, out, 3, &n) || n != 5 || !unchanged(out, sizeof(out), 0xa5)) return false;
+    n = 2;
+    if (libspdm_decode_base64(encoded, out, 4, &n) || n != 3 || !unchanged(out, sizeof(out), 0xa5)) return false;
+    n = sizeof(out);
+    if (libspdm_decode_base64((const uint8_t *)"%?==", out, 4, &n) || n || !unchanged(out, sizeof(out), 0xa5)) return false;
+    cursor = der;
+    n = 123;
+    if (libspdm_asn1_get_tag(&cursor, der + sizeof(der), &n, 0x02) || cursor != der || n != 123 ||
+        libspdm_asn1_get_tag(&cursor, der + 2, &n, 0x30) || cursor != der || n != 123 ||
+        libspdm_asn1_get_tag(&cursor, der + sizeof(der), &n, 0x100) || cursor != der || n != 123) return false;
+    uint8_t malformed[] = {0x30, 0x82, 0x01};
+    cursor = malformed;
+    return !libspdm_asn1_get_tag(&cursor, malformed + sizeof(malformed), &n, 0x30) && cursor == malformed && n == 123;
+}
+
 // Positive vector path used by the host-only allocation-failure harness. Its
 // successful operations must not become success if any allocation fails.
 int neko_nv_spdm_check_vectors(void)
 {
-    return check_hashes() && check_hmac() && check_hkdf() && check_gcm(false);
+    return check_hashes() && check_hmac() && check_hkdf() && check_gcm(false) &&
+           check_hmac_all_extract(false) && check_gcm_nonprealloc(false) && check_encodings(false);
 }
 
 int neko_nv_spdm_check(void)
 {
-    return check_hashes() && check_hmac() && check_hkdf() && check_gcm(true);
+    return check_hashes() && check_hmac() && check_hkdf() && check_gcm(true) &&
+           check_hmac_all_extract(true) && check_gcm_nonprealloc(true) && check_encodings(true);
 }
