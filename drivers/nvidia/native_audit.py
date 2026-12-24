@@ -238,6 +238,12 @@ COMPILED_REPLACEMENTS = {
                        ("threadStateGlobalAlloc", "threadStateGlobalFree", "neko_nv_thread_native_idle")),
     "os_stubs.o": ("os-stubs-native.o", "os_stubs.c",
                    ("osInitGetAcpiTable", "osGetAcpiTable")),
+    "rs_server.o": ("rs-server-native.o", "rs_server.c",
+                    ("serverConstruct", "serverDestruct", "serverAllocClient", "serverFreeResourceTree",
+                     "neko_nv_server_storage_cold", "neko_nv_server_storage_empty",
+                     "neko_nv_server_fixture_destroy")),
+    "sharing.o": ("sharing-native.o", "sharing.c",
+                 ("serverInitGlobalSharePolicies", "serverShareResourceLookupLockFlags")),
     "osinit.o": ("osinit-registry-native.o", "osinit.c",
                  ("osRmInitRm", "RmShutdownRm", "osAttachGpu")),
     "rmapi.o": ("rmapi-lock-native.o", "rmapi.c",
@@ -337,6 +343,57 @@ def gpu_lock_provenance(manifest, source_dir, raw_by_name):
                                                        "neko_nv_gpu_lock_alloc_fault"))):
         raise RuntimeError("unverified exact native global GPU-lock fixture/derivative")
     return {obj.name: row}
+
+
+# Actual private resource-server storage is retained in the signed adapter;
+# its two complete vendor derivatives replace exactly the corresponding raw
+# units. Full clients, authorization and catalogue are never signed roots.
+SERVER_BOOT_UNITS = {
+    "rs-server-native.o": ("rs_server.c", "src/libraries/resserv/src/rs_server.c",
+        "05686ef2fd24b3744c958b6ff0826376cfef42d64076243eda1b2c22c5c5f48d"),
+    "sharing-native.o": ("sharing.c", "src/kernel/rmapi/sharing.c",
+        "5a5ae078e433e4d816d94edc7cc13157b7e1a2c2bdb953a3bc20c54646679634"),
+}
+SERVER_BOOT_EVIDENCE = {
+    "src/libraries/containers/list.c":
+        "3758b82c26dd95daa47be41a6bbe9ffb690b417d1599182b5fdc77fd6e298edc",
+}
+
+
+def server_boot_provenance(manifest, source_dir, raw_by_name):
+    selected = set(raw_by_name) & set(SERVER_BOOT_UNITS)
+    helper = raw_by_name.get("server_boot.o")
+    if not selected and not helper:
+        if manifest:
+            raise RuntimeError("server storage manifest without actual derivatives")
+        return {}
+    if selected != set(SERVER_BOOT_UNITS) or not helper or not manifest:
+        raise RuntimeError("both exact server storage derivatives, fixture and provenance required")
+    data = json.loads(manifest.read_text())
+    rows = data.get("units", [])
+    if (data.get("vendor_version") != "620.73.04" or
+            data.get("generator_sha256") != hashlib.sha256(
+                (source_dir / "server_boot_patch.py").read_bytes()).hexdigest() or
+            data.get("evidence_inputs") != SERVER_BOOT_EVIDENCE or
+            len(rows) != len(SERVER_BOOT_UNITS) or not source_identity(helper, "server_boot.c") or
+            not all(nm(helper).get(n) == "T" for n in ("neko_nv_server_boot_check",
+                "neko_nv_server_boot_clean", "neko_nv_server_fixture_owns", "neko_nv_server_alloc_fault"))):
+        raise RuntimeError("unverified exact server storage generator/fixture provenance")
+    result = {}
+    for obj, (generated, original, pinned) in SERVER_BOOT_UNITS.items():
+        matches = [r for r in rows if r.get("generated") == generated]
+        if len(matches) != 1:
+            raise RuntimeError(f"ambiguous server storage derivative provenance: {generated}")
+        row = matches[0]
+        artifact = raw_by_name[obj]
+        if (manifest.resolve().parent.parent != artifact.resolve().parent or
+                helper.resolve().parent != artifact.resolve().parent or
+                row.get("original") != original or row.get("original_sha256") != pinned or
+                row.get("generated_sha256") != hashlib.sha256(
+                    (manifest.parent / generated).read_bytes()).hexdigest() or not row.get("changes")):
+            raise RuntimeError(f"unverified exact server storage derivative: {obj}")
+        result[obj] = {**row, "pinned_evidence_inputs": data["evidence_inputs"]}
+    return result
 
 
 # Raw-only exact status correction, with unchanged pinned caller proof.
@@ -589,7 +646,7 @@ def annotate_raw_link(raw_link, kernel):
 
 def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=None,
                gpu_lock_manifest=None, rmapi_cache_manifest=None, rmapi_lock_manifest=None,
-               osinit_registry_manifest=None):
+               osinit_registry_manifest=None, server_boot_manifest=None):
     raw_by_name = {p.name: p for p in raw}
     raw_names = set(raw_by_name)
     provenance = native_init_provenance(native_init_manifest, source_dir, raw_by_name)
@@ -597,6 +654,19 @@ def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=No
     provenance.update(rmapi_cache_provenance(rmapi_cache_manifest, source_dir, raw_by_name))
     provenance.update(rmapi_lock_provenance(rmapi_lock_manifest, source_dir, raw_by_name))
     provenance.update(osinit_registry_provenance(osinit_registry_manifest, source_dir, raw_by_name))
+    provenance.update(server_boot_provenance(server_boot_manifest, source_dir, raw_by_name))
+    if "rs-server-native.o" in raw_names:
+        for name, source, exports, private in (
+            ("rs_server.o", "rs_server.c", ("serverConstruct", "serverDestruct", "serverAllocClient",
+                                            "serverFreeResourceTree"), "neko_nv_server_storage_cold"),
+            ("sharing.o", "sharing.c", ("serverInitGlobalSharePolicies",
+                                        "serverShareResourceLookupLockFlags"), "neko_nv_server_alloc_fault"),
+        ):
+            originals = [p for p in vendor_units if p.name == name]
+            if (len(originals) != 1 or not source_identity(originals[0], source) or
+                    not all(nm(originals[0]).get(n) == "T" for n in exports) or
+                    private in set(nm(originals[0])) | set(nm(originals[0], undefined=True))):
+                raise RuntimeError(f"expected exactly one original pinned server storage unit: {name}")
     if "osinit-registry-native.o" in raw_names:
         originals = [p for p in vendor_units if p.name == "osinit.o"]
         if (len(originals) != 1 or not source_identity(originals[0], "osinit.c") or
@@ -777,6 +847,7 @@ def main():
     ap.add_argument("--rmapi-cache-manifest", type=Path)
     ap.add_argument("--rmapi-lock-manifest", type=Path)
     ap.add_argument("--osinit-registry-manifest", type=Path)
+    ap.add_argument("--server-boot-manifest", type=Path)
     ap.add_argument("providers", type=Path, nargs="*")
     a = ap.parse_args()
     if a.self_test:
@@ -884,6 +955,25 @@ def main():
              "_ZN4neko8user_pin7releaseEPKvRNS0_5LeaseEPNS0_11ReleaseInfoE")},
         "exact_vendor_cpu_pin_provider_raw_only": ("user_pages_os.o" in {p.name for p in raw_only}),
         "limitation": "actual native private realized user-page ownership and retained CPU-only backing lease; signed no-GPU integration diagnostic uses private aliases, exact vendor pin/unpin raw only, no NVIDIA RM registration/import authorization, DMA mapping, foreign process or arbitrary physical address"})
+    if any(p.name == "rs-server-native.o" for p in a.raw_provider):
+        server_roots = {"serverConstruct", "serverInitGlobalSharePolicies",
+                        "neko_nv_server_storage_cold", "neko_nv_server_storage_empty",
+                        "neko_nv_server_fixture_destroy", "neko_nv_server_boot_check",
+                        "neko_nv_server_boot_clean", "neko_nv_server_fixture_owns"}
+        retained = sorted(server_roots & set(prelink) & set(final))
+        if set(retained) != server_roots:
+            raise RuntimeError("actual signed private empty resource-server storage incomplete")
+        full_entrypoints = {"serverDestruct", "serverFreeResourceTree", "serverAllocClient",
+                            "serverFreeClient", "serverFreeDomain", "serverAllocResource",
+                            "serverSetClientHandleBase", "serverTopLock_Prologue",
+                            "serverTopLock_Epilogue", "RsResInfoInitialize", "rmapiLockAcquire"}
+        if full_entrypoints & (set(prelink) | set(final)):
+            raise RuntimeError("full resource-server/client/catalog operation retained in signed probe")
+        report["native_foundations"].append({
+            "facility": "pinned-private-empty-resource-server-storage",
+            "retained_private_lifecycle_symbols": retained,
+            "raw_replacement_sources": [unit[1] for unit in SERVER_BOOT_UNITS.values()],
+            "limitation": "actual private storage, unchanged policy records, exact allocation rollback and empty destructor tail; no global server/client, rights, catalogue or full RM, raw full destructor not executed"})
     if any(p.name == "osinit-registry-native.o" for p in a.raw_provider):
         raise RuntimeError("raw-only OS registry derivative supplied as signed adapter input")
     if any(p.name == "osinit-registry-native.o" for p in raw_only):
@@ -968,7 +1058,8 @@ def main():
             raise RuntimeError("native upstream object manifest missing or incomplete")
         raw_inputs, replacements, raw_aliases, release_only = select_raw(
             vendor_units, a.raw_provider + raw_only, providers, a.source_dir, a.native_init_manifest,
-            a.gpu_lock_manifest, a.rmapi_cache_manifest, a.rmapi_lock_manifest, a.osinit_registry_manifest)
+            a.gpu_lock_manifest, a.rmapi_cache_manifest, a.rmapi_lock_manifest,
+            a.osinit_registry_manifest, a.server_boot_manifest)
         report["raw_combined_link"] = link_attempt(a.ld, a.out, raw_inputs, "raw-combined")
         report["raw_combined_link"]["vendor_unit_count"] = len(vendor_units)
         report["raw_combined_link"]["input_object_count"] = len(raw_inputs)

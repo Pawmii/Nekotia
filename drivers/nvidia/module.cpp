@@ -46,6 +46,7 @@
 #include "gpu_lock_boot.h"
 #include "rmapi_lock_boot.h"
 #include "rmapi_cache_os.h"
+#include "server_boot.h"
 
 using namespace neko;
 
@@ -262,6 +263,16 @@ bool check_base_resource_handoff() {
               neko_nv_control_events_absent();
     }
     if (ok) {
+        // Genuine private empty resource-server storage and the original
+        // policy-record constructor, no global server or client/catalogue.
+        ok = neko_nv_server_boot_check();
+        if (!neko_nv_server_boot_clean() || !neko_nv_registry_boot_clean())
+            panic("nvidia: private resource-server fixture left unverified native owner");
+        ok &= neko_nv_port_base_check() && neko_nv_caps_root_check() &&
+              neko_nv_log_sink_check() && neko_nv_log_vendor_absent() &&
+              neko_nv_control_events_absent();
+    }
+    if (ok) {
         // Actual NvLog/TLS reference and DBG lock, before any global
         // thread-state database. Check actual nested reference and lock
         // identity, and distinct native sink + root ownership.
@@ -292,6 +303,8 @@ bool check_base_resource_handoff() {
         panic("nvidia: RM API lock owner still live before base rollback");
     if (!neko_nv_rmapi_cache_boot_clean())
         panic("nvidia: RMAPI cache owner still live before base rollback");
+    if (!neko_nv_server_boot_clean())
+        panic("nvidia: private resource-server storage still live before base rollback");
     if (vendor && !neko_nv_log_vendor_stop()) return false;
     if (root && !neko_nv_caps_root_stop()) return false;
     if (sink && !neko_nv_log_sink_stop()) return false;
@@ -494,6 +507,8 @@ int64_t driver_load() {
             panic("nvidia: RM API lock still owned at failed module load");
         if (!neko_nv_rmapi_cache_boot_clean())
             panic("nvidia: RMAPI cache still owned at failed module load");
+        if (!neko_nv_server_boot_clean())
+            panic("nvidia: private resource-server storage still owned at failed module load");
     }
     return status;
 }
