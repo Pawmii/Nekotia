@@ -21,7 +21,7 @@ endif
 NV_TEST := $(BUILD)/linux/nvtest
 $(NV_TEST): tests/drivers/nvidia/nvtest.c drivers/nvidia/build.mk
 	@mkdir -p $(@D)
-	$(NEKO_CC) -O2 -Wall -DEXPECT_FW_MASK=$(if $(NV_FIRMWARE),3,0) $< -o $@
+	$(NEKO_CC) -O2 -Wall -DEXPECT_FW_MASK=$(if $(NV_FIRMWARE),3,0) -DNEKO_NV_FW_REJECTION=$(if $(NV_FW_REJECTION),$(NV_FW_REJECTION),0) $< -o $@
 
 .PHONY: check-nvidia
 check-nvidia: $(MOD)/nvidia.rm.o $(MOD)/nvidia.sys
