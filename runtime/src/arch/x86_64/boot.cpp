@@ -6,6 +6,8 @@
 #include <limine.h>
 
 #include "arch.hpp"
+#include "deadline_timer_internal.hpp"
+#include <neko/deadline_timer.hpp>
 
 #include <neko/block.hpp>
 #include <neko/display.hpp>
@@ -199,6 +201,57 @@ void init_modules() {
     }
 }
 
+// Explicit integration profiles only. Do not map or program HPET in ordinary
+// boots, even if ACPI advertises a comparator. Verify the complete physical
+// page against the original Limine memory inventory, not truncated RAM list.
+bool boot_token(const char* wanted) {
+    const char* cursor = g_cmdline;
+    const auto separator = [](char c) { return c == ' ' || c == '\t'; };
+    while (*cursor) {
+        if (separator(*cursor)) { ++cursor; continue; }
+        const char* start = cursor;
+        while (*cursor && !separator(*cursor)) ++cursor;
+        size_t length = size_t(cursor - start);
+        if (neko::str::length(wanted) == length && !neko::mem::compare(wanted, start, length)) return true;
+    }
+    return false;
+}
+bool deadline_aperture_unclaimed(uint64_t phys) {
+    auto* map = memmap_request.response;
+    if (!map || !phys || (phys & 4095) || phys > ~uint64_t(0) - 4096 ||
+        map->entry_count > 4096) return false;
+    for (uint64_t i = 0; i < map->entry_count; ++i) {
+        const auto* e = map->entries[i];
+        if (!e || e->length > ~uint64_t(0) - e->base) return false;
+        // An ACPI-attested MMIO hole or reserved range is not PMM-owned RAM.
+        // Reject every overlapping usable/reclaimable/ACPI/kernel/framebuffer
+        // or unrecognized range, even if another firmware entry says reserved.
+        if (e->length && e->base < phys + 4096 && e->base + e->length > phys &&
+            e->type != LIMINE_MEMMAP_RESERVED) return false;
+    }
+    return true;
+}
+void deadline_integration_profile() {
+    using namespace neko;
+    using deadline::arch::Profile;
+    if (!sysinfo::integration_test_requested()) return;
+    const bool present = boot_token("deadline-test"), absent = boot_token("deadline-absent-test"),
+               no_fsb = boot_token("deadline-no-fsb-test");
+    if (!present && !absent && !no_fsb) {
+        if (deadline::info().state != deadline::State::Disabled) power::test_exit(1);
+        term::write("deadline: inactive (default)\n");
+        return;
+    }
+    if (unsigned(present) + unsigned(absent) + unsigned(no_fsb) != 1) power::test_exit(1);
+    const auto hpet = deadline::arch::hpet_description();
+    const Profile profile = present ? Profile::Present : absent ? Profile::Absent : Profile::NoFsb;
+    const char* label = present ? "deadline-test" : absent ? "deadline-absent-test" : "deadline-no-fsb-test";
+    const bool ok = deadline::arch::selftest(profile, g_info.HhdmOffset,
+                                            hpet.present && deadline_aperture_unclaimed(hpet.phys));
+    term::write(label); term::write(ok ? ": PASS\n" : ": FAIL\n");
+    if (!ok) power::test_exit(1);
+}
+
 void init_interrupts() {
     neko::arch::MadtInfo madt;
     void* rsdp = rsdp_request.response ? rsdp_request.response->address : nullptr;
@@ -283,6 +336,7 @@ uint64_t g_kernel_stack_top = 0;
     neko::term::write(" of ");
     neko::term::write_udec(mp_request.response ? mp_request.response->cpu_count : 1);
     neko::term::write(" CPU(s) online\n");
+    deadline_integration_profile();
     neko::block::start_writeback();      // the block cache writes dirty lines back in the background
     neko::display::init(g_info.Screen);  // /dev/fb0: the bootloader's framebuffer (bootfb driver)
     neko::input::init();                 // /dev/input

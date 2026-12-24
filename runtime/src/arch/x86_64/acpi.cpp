@@ -3,6 +3,7 @@
 // Specification §8 and AMD IOMMU Specification #48882 §5.2 / ACPICA definitions.
 // No remapping unit registers are mapped, read, or programmed here.
 #include "arch.hpp"
+#include "deadline_timer_internal.hpp"
 #include <neko/acpi_namespace.hpp>
 #include <neko/pci.hpp>
 #include <neko/dma_topology.hpp>
@@ -556,6 +557,7 @@ bool parser_selftest() {
 } // namespace
 
 bool acpi_init(void* rsdp_ptr, uint64_t hhdm, MadtInfo& out) {
+    deadline::arch::publish_hpet({}, false);
     root_complete = dmar_seen = ivrs_seen = topology_invalid = false;
     topo = {};
     s0_idle = system_facts::Fact::Unknown;
@@ -587,7 +589,8 @@ bool acpi_init(void* rsdp_ptr, uint64_t hhdm, MadtInfo& out) {
     root_complete = extended_valid && entries <= kMaxRootEntries;
     if (entries > kMaxRootEntries) entries = kMaxRootEntries;
     auto* list = reinterpret_cast<const uint8_t*>(root) + sizeof(SdtHeader);
-    bool madt = false, fadt_seen = false;
+    bool madt = false, fadt_seen = false, hpet_seen = false, hpet_valid = true;
+    deadline::arch::HpetDescription hpet{};
     uint32_t child_bytes = 0;
     for (size_t i = 0; i < entries; ++i) {
         uint64_t table_phys = xsdt ? u64(list + i * stride) : u32(list + i * stride);
@@ -620,6 +623,10 @@ bool acpi_init(void* rsdp_ptr, uint64_t hhdm, MadtInfo& out) {
             s0_idle = fadt_seen ? system_facts::Fact::Unknown :
                 system_facts::parse_fadt(reinterpret_cast<const uint8_t*>(h),h->length);
             fadt_seen = true;
+        } else if (sig(h->signature, "HPET")) {
+            if (hpet_seen || !deadline::arch::parse_hpet(reinterpret_cast<const uint8_t*>(h), h->length, hpet))
+                hpet_valid = false;
+            hpet_seen = true;
         } else if (dmar || ivrs) {
             // Multiple or conflicting descriptions are never interpreted as
             // a unique topology; leave ordinary boot and remapping state alone.
@@ -630,6 +637,7 @@ bool acpi_init(void* rsdp_ptr, uint64_t hhdm, MadtInfo& out) {
             }
         }
     }
+    deadline::arch::publish_hpet(hpet, root_complete && hpet_valid);
     return madt && out.ioapic_count > 0;
 }
 } // namespace neko::arch
