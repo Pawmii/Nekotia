@@ -1,0 +1,287 @@
+// Persistent *software* state for the upstream nv_state_t ABI. Populate only
+// fields known from real read-only PCI/BOOT42 provenance. No RM private state,
+// GpuMgr registration, IRQ routing, BAR mappings, ownership, or DMA grant.
+#include <nv.h>
+#include <os-interface.h>
+#include "bridge.h"
+#include "port.h"
+#include "pci.h"
+#include "adapter_state.h"
+#include "dma_domain.h"
+
+#define NEKO_NV_ADAPTER_MAX 64u
+#define NEKO_NV_GA106_CHIP 0x176u
+
+struct NekoNvAdapterState {
+    nv_state_t native;
+    struct NekoNvPciSnapshot pci;
+    NvU32 boot42;
+    NvU32 chip_id;
+};
+
+// Serialized by module load/failure cleanup and its private diagnostic path.
+// No RM worker/IRQ/user context can see this table; real ownership is absent.
+static struct NekoNvAdapterState *adapters[NEKO_NV_ADAPTER_MAX];
+
+static int member(const struct NekoNvAdapterState *state)
+{
+    if (!state) return 0;
+    for (NvU32 i = 0; i < NEKO_NV_ADAPTER_MAX; ++i)
+        if (adapters[i] == state) return 1;
+    return 0;
+}
+
+static int valid_bar(const struct NekoNvPciSnapshot *p, NvU32 n)
+{
+    const struct NekoNvPciBarSnapshot *bar = &p->bars[n];
+    if (bar->slot >= 6 || !bar->address || bar->address >= (1ull << 52) ||
+        bar->size < NV_RM_PAGE_SIZE || bar->size > (1ull << 52) - bar->address ||
+        (bar->size & (bar->size - 1)) || (bar->address & (bar->size - 1)) ||
+        (bar->flags & ~(NEKO_NV_PCI_BAR_64 | NEKO_NV_PCI_BAR_PREFETCH)))
+        return 0;
+    NvU32 raw = p->config[4 + bar->slot];
+    NvU64 base = raw & NVRM_PCICFG_BAR_ADDR_MASK;
+    if ((raw & NVRM_PCICFG_BAR_REQTYPE_MASK) != NVRM_PCICFG_BAR_REQTYPE_MEMORY ||
+        !!(raw & 8) != !!(bar->flags & NEKO_NV_PCI_BAR_PREFETCH))
+        return 0;
+    if (bar->flags & NEKO_NV_PCI_BAR_64)
+    {
+        if (bar->slot >= 5 ||
+            (raw & NVRM_PCICFG_BAR_MEMTYPE_MASK) != NVRM_PCICFG_BAR_MEMTYPE_64BIT)
+            return 0;
+        base |= (NvU64)p->config[5 + bar->slot] << 32;
+    }
+    else if ((raw & NVRM_PCICFG_BAR_MEMTYPE_MASK) != 0 || bar->address >= (1ull << 32) ||
+             bar->size > (1ull << 32) - bar->address)
+        return 0;
+    if (base != bar->address) return 0;
+    if (!n) return bar->slot == 0; // actual BAR0 BOOT42 probe
+    // Ascending resource slot order, skipping the second half of a 64-bit BAR.
+    const struct NekoNvPciBarSnapshot *prev = &p->bars[n - 1];
+    if (bar->slot <= prev->slot + !!(prev->flags & NEKO_NV_PCI_BAR_64)) return 0;
+    for (NvU32 j = 0; j < n; ++j)
+    {
+        const struct NekoNvPciBarSnapshot *other = &p->bars[j];
+        if (bar->address < other->address + other->size && other->address < bar->address + bar->size)
+            return 0;
+    }
+    return 1;
+}
+
+// Pure metadata conversion. Linux's nv-pci.c places the actual first valid
+// memory aperture in REG and the following two valid memory apertures in FB and
+// IMEM. Raw slots, sizes, flags and addresses must match the checked snapshot.
+// Do not copy the pre-ownership config snapshot into nv->pci_cfg_space (that is
+// a saved configuration used by error recovery after full probe).
+static int convert(const struct NekoNvPciSnapshot *p, nv_state_t *nv)
+{
+    if (!p || !nv || p->index >= NEKO_NV_ADAPTER_MAX ||
+        p->domain > 0xFFFFu || p->slot >= 32 || p->function >= 8 ||
+        p->vendor != 0x10DE || p->device != 0x2504 ||
+        !neko_nv_match(p->class_code, p->subclass, p->vendor, p->device,
+                       p->subsystem_vendor, p->subsystem_device) ||
+        p->config[0] != ((NvU32)p->device << 16 | p->vendor) ||
+        !(p->config[1] & 2) || // the actual read-only probe needed memory decoding
+        p->config[2] != ((NvU32)p->class_code << 24 | (NvU32)p->subclass << 16 |
+                         (NvU32)p->prog_if << 8 | p->revision) ||
+        ((p->config[3] >> 16) & 0x7F) != 0 ||
+        p->config[11] != ((NvU32)p->subsystem_device << 16 | p->subsystem_vendor) ||
+        (NvU16)p->config[15] != ((NvU16)p->irq_pin << 8 | p->irq_line))
+        return 0;
+    for (NvU32 n = 0; n < NV_GPU_NUM_BARS; ++n)
+        if (!valid_bar(p, n)) return 0;
+    __builtin_memset(nv, 0, sizeof(*nv));
+    nv->pci_info.domain = p->domain;
+    nv->pci_info.bus = p->bus;
+    nv->pci_info.slot = p->slot;
+    nv->pci_info.function = p->function;
+    nv->pci_info.vendor_id = p->vendor;
+    nv->pci_info.device_id = p->device;
+    nv->subsystem_vendor = p->subsystem_vendor;
+    nv->subsystem_id = p->subsystem_device;
+    for (NvU32 n = 0; n < NV_GPU_NUM_BARS; ++n)
+    {
+        nv->bars[n].offset = NVRM_PCICFG_BAR_OFFSET(p->bars[n].slot);
+        nv->bars[n].cpu_address = p->bars[n].address;
+        nv->bars[n].size = p->bars[n].size;
+    }
+    nv->regs = &nv->bars[NV_GPU_BAR_INDEX_REGS];
+    nv->fb = &nv->bars[NV_GPU_BAR_INDEX_FB];
+    nv->cpu_numa_node_id = -1; // no host NUMA association established
+    __builtin_memcpy(nv->cached_gpu_info.vbios_version, "??.??.??.??.??", 15);
+    // handle, os_state and DMA pending descriptor are bound only to a real
+    // live enumerated function by create(). Interrupt_line, gpu_id, flags,
+    // priv, iovaspace, queue, all maps and grant mask remain uninitialized.
+    return 1;
+}
+
+static int metadata_matches(const nv_state_t *nv, const struct NekoNvPciSnapshot *p)
+{
+    if (nv->pci_info.domain != p->domain || nv->pci_info.bus != p->bus ||
+        nv->pci_info.slot != p->slot || nv->pci_info.function != p->function ||
+        nv->pci_info.vendor_id != p->vendor || nv->pci_info.device_id != p->device ||
+        nv->subsystem_vendor != p->subsystem_vendor || nv->subsystem_id != p->subsystem_device ||
+        nv->regs != &nv->bars[NV_GPU_BAR_INDEX_REGS] ||
+        nv->fb != &nv->bars[NV_GPU_BAR_INDEX_FB] ||
+        nv->flags != 0 || nv->priv || nv->queue || nv->event_spinlock || nv->event_list ||
+        nv->gpu_id || nv->interrupt_line || nv->dma_mask || nv->niso_dma_dev)
+        return 0;
+    for (NvU32 n = 0; n < NV_GPU_NUM_BARS; ++n)
+    {
+        const nv_aperture_t *bar = &nv->bars[n];
+        if (bar->offset != NVRM_PCICFG_BAR_OFFSET(p->bars[n].slot) ||
+            bar->cpu_address != p->bars[n].address || bar->size != p->bars[n].size ||
+            bar->map || bar->map_u) return 0;
+    }
+    for (NvU32 n = 0; n < NVRM_PCICFG_NUM_DWORDS; ++n)
+        if (nv->pci_cfg_space[n] != 0) return 0;
+    return 1;
+}
+
+struct NekoNvAdapterState *neko_nv_adapter_create(uint32_t index, uint32_t boot42)
+{
+    if (index >= NEKO_NV_ADAPTER_MAX || adapters[index]) return NULL;
+    struct NvChip chip = {0};
+    struct NekoNvPciSnapshot p = {0};
+    if (!neko_nv_chip(boot42, &chip) || chip.id != NEKO_NV_GA106_CHIP ||
+        neko_nv_pci_snapshot(index, &p) != NEKO_NV_PCI_OK || !p.handle)
+        return NULL;
+    struct NekoNvAdapterState *state = neko_nv_alloc(sizeof(*state));
+    if (!state) return NULL;
+    __builtin_memset(state, 0, sizeof(*state));
+    if (!convert(&p, &state->native))
+    {
+        neko_nv_free(state);
+        return NULL;
+    }
+    state->pci = p;
+    state->boot42 = boot42;
+    state->chip_id = chip.id;
+    state->native.handle = p.handle;
+    state->native.os_state = state;
+    // Worker #18 records the vendor-reported DMA width on this genuine
+    // native nv_state_t, domain-unbound. This must not activate a usable mask.
+    if (neko_nv_dma_attach_pending(&state->native, chip.id) != NV_OK ||
+        state->native.dma_mask != 0)
+    {
+        if (state->native.dma_dev) neko_nv_dma_detach_pending(&state->native);
+        if (!state->native.dma_dev) neko_nv_free(state);
+        else neko_nv_log("[nvidia] failed pending DMA state quarantined\n");
+        return NULL;
+    }
+    uint32_t bits;
+    uint64_t ceiling;
+    if (!metadata_matches(&state->native, &p) ||
+        !neko_nv_dma_pending_request(&state->native, &bits, &ceiling) ||
+        bits != 47 || ceiling != ((1ull << 47) - 1))
+    {
+        neko_nv_dma_detach_pending(&state->native);
+        if (!state->native.dma_dev) neko_nv_free(state);
+        else neko_nv_log("[nvidia] failed pending DMA state quarantined\n");
+        return NULL;
+    }
+    adapters[index] = state;
+    return state;
+}
+
+nv_state_t *neko_nv_adapter_native(struct NekoNvAdapterState *state)
+{
+    return member(state) ? &state->native : NULL;
+}
+
+void neko_nv_adapter_destroy(struct NekoNvAdapterState *state)
+{
+    if (!member(state)) return;
+    // This teardown only applies to software-only preattach state.
+    if (!metadata_matches(&state->native, &state->pci) || state->native.os_state != state ||
+        state->native.handle != state->pci.handle)
+    {
+        neko_nv_log("[nvidia] refusing preattach state destruction after ownership change\n");
+        return;
+    }
+    neko_nv_dma_detach_pending(&state->native);
+    if (state->native.dma_dev)
+    {
+        neko_nv_log("[nvidia] preattach DMA descriptor could not be detached\n");
+        return;
+    }
+    adapters[state->pci.index] = NULL;
+    state->native.handle = NULL;
+    state->native.os_state = NULL;
+    neko_nv_free(state);
+}
+
+int neko_nv_adapter_state_check(const struct NekoNvAdapterState *state)
+{
+    if (!member(state) || state->chip_id != NEKO_NV_GA106_CHIP ||
+        state->native.os_state != state || !state->native.dma_dev ||
+        state->native.handle != state->pci.handle || !state->native.handle)
+        return 0;
+    struct NekoNvPciSnapshot live = {0};
+    if (neko_nv_pci_snapshot(state->pci.index, &live) != NEKO_NV_PCI_OK ||
+        live.handle != state->pci.handle || !(live.config[1] & 2) ||
+        live.class_code != state->pci.class_code || live.subclass != state->pci.subclass ||
+        live.prog_if != state->pci.prog_if || live.revision != state->pci.revision ||
+        !metadata_matches(&state->native, &live))
+        return 0;
+    // The pending width remains a *requirement*, not a DMA grant.
+    uint32_t bits;
+    uint64_t ceiling;
+    return neko_nv_dma_pending_request(&state->native, &bits, &ceiling) &&
+           bits == 47 && ceiling == ((1ull << 47) - 1);
+}
+
+int neko_nv_adapter_conversion_check(void)
+{
+    // Explicitly synthetic descriptor exercising high BAR address handling and
+    // upper-half slot omission. No live PCI handle, DMA attachment or publication.
+    struct NekoNvPciSnapshot p = {0};
+    nv_state_t nv;
+    p.domain = 3;
+    p.bus = 0xAB;
+    p.slot = 28;
+    p.function = 1;
+    p.vendor = 0x10DE;
+    p.device = 0x2504;
+    p.subsystem_vendor = 0x1043;
+    p.subsystem_device = 0x1234;
+    p.class_code = 3;
+    p.irq_line = 11;
+    p.irq_pin = 1;
+    p.config[0] = (NvU32)p.device << 16 | p.vendor;
+    p.config[1] = 2;
+    p.config[2] = (NvU32)p.class_code << 24;
+    p.config[11] = (NvU32)p.subsystem_device << 16 | p.subsystem_vendor;
+    p.config[15] = (NvU32)p.irq_pin << 8 | p.irq_line;
+    p.bars[0] = (struct NekoNvPciBarSnapshot){ 0xC0000000ull, 0x1000000ull, 0, 0 };
+    p.bars[1] = (struct NekoNvPciBarSnapshot){ 0x10000000000ull, 0x200000000ull, 1,
+                                            NEKO_NV_PCI_BAR_64 | NEKO_NV_PCI_BAR_PREFETCH };
+    p.bars[2] = (struct NekoNvPciBarSnapshot){ 0x20000000000ull, 0x2000000ull, 3,
+                                            NEKO_NV_PCI_BAR_64 | NEKO_NV_PCI_BAR_PREFETCH };
+    p.config[4] = 0xC0000000;
+    p.config[5] = 0xC;
+    p.config[6] = 0x100;
+    p.config[7] = 0xC;
+    p.config[8] = 0x200;
+    if (!convert(&p, &nv) || !metadata_matches(&nv, &p) || nv.handle || nv.os_state || nv.dma_dev ||
+        nv.bars[0].offset != 0x10 || nv.bars[1].offset != 0x14 || nv.bars[2].offset != 0x1C)
+        return 0;
+    p.slot = 32;
+    if (convert(&p, &nv)) return 0;
+    p.slot = 28;
+    p.config[6] ^= 1;
+    if (convert(&p, &nv)) return 0;
+    p.config[6] ^= 1;
+    p.bars[2].slot = 2; // invalid high half of BAR1
+    if (convert(&p, &nv)) return 0;
+    p.bars[2].slot = 3;
+    p.bars[2].size -= 1; // not a power-of-two hardware aperture
+    if (convert(&p, &nv)) return 0;
+    p.bars[2].size += 1;
+    p.bars[2].address = p.bars[1].address;
+    p.config[8] = p.config[6];
+    if (convert(&p, &nv)) return 0;
+    p.bars[2].address = 0x20000000000ull;
+    p.config[8] = 0x200;
+    return convert(&p, &nv) && metadata_matches(&nv, &p) && !nv.handle && !nv.os_state && !nv.dma_dev;
+}

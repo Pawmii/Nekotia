@@ -82,6 +82,97 @@ extern "C" NekoNvPciResult neko_nv_pci_write(void* handle, uint32_t off, uint32_
     return NEKO_NV_PCI_NOT_READY;
 }
 
+namespace {
+static_assert(uint32_t(pci::kBar64) == NEKO_NV_PCI_BAR_64);
+static_assert(uint32_t(pci::kBarPrefetchable) == NEKO_NV_PCI_BAR_PREFETCH);
+
+bool unique_aperture(uint32_t index, uint32_t slot, uint64_t address, uint64_t size) {
+    for (uint32_t i = 0; i < pci::count(); ++i) {
+        const auto* d = pci::get(i);
+        for (uint32_t b = 0; b < 6; ++b) {
+            if (i == index && b == slot) continue;
+            uint64_t base = d->bar_address[b], length = d->bar_size[b];
+            if (!base || !length || (d->bar_flags[b] & pci::kBarIo)) continue;
+            if (length > ~uint64_t(0) - base) return false;
+            if (address < base + length && base < address + size) return false;
+        }
+    }
+    return true;
+}
+} // namespace
+
+extern "C" NekoNvPciResult neko_nv_pci_snapshot(uint32_t index, NekoNvPciSnapshot* out) {
+    if (!out) return NEKO_NV_PCI_INVALID_ARGUMENT;
+    *out = {};
+    const auto* d = pci::get(index);
+    if (!d || !supported(*d)) return NEKO_NV_PCI_INVALID_DEVICE;
+    NekoNvPciSnapshot snap{};
+    snap.index = index;
+    snap.domain = d->segment;
+    snap.vendor = d->vendor_id;
+    snap.device = d->device_id;
+    snap.subsystem_vendor = d->subsystem_vendor;
+    snap.subsystem_device = d->subsystem_id;
+    snap.bus = d->bus;
+    snap.slot = d->device;
+    snap.function = d->function;
+    snap.class_code = d->class_code;
+    snap.subclass = d->subclass;
+    snap.prog_if = d->prog_if;
+    snap.revision = d->revision;
+    snap.irq_line = d->irq_line;
+    snap.irq_pin = d->irq_pin;
+    for (uint32_t n = 0; n < 16; ++n) {
+        auto r = result(pci::config_read(index, n * 4, 4, snap.config[n]));
+        if (r != NEKO_NV_PCI_OK) return r;
+    }
+    if (snap.config[0] != (uint32_t(snap.device) << 16 | snap.vendor) ||
+        snap.config[2] != (uint32_t(snap.class_code) << 24 | uint32_t(snap.subclass) << 16 |
+                          uint32_t(snap.prog_if) << 8 | snap.revision) ||
+        ((snap.config[3] >> 16) & 0x7F) != 0 ||
+        snap.config[11] != (uint32_t(snap.subsystem_device) << 16 | snap.subsystem_vendor) ||
+        uint16_t(snap.config[15]) != uint16_t(uint16_t(snap.irq_pin) << 8 | snap.irq_line))
+        return NEKO_NV_PCI_GONE;
+
+    uint32_t count = 0;
+    for (uint32_t b = 0; b < 6; ++b) {
+        uint64_t address = d->bar_address[b], size = d->bar_size[b];
+        uint32_t f = d->bar_flags[b], raw = snap.config[4 + b];
+        if (!size) {
+            // Unimplemented or upper half entries have no independent resource.
+            if (address || f) return NEKO_NV_PCI_IO;
+            continue;
+        }
+        if (f & pci::kBarIo) {
+            if (!(raw & 1) || address != (raw & ~3u)) return NEKO_NV_PCI_GONE;
+            continue;
+        }
+        if (!address || address >= (1ull << 52) || size > (1ull << 52) - address ||
+            size < pmm::kPageSize || (size & (size - 1)) || (address & (size - 1)) ||
+            (f & ~(pci::kBar64 | pci::kBarPrefetchable)) || (raw & 1) ||
+            bool(raw & 8) != bool(f & pci::kBarPrefetchable))
+            return NEKO_NV_PCI_UNSUPPORTED;
+        uint32_t raw_type = (raw >> 1) & 3;
+        uint64_t live_base = raw & ~0xFu;
+        if (f & pci::kBar64) {
+            if (raw_type != 2 || b >= 5 || d->bar_size[b + 1] || d->bar_address[b + 1] || d->bar_flags[b + 1])
+                return NEKO_NV_PCI_UNSUPPORTED;
+            live_base |= uint64_t(snap.config[5 + b]) << 32;
+        } else if (raw_type != 0 || address >= (1ull << 32) || size > (1ull << 32) - address) return NEKO_NV_PCI_UNSUPPORTED;
+        if (live_base != address) return NEKO_NV_PCI_GONE;
+        if (count >= 3 || !unique_aperture(index, b, address, size)) return NEKO_NV_PCI_UNSUPPORTED;
+        snap.bars[count++] = {address, size, b, f};
+        if (f & pci::kBar64) ++b;
+    }
+    // Upstream Linux selects REG then FB and IMEM from the first three valid
+    // memory resources. For this target the real BOOT42 probe used BAR0 REG.
+    if (count != 3 || snap.bars[0].slot != 0) return NEKO_NV_PCI_UNSUPPORTED;
+    snap.handle = neko_nv_pci_open(snap.domain, snap.bus, snap.slot, snap.function, nullptr, nullptr);
+    if (!snap.handle) return NEKO_NV_PCI_GONE;
+    *out = snap;
+    return NEKO_NV_PCI_OK;
+}
+
 extern "C" int neko_nv_pci_check() {
     using R = pci::ConfigResult;
     // A QEMU run exercises real HAL access to its enumerated devices, with
@@ -114,7 +205,9 @@ extern "C" int neko_nv_pci_check() {
         if (!supported(*d)) {
             // Even a pointer to a real unrelated PCI inventory entry must be rejected.
             void* handle = const_cast<pci::Device*>(d);
-            if (neko_nv_pci_read(handle, 0, 4, &value) != NEKO_NV_PCI_INVALID_DEVICE ||
+            NekoNvPciSnapshot snapshot{};
+            if (neko_nv_pci_snapshot(i, &snapshot) != NEKO_NV_PCI_INVALID_DEVICE ||
+                snapshot.handle || neko_nv_pci_read(handle, 0, 4, &value) != NEKO_NV_PCI_INVALID_DEVICE ||
                 neko_nv_pci_write(handle, 4, 2, 0) != NEKO_NV_PCI_INVALID_DEVICE)
                 return 0;
         } else {
