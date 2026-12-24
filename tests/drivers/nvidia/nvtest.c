@@ -58,7 +58,8 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, 0xd028, &wrong) == -1 && errno == EFAULT && wrong == 0x12345678);
     CHECK(ioctl(fd, 0xd028, NULL) == -1 && errno == EFAULT);
     CHECK(ioctl(fd, 0xd028, &readonly) == -1 && errno == EFAULT);
-    CHECK(ioctl(fd, 0xd029, 0UL) == 1);
+    CHECK(ioctl(fd, 0xd029, no_gpu ? 1UL : 0UL) == 1);
+    if (no_gpu) puts("nvtest: QEMU pci-testdev BAR mapping and teardown passed");
     CHECK(ioctl(fd, 0xd02a, 0UL) == !!(EXPECT_FW_MASK & 2));
     for (int i = 0; i < 16; ++i) {
         CHECK(ioctl(fd, 0xd022, 0) == 1);
