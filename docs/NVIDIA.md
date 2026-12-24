@@ -1106,6 +1106,22 @@ QEMU status **1**; архив `build/nvidia-experiments/pxe-keep-iommu-203bc29/`
 activation и права на DMA не выдавались; UEFI не проверен. Эксперимент
 не входит в рабочую сборку и не является аппаратной вехой RTX.
 
+**Отказ при измерении firmware-source facts BIOS.** Отдельный
+эксперимент `92ee4e6` вновь подтвердил Keep IOMMU, фактический terminal
+PIO NIC STOP/quarantine и прежние `READABLE IDLE FACTS ONLY` с retirement
+RO apertures. Два измерения firmware-source регистров совпали: SMI
+enable/status **33/0**, категория APM latch `unknown/call32`, TCO
+control/status1/status2/counter/configured ticks **0/0/0/0/4**.
+Configured 4 — значение конфигурации, не измерение фактического
+отсчёта или подтверждение HALT. Итоговый точный маркер
+`REFUSED: APM latched command not proven non-call32`, QEMU status **3**;
+независимо от этого TCO не подтверждён остановленным. Архив
+`build/nvidia-experiments/pxe-firmware-facts-92ee4e6/`. Никакой записи
+или отключения firmware control, ослабления критериев либо fallback
+для принятия неизвестного состояния. Нет доказательства скрытого
+состояния/drain, допуска владельца или DMA, UEFI не проверен. Это
+сохранённый лабораторный отрицательный результат, не этап готовности RTX.
+
 **Отдельный тест Intel IOMMU.** `make test-nvidia-intel-iommu` использует q35,
 `-device intel-iommu`, PCI testdev и отдельное дерево `build/nvidia-intel-iommu/`,
 без прошивок NVIDIA. В обоих логах BIOS/UEFI требуется `nvtest: verified DMA topology profile 1`.
