@@ -240,6 +240,11 @@ COMPILED_REPLACEMENTS = {
                        ("threadStateGlobalAlloc", "threadStateGlobalFree", "neko_nv_thread_native_idle")),
     "os_stubs.o": ("os-stubs-native.o", "os_stubs.c",
                    ("osInitGetAcpiTable", "osGetAcpiTable")),
+    "g_fabric_nvoc.o": ("g-fabric-native.o", "g_fabric_nvoc.c",
+                        ("__nvoc_objCreate_Fabric", "__nvoc_objCreateDynamic_Fabric", "__nvoc_ctor_Fabric", "__nvoc_dtor_Fabric")),
+    "fabric.o": ("fabric-native.o", "fabric.c",
+                 ("fabricConstruct_IMPL", "fabricDestruct_IMPL", "fabricImportCacheInsert_IMPL", "fabricPostEventsV2_IMPL",
+                  "neko_nv_fabric_child_storage_is")),
     "g_gpu_mgr_nvoc.o": ("g-gpumgr-native.o", "g_gpu_mgr_nvoc.c",
                          ("__nvoc_objCreate_OBJGPUMGR", "__nvoc_objCreateDynamic_OBJGPUMGR",
                           "__nvoc_ctor_OBJGPUMGR", "__nvoc_dtor_OBJGPUMGR")),
@@ -505,6 +510,62 @@ def sys_child_provenance(manifest, source_dir, raw_by_name):
                 fault_hook not in nm(obj, undefined=True) or
                 (cls and not all(nm(obj).get(n) == "R" for n in sys_child_class_metadata(cls)))):
             raise RuntimeError(f"unverified actual NVOC child source derivative: {name}")
+        result[name] = {**row, "pinned_evidence_inputs": data["evidence_inputs"]}
+    return result
+
+
+# Actual Fabric class and sentinel-corrected constructor, with original
+# policy/assertions and empty real map/list ownership only in the probe.
+FABRIC_CHILD_UNITS = {
+    "g_fabric_nvoc.o": ("g-fabric-native.o", "generated/g_fabric_nvoc.c", "a63c02b9a2ec0eafc25afd3f2dc13ef367a0604a55bbad89c6773793c6c8def2", "Fabric"),
+    "fabric.o": ("fabric-native.o", "src/kernel/compute/fabric.c", "536f896a87c68ea8c9e515c70e4694e169e0f5a5d161ebc51f14e58949d66c4f", None),
+}
+FABRIC_CHILD_EVIDENCE = {
+    "generated/g_fabric_nvoc.h": "c919776632e9b2763d2f9d8a5493e76fe6ae92ddbc8b882a9a39792a77be45b0",
+    "generated/g_object_nvoc.c": "a2fda394bc0ca25a93c041b57492521c1d07dfb0adfd4a0198662866ce07ad9a",
+    "generated/g_object_nvoc.h": "8d962b70f3c988a27a0d5bf5ed7e0e38124f5ef87775602da063e8fecd749c8b",
+    "src/libraries/nvoc/src/runtime.c": "2ec8b55992388d74a8e11058f6d4aea8011f9905e21b9add850f3aa52c6109a1",
+    "src/kernel/core/system.c": "418f7bef6ca255f5a9e6a9e3cff2f011adfe6968b7f07d5ff5772c8ff5f41b29",
+    "src/libraries/containers/list.c": "3758b82c26dd95daa47be41a6bbe9ffb690b417d1599182b5fdc77fd6e298edc",
+    "src/libraries/containers/multimap.c": "76a1b6b323b7c1a183d3860cb3930dadb688ce545f8700e55ce58047f72827e7",
+    "src/libraries/containers/map.c": "40c3f3906053a4f13dd43bd9d03a079428d8c5346fabd7f399c9402dd9d2d77c",
+}
+
+
+def fabric_child_provenance(manifest, source_dir, raw_by_name):
+    names = {v[0] for v in FABRIC_CHILD_UNITS.values()}
+    present = names & set(raw_by_name)
+    helper = raw_by_name.get("fabric_child_boot.o")
+    if not present and not helper:
+        if manifest:
+            raise RuntimeError("private Fabric child manifest without actual providers")
+        return {}
+    if names != present or not helper or not manifest:
+        raise RuntimeError("both actual Fabric derivative units, fixture and provenance required")
+    data = json.loads(manifest.read_text())
+    rows = data.get("units", [])
+    if (data.get("vendor_version") != "620.73.04" or len(rows) != 2 or
+            data.get("generator_sha256") != hashlib.sha256(
+                (source_dir / "fabric_child_patch.py").read_bytes()).hexdigest() or
+            data.get("evidence_inputs") != FABRIC_CHILD_EVIDENCE or
+            not source_identity(helper, "fabric_child_boot.c") or
+            not all(nm(helper).get(n) == "T" for n in ("neko_nv_fabric_child_boot_check", "neko_nv_fabric_child_boot_clean",
+                "neko_nv_fabric_child_object_fault", "neko_nv_fabric_child_lock_fault"))):
+        raise RuntimeError("unverified actual private Fabric child generator/fixture/evidence")
+    by_original = {r.get("original"): r for r in rows}
+    result = {}
+    for original_name, (name, original, pinned, cls) in FABRIC_CHILD_UNITS.items():
+        obj = raw_by_name[name]
+        row = by_original.get(original, {})
+        generated = Path(original).name
+        hook = "neko_nv_fabric_child_object_fault" if cls else "neko_nv_fabric_child_lock_fault"
+        if (manifest.resolve().parent.parent != obj.resolve().parent or helper.resolve().parent != obj.resolve().parent or
+                row.get("generated") != generated or row.get("original_sha256") != pinned or
+                row.get("generated_sha256") != hashlib.sha256(
+                    (manifest.parent / generated).read_bytes()).hexdigest() or not row.get("changes") or
+                hook not in nm(obj, undefined=True) or
+                (cls and not all(nm(obj).get(n) == "R" for n in sys_child_class_metadata(cls)))):
+            raise RuntimeError(f"unverified actual Fabric source derivative: {name}")
         result[name] = {**row, "pinned_evidence_inputs": data["evidence_inputs"]}
     return result
 
@@ -938,7 +999,7 @@ def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=No
                gpu_lock_manifest=None, rmapi_cache_manifest=None, rmapi_lock_manifest=None,
                osinit_registry_manifest=None, server_boot_manifest=None, oplog_boot_manifest=None,
                system_export_manifest=None, rm_locks_manifest=None, sys_child_manifest=None,
-               gpumgr_child_manifest=None):
+               gpumgr_child_manifest=None, fabric_child_manifest=None):
     raw_by_name = {p.name: p for p in raw}
     raw_names = set(raw_by_name)
     provenance = native_init_provenance(native_init_manifest, source_dir, raw_by_name)
@@ -960,6 +1021,16 @@ def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=No
     provenance.update(system_export_provenance(system_export_manifest, source_dir, raw_by_name))
     provenance.update(sys_child_provenance(sys_child_manifest, source_dir, raw_by_name))
     provenance.update(gpumgr_child_provenance(gpumgr_child_manifest, source_dir, raw_by_name))
+    provenance.update(fabric_child_provenance(fabric_child_manifest, source_dir, raw_by_name))
+    if "g-fabric-native.o" in raw_names:
+        for name, (_, original, _, cls) in FABRIC_CHILD_UNITS.items():
+            originals = [p for p in vendor_units if p.name == name]
+            required = set(COMPILED_REPLACEMENTS[name][2]) - {"neko_nv_fabric_child_storage_is"}
+            if (len(originals) != 1 or not source_identity(originals[0], Path(original).name) or
+                    not all(nm(originals[0]).get(n) == "T" for n in required) or
+                    (cls and not all(nm(originals[0]).get(n) == "R" for n in sys_child_class_metadata(cls))) or
+                    {"neko_nv_fabric_child_object_fault", "neko_nv_fabric_child_lock_fault"} & set(nm(originals[0], undefined=True))):
+                raise RuntimeError(f"expected exactly one actual original pinned Fabric source: {name}")
     if "g-gpumgr-native.o" in raw_names:
         originals = [p for p in vendor_units if p.name == "g_gpu_mgr_nvoc.o"]
         if (len(originals) != 1 or not source_identity(originals[0], "g_gpu_mgr_nvoc.c") or
@@ -1202,6 +1273,7 @@ def main():
     ap.add_argument("--system-export-manifest", type=Path)
     ap.add_argument("--sys-child-manifest", type=Path)
     ap.add_argument("--gpumgr-child-manifest", type=Path)
+    ap.add_argument("--fabric-child-manifest", type=Path)
     ap.add_argument("providers", type=Path, nargs="*")
     a = ap.parse_args()
     if a.self_test:
@@ -1334,6 +1406,30 @@ def main():
             "retained_private_lifecycle_symbols": retained,
             "raw_replacement_source": RM_LOCKS_SOURCE,
             "limitation": "actual mandatory outer wrapper receipt and inner empty GPU-lock registry lifecycle, duplicate and independent owner refusal; legacy macros do not evaluate SYS in pinned basic model, no actual GPU lock acquisition or OBJSYS"})
+    if any(p.name == "g-fabric-native.o" for p in a.raw_provider):
+        fabric_metadata = sys_child_class_metadata("Fabric") | sys_child_class_metadata("Object")
+        fabric_roots = {"neko_nv_fabric_child_boot_check", "neko_nv_fabric_child_boot_clean",
+                        "neko_nv_fabric_child_object_fault", "neko_nv_fabric_child_lock_fault", "neko_nv_fabric_child_storage_is",
+                        "__nvoc_objCreateDynamic_Fabric", "__nvoc_dtor_Fabric", "__nvoc_objCreate_Object",
+                        "fabricConstruct_IMPL", "fabricDestruct_IMPL"} | fabric_metadata
+        retained = sorted(fabric_roots & set(prelink) & set(final))
+        if (set(retained) != fabric_roots or
+                not all(prelink.get(n) == "R" and final.get(n) == "R" for n in fabric_metadata)):
+            raise RuntimeError("actual signed private Fabric empty child/original class metadata incomplete")
+        # Check the actual full original unit's entire external operational
+        # surface except the genuine empty constructor and destructor.
+        objects = [p for p in a.raw_provider if p.name == "fabric-native.o"]
+        if len(objects) != 1:
+            raise RuntimeError("actual Fabric storage source provider missing or duplicated")
+        operations = {n for n in nm(objects[0]) if n.startswith("fabric") and
+                      n not in {"fabricConstruct_IMPL", "fabricDestruct_IMPL"}}
+        if operations & (set(prelink) | set(final)):
+            raise RuntimeError("actual Fabric operations/events retained in signed private child fixture")
+        report["native_foundations"].append({
+            "facility": "pinned-private-NVOC-empty-Fabric-child",
+            "retained_private_lifecycle_symbols": retained,
+            "raw_replacement_sources": [v[1] for v in FABRIC_CHILD_UNITS.values()],
+            "limitation": "genuine private empty Fabric storage, original invalid-node invariant before fallible ownership, original policy and destructor assertions, seven scoped refusal rollbacks; no fabric operation, event, peer, owner, capability or OBJSYS"})
     if any(p.name == "g-gpumgr-native.o" for p in a.raw_provider):
         gpu_class_metadata = set().union(*(sys_child_class_metadata(c) for c in
                                           ("Object", "OBJGPUMGR", "GpuArch", "GpuHalspecOwner")))
@@ -1537,7 +1633,8 @@ def main():
             vendor_units, a.raw_provider + raw_only, providers, a.source_dir, a.native_init_manifest,
             a.gpu_lock_manifest, a.rmapi_cache_manifest, a.rmapi_lock_manifest,
             a.osinit_registry_manifest, a.server_boot_manifest, a.oplog_boot_manifest,
-            a.system_export_manifest, a.rm_locks_manifest, a.sys_child_manifest, a.gpumgr_child_manifest)
+            a.system_export_manifest, a.rm_locks_manifest, a.sys_child_manifest, a.gpumgr_child_manifest,
+            a.fabric_child_manifest)
         report["raw_combined_link"] = link_attempt(a.ld, a.out, raw_inputs, "raw-combined")
         report["raw_combined_link"]["vendor_unit_count"] = len(vendor_units)
         report["raw_combined_link"]["input_object_count"] = len(raw_inputs)
