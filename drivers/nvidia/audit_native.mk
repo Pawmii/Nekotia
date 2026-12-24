@@ -4,15 +4,22 @@
 CFLAGS += -I. -fno-asynchronous-unwind-tables -fno-unwind-tables
 CFLAGS += -fcf-protection=none -mindirect-branch=thunk-inline
 
-# Rebuild native units if the native audit compilation flags change.
-$(OBJS): $(NEKO_NV)/audit_native.mk
-
+# This isolated output directory is the native-codegen revision. If the
+# compilation flags change, use a new output directory revision; changes to
+# manifest/report generation alone must not invalidate all vendor units.
 .PHONY: audit-native-startup
 audit-native-startup: $(OUTPUTDIR)/startup-native.audit.o $(OUTPUTDIR)/vendor-native.objects
 
-$(OUTPUTDIR)/startup-native.audit.o: $(OBJS) $(NEKO_NV)/audit_native.mk
+$(OUTPUTDIR)/startup-native.audit.o: $(OBJS)
 	$(LD) -r --gc-sections -u rm_init_rm -u rm_shutdown_rm -o $@ $(OBJS)
 	llvm-objcopy --strip-unneeded $@
 
+define NEKO_AUDIT_NEWLINE
+
+
+endef
+NEKO_AUDIT_EMPTY :=
+NEKO_AUDIT_SPACE := $(NEKO_AUDIT_EMPTY) $(NEKO_AUDIT_EMPTY)
 $(OUTPUTDIR)/vendor-native.objects: $(OBJS) $(NEKO_NV)/audit_native.mk
-	@printf '%s\n' $(OBJS) > $@
+	$(file >$@,$(subst $(NEKO_AUDIT_SPACE),$(NEKO_AUDIT_NEWLINE),$(strip $(OBJS))))
+	@:
