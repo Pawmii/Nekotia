@@ -117,7 +117,8 @@ bool start_prerequisites() {
 bool check_prerequisites() {
     if (!neko_nv_thread_state_check() || !neko_nv_registry_check() || !neko_nv_log_check() || !neko_nv_hal_check() ||
         !neko_nv_nvlink_check() || !neko_nv_process_kernel_check() || !neko_nv_caps_check() ||
-        !neko_nv_temp_files_restart_check() || !neko_nv_temp_files_check())
+        !neko_nv_temp_files_restart_check() || !neko_nv_temp_files_check() ||
+        !neko_nv_caps_handoff_check())
         return false;
     term::write("[nvidia] upstream NVLink empty init/unload passed (no fabric enabled)\n");
     return true;
@@ -244,6 +245,7 @@ int64_t driver_load() {
         }
         term::write("[nvidia] upstream thread-state/TLS shutdown and restart passed (registry and NvLog included)\n");
         term::write("[nvidia] protected namespace and system capability metadata unregister/restart passed\n");
+        term::write("[nvidia] actual root-only capability metadata handoff and vendor child re-registration passed; no capability grant\n");
     }
     for (uint32_t i = 0; i < pci::count(); ++i) {
         const auto* d = pci::get(i);
@@ -396,6 +398,10 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             // Fixed public DER metadata fixtures only; no certificate trust,
             // key operation, verified SPDM session, or backend readiness.
             return neko_nv_spdm_x509_check() ? 1 : proc::kErrIo;
+        case 0xd04b:
+            if (arg) return proc::kErrBadArgument;
+            if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
+            return neko_nv_caps_handoff_status() ? 1 : proc::kErrIo;
         default: return proc::kErrNotSupported;
     }
 }

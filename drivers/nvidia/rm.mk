@@ -107,6 +107,8 @@ $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)
 		-u neko_nv_cc_platform_start -u neko_nv_cc_platform_ready -u neko_nv_cc_platform_check \
 		-u os_cc_enabled -u os_cc_sev_snp_enabled -u os_cc_sme_enabled -u os_cc_snp_vtom_enabled -u os_cc_tdx_enabled \
 		-u neko_nv_caps_start -u neko_nv_caps_stop -u neko_nv_caps_check -u nvidia_caps_root \
+		-u neko_nv_caps_root_start -u neko_nv_caps_root_check -u neko_nv_caps_root_stop -u neko_nv_caps_full_system_check \
+		-u neko_nv_caps_handoff_check -u neko_nv_caps_handoff_status \
 		-u os_nv_cap_init -u os_nv_cap_create_dir_entry -u os_nv_cap_create_file_entry -u os_nv_cap_destroy_entry \
 		-u neko_nv_sys_platform_check -u os_is_nvswitch_present -u nv_platform_supports_s0ix -u nv_is_chassis_notebook \
 		-u nv_acpi_is_battery_present -u nv_acpi_ddc_method -u nv_acpi_dod_method -u nv_acpi_dsm_method -u nv_acpi_mux_method -u nv_acpi_rom_method \

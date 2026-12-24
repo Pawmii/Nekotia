@@ -70,6 +70,23 @@ extern "C" int neko_nv_caps_vfs_end() {
     }
     return 1;
 }
+extern "C" int neko_nv_caps_vfs_integration() {
+    return sysinfo::integration_test_requested() ? 1 : 0;
+}
+extern "C" int neko_nv_caps_vfs_root_check(uint32_t generation, int populated) {
+    if (!own(kCaps, generation)) return 0;
+    vfs::Stat st{};
+    if (vfs::stat(kCaps, st) < 0 || st.type != vfs::Type::Directory) return 0;
+    // Native VFS Stat.size for a directory is its actual child count.
+    // Root-only is an empty owned directory, and this check allocates no
+    // File, so ordinary allocation failure during child registration can
+    // still be rolled back. The current pinned system root has one MIG
+    // directory and six files. Never run populated-tree's own-removal
+    // rejection fixture on an empty root, which its owner may remove.
+    constexpr uint64_t kSystemChildren = 7;
+    if (st.size != (populated ? kSystemChildren : 0)) return 0;
+    return !populated || neko_nv_caps_vfs_verify(kCaps, generation, 1, UINT32_MAX, 0);
+}
 extern "C" int neko_nv_caps_vfs_dir(const char* path, uint32_t* generation) {
     if (!generation || !caps_path(path)) return 0;
     if (vfs::mkdir_owned(path, &owner_cookie, *generation) < 0) return 0;
