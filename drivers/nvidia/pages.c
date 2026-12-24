@@ -6,6 +6,7 @@
 #include <os/nv_memory_type.h>
 #include "pages.h"
 #include "dma_domain.h"
+#include "adapter_state.h"
 #include "bridge.h"
 #include "published/turing/tu102/hwproject.h"
 
@@ -460,6 +461,20 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 count, NvU64 pageSize
     if (!handle) return NV_ERR_INVALID_ARGUMENT;
     *handle = NULL;
     if (!count || !pte) return NV_ERR_INVALID_ARGUMENT;
+    // Pinned nv_alloc_pages publishes CPU physical PTEs for deviceless
+    // allocations or a device with a real remapping path; a direct path
+    // instead requires the actual translated bus address (possibly with
+    // a static offset). No live native DMA domain exists yet. Resolve only
+    // actual registered adapter identity before any nv dereference, and
+    // never present CPU addresses as operational device PTEs. The native
+    // low-4GiB CPU allocator is an independent prerequisite; it is NOT a
+    // force_dma32_alloc/device address-size grant.
+    if (nv) {
+        void *pci_handle = NULL;
+        if (neko_nv_adapter_pci_provenance(nv, &pci_handle) != NEKO_NV_PCI_OK || !pci_handle)
+            return NV_ERR_INVALID_DEVICE;
+        return NV_ERR_NOT_READY;
+    }
     if (pageSize != os_page_size || cache != NV_MEMORY_CACHED || node != -1 || unencrypted)
         return NV_ERR_NOT_SUPPORTED;
     NvU32 compoundPages = neko_nv_compound_pages(count, contiguous);
@@ -862,4 +877,31 @@ int neko_nv_phys_refs_check(void)
     return !neko_nv_compound_pages(0, 0) &&
            neko_nv_compound_pages(3, 0) == 1 && neko_nv_compound_pages(3, 1) == 4 &&
            check_phys_refs_case(NV_TRUE) && check_phys_refs_case(NV_FALSE);
+}
+
+// Native signed low-RAM fixture only (under the C++ integration gate). The
+// actual control state is NOT an adapter: it must be rejected before any
+// device PTE is published. No manufactured nv_state_t or hardware grant.
+int neko_nv_dma32_check(void)
+{
+    int result = neko_nv_dma32_host_check();
+    if (result != 1 && result != 2) return 0;
+    nv_state_t *ctl = nv_get_ctl_state();
+    NvU64 pte[3] = {11, 22, 33};
+    void *owner = pte;
+    if (!ctl) return 0;
+    NV_STATUS refused = nv_alloc_pages(ctl, 3, os_page_size, NV_TRUE, NV_MEMORY_CACHED,
+                                       NV_TRUE, NV_FALSE, -1, pte, &owner);
+    if (refused == NV_OK) {
+        // An unexpected actual allocation is still an owned native record;
+        // try its exact CPU-only cleanup, never blindly free a raw pointer.
+        if (owner) (void)nv_free_pages(ctl, 3, NV_TRUE, NV_MEMORY_CACHED, owner);
+        return 0;
+    }
+    if (refused != NV_ERR_INVALID_DEVICE || owner || pte[0] != 11 || pte[1] != 22 || pte[2] != 33) return 0;
+    if (result == 1)
+        neko_nv_log("[nvidia] native below-4GiB CPU RAM whole-compound and scatter verified; usable high RAM absent; no DMA grant\n");
+    else
+        neko_nv_log("[nvidia] native below-4GiB CPU RAM whole-compound and scatter verified; usable high RAM present; no DMA grant\n");
+    return result;
 }

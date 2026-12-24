@@ -58,6 +58,17 @@ void* alloc_page();  // zero-filled, nullptr when out of memory
 void free_page(void* page); // tagged private-user owner drop defers reuse until its last lease
 
 void* alloc_order(uint32_t order);  // 2^order contiguous, aligned, zero-filled frames
+// CPU physical placement only: the entire natural buddy extent must lie
+// below the exclusive 4GiB limit. Same PMM ownership/free_order contract;
+// never an IOVA, static bus translation, DMA authorization or fallback.
+constexpr uint64_t kLowRamLimit = 1ull << 32;
+void* alloc_order_below_4g(uint32_t order);
+struct LowRamStats {
+    uint64_t total_below, free_below, total_above, free_above; // actual usable pages
+};
+bool low_ram_stats(LowRamStats& out);
+// Private integration-only index audit and real alloc/split/free lifecycle.
+bool diagnostic_low_ram();
 void free_order(void* block, uint32_t order);
 void* alloc_contiguous(uint64_t pages);  // rounded up to a power of two
 void free_contiguous(void* block, uint64_t pages);
@@ -128,6 +139,9 @@ enum class Result : uint8_t { Ok, Invalid, NoMemory, Limit, Stale, Quarantined }
 // allocates actual zeroed PMM order-0 WB frames itself; no caller-supplied PFN.
 // Acquire/release require thread or initial boot context, not an ISR.
 Result acquire(const void* consumer, uint32_t pages, Lease& out);
+// Same native lease/strict retirement, but every actual CPU backing page
+// is allocated wholly below 4GiB. No DMA or GPU bus-address implication.
+Result acquire_below_4g(const void* consumer, uint32_t pages, Lease& out);
 // CPU physical metadata only from the exact live owner's lease/index. No
 // authorization to access a device, import arbitrary pages or issue DMA.
 Result physical(const void* consumer, Lease lease, uint32_t index, uint64_t& out);

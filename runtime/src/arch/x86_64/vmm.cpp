@@ -499,6 +499,7 @@ struct RamRecord {
     uint64_t id, base;
     uint32_t pages, installed, retired_count, retired_capacity;
     RamState state;
+    bool low_only; // CPU physical constraint, never a DMA grant
 }; // followed by the actual HHDM frame pointers and retired table pointers
 RamRecord* g_ram;
 uint64_t g_ram_id = 1;
@@ -534,7 +535,7 @@ uint32_t discard(RamRecord* r) {
     heap::free(r);
     return count;
 }
-RamRecord* allocate_record(uint32_t pages) {
+RamRecord* allocate_record(uint32_t pages, bool low_only) {
     // Worst-case intersected PTs + PDs, including unaligned start and an
     // empty partial table path created before a failed leaf allocation.
     const uint32_t tables = (pages + 511) / 512 + (pages + 262143) / 262144 + 4;
@@ -543,11 +544,16 @@ RamRecord* allocate_record(uint32_t pages) {
     if (!r) return nullptr;
     r->pages = pages;
     r->retired_capacity = tables;
+    r->low_only = low_only;
     for (uint32_t i = 0; i < pages; ++i) {
-        frames(r)[i] = pmm::alloc_page();
+        // There is no fallback to normal/high frames when low memory is
+        // unavailable. A partial allocation is discarded before mapping.
+        frames(r)[i] = low_only ? pmm::alloc_order_below_4g(0) : pmm::alloc_page();
         if (!frames(r)[i]) { (void)discard(r); return nullptr; }
         const uint64_t phys = pmm::virt_to_phys(frames(r)[i]);
-        if (!phys || (phys & ~kAddress)) panic("vmm: invalid native scatter PMM frame");
+        if (!phys || (phys & ~kAddress) ||
+            (low_only && (phys >= pmm::kLowRamLimit || kPage > pmm::kLowRamLimit - phys)))
+            panic("vmm: invalid native scatter PMM frame");
     }
     return r;
 }
@@ -557,7 +563,9 @@ bool leaf_matches(RamRecord* r, uint32_t i) {
     auto* pte = entry(r->base + uint64_t(i) * kPage, 0, false);
     // The CPU alone is allowed to update accessed/dirty in this leaf.
     constexpr uint64_t varying = (1ull << 5) | (1ull << 6);
-    uint64_t expected = pmm::virt_to_phys(frames(r)[i]) | leaf_flags(PageFlags::Write, false);
+    const uint64_t phys = pmm::virt_to_phys(frames(r)[i]);
+    if (r->low_only && (phys >= pmm::kLowRamLimit || kPage > pmm::kLowRamLimit - phys)) return false;
+    uint64_t expected = phys | leaf_flags(PageFlags::Write, false);
     return pte && (*pte & ~varying) == expected;
 }
 bool guard_pages_clear(const RamRecord* r) {
@@ -631,11 +639,11 @@ bool withdraw_locked(RamRecord* r, bool force_quarantine, RollbackProof* proof) 
 
 // Only the private integration fixture can set fail_after/proof. Ordinary
 // calls cannot select any injection or substitute frames/addresses.
-Result acquire_impl(const void* consumer, uint32_t pages, Lease& out,
+Result acquire_impl(const void* consumer, uint32_t pages, Lease& out, bool low_only,
                     uint32_t fail_after, RollbackProof* proof) {
     if (!consumer || !pages || pages > kMaxPages || !empty(out) || !g_ready || !g_nx ||
         (smp::g_percpu_ready && exc::state()->irq_depth)) return Result::Invalid;
-    RamRecord* r = allocate_record(pages); // outside VMM lock; heap may grow via VMM
+    RamRecord* r = allocate_record(pages, low_only); // outside VMM lock; heap may grow via VMM
     if (!r) return Result::NoMemory;
     Result result = Result::NoMemory;
     {
@@ -694,7 +702,10 @@ Result acquire_impl(const void* consumer, uint32_t pages, Lease& out,
 } // namespace
 
 Result acquire(const void* consumer, uint32_t pages, Lease& out) {
-    return acquire_impl(consumer, pages, out, ~uint32_t(0), nullptr);
+    return acquire_impl(consumer, pages, out, false, ~uint32_t(0), nullptr);
+}
+Result acquire_below_4g(const void* consumer, uint32_t pages, Lease& out) {
+    return acquire_impl(consumer, pages, out, true, ~uint32_t(0), nullptr);
 }
 Result physical(const void* consumer, Lease lease, uint32_t index, uint64_t& out) {
     if (index >= lease.pages) return Result::Invalid;
@@ -743,7 +754,7 @@ bool diagnostic_rollback() {
     constexpr uint32_t pages = 514, prefix = 513;
     Lease lease{};
     RollbackProof proof{};
-    const auto status = acquire_impl(&owner, pages, lease, prefix, &proof);
+    const auto status = acquire_impl(&owner, pages, lease, false, prefix, &proof);
     if (status != Result::NoMemory || !empty(lease) || !proof.injected || !proof.acknowledged ||
         !proof.base || proof.pages != pages || proof.installed != prefix ||
         proof.returned_frames != pages || !proof.returned_tables) return false;

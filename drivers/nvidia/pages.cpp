@@ -35,18 +35,25 @@ extern "C" uint32_t neko_nv_compound_pages(uint32_t count, int contiguous) {
 extern "C" void neko_nv_page_registry_lock() { registry_lock.lock(); }
 extern "C" void neko_nv_page_registry_unlock() { registry_lock.unlock(); }
 
-extern "C" void* neko_nv_pages(uint32_t count, int contiguous) {
+namespace {
+void* allocate_cpu_pages(uint32_t count, int contiguous, bool low_only) {
     if (!count || count > pmm::free_pages()) return nullptr;
     if (contiguous) {
         if (count > (1u << pmm::kMaxOrder)) return nullptr;
-        return pmm::alloc_contiguous(count);
+        if (!low_only) return pmm::alloc_contiguous(count);
+        uint32_t order = 0;
+        while ((1u << order) < count) ++order;
+        // The actual whole rounded buddy block, not just requested pages,
+        // belongs in the low CPU RAM index. No high fallback.
+        return pmm::alloc_order_below_4g(order);
     }
     auto* range = static_cast<Range*>(heap::alloc_zeroed(sizeof(Range)));
     if (!range) return nullptr;
     // Actual PMM backing and a unique VA are created by the native service.
     // Never allocate/map/free PMM storage or take its VMM lock while holding
     // the module list lock, and do not invent physical/device addresses.
-    auto status = vmm::nvidia_ram::acquire(&scatter_owner, count, range->lease);
+    auto status = low_only ? vmm::nvidia_ram::acquire_below_4g(&scatter_owner, count, range->lease) :
+                             vmm::nvidia_ram::acquire(&scatter_owner, count, range->lease);
     if (status != vmm::nvidia_ram::Result::Ok) {
         // Native quarantine retains all affected frames/table storage and VA;
         // the void RM free ABI cannot represent an unsafe partial lifetime.
@@ -63,6 +70,14 @@ extern "C" void* neko_nv_pages(uint32_t count, int contiguous) {
         ranges = range;
     }
     return reinterpret_cast<void*>(range->lease.base);
+}
+} // namespace
+
+extern "C" void* neko_nv_pages(uint32_t count, int contiguous) {
+    return allocate_cpu_pages(count, contiguous, false);
+}
+extern "C" void* neko_nv_pages_below_4g(uint32_t count, int contiguous) {
+    return allocate_cpu_pages(count, contiguous, true);
 }
 
 extern "C" uint64_t neko_nv_physical(void* base, uint32_t index, int contiguous) {
@@ -182,4 +197,77 @@ extern "C" int neko_nv_scatter_lease_check() {
         if (ok) term::write("[nvidia] native owned scatter RAM strict retirement and actual partial-map rollback verified\n");
     }
     return ok;
+}
+
+namespace {
+bool low_extent(uint64_t physical, uint64_t bytes) {
+    return physical && !(physical & (pmm::kPageSize - 1)) && bytes && physical < pmm::kLowRamLimit &&
+           bytes <= pmm::kLowRamLimit - physical;
+}
+bool zero_bytes(const void* storage, uint64_t bytes) {
+    const auto* p = static_cast<const uint8_t*>(storage);
+    for (uint64_t i = 0; i < bytes; ++i) if (p[i]) return false;
+    return true;
+}
+} // namespace
+
+extern "C" int neko_nv_dma32_host_check() {
+    if (!sysinfo::integration_test_requested() || !pmm::diagnostic_low_ram()) return 0;
+    constexpr uint32_t count = 3, ordinary_count = 2;
+    const uint64_t page = pmm::kPageSize;
+    void* contiguous = neko_nv_pages_below_4g(count, 1);
+    void* scatter = neko_nv_pages_below_4g(count, 0);
+    void* ordinary = neko_nv_pages(ordinary_count, 0);
+    bool ok = contiguous && scatter && ordinary;
+    const uint64_t scatter_va = reinterpret_cast<uint64_t>(scatter), ordinary_va = reinterpret_cast<uint64_t>(ordinary);
+    if (ok) {
+        const uint32_t rounded = neko_nv_compound_pages(count, 1);
+        const uint64_t base = neko_nv_physical(contiguous, 0, 1), whole = uint64_t(rounded) * page;
+        uint64_t low[count]{}, any[ordinary_count]{};
+        ok = rounded == 4 && low_extent(base, whole) && !(base & (whole - 1)) &&
+             zero_bytes(contiguous, whole) && zero_bytes(scatter, count * page) &&
+             zero_bytes(ordinary, ordinary_count * page);
+        for (uint32_t i = 0; ok && i < count; ++i) {
+            low[i] = neko_nv_physical(scatter, i, 0);
+            ok = neko_nv_physical(contiguous, i, 1) == base + i * page && low_extent(low[i], page) &&
+                 (low[i] < base || low[i] - base >= whole) &&
+                 low[i] == vmm::translate(scatter_va + i * page);
+            for (uint32_t j = 0; ok && j < i; ++j) ok = low[i] != low[j];
+        }
+        // A simultaneous ordinary allocation is an independent owner. It
+        // may also use low memory, but must not alias either constrained
+        // allocation. Do not claim an ordinary allocation is above 4GiB.
+        for (uint32_t i = 0; ok && i < ordinary_count; ++i) {
+            any[i] = neko_nv_physical(ordinary, i, 0);
+            ok = any[i] && any[i] != ~uint64_t(0) && (any[i] < base || any[i] - base >= whole);
+            for (uint32_t j = 0; ok && j < count; ++j) ok = any[i] != low[j];
+            for (uint32_t j = 0; ok && j < i; ++j) ok = any[i] != any[j];
+        }
+        if (ok) {
+            auto* a = static_cast<uint8_t*>(contiguous);
+            auto* b = static_cast<uint8_t*>(scatter);
+            auto* c = static_cast<uint8_t*>(ordinary);
+            a[whole - 1] = 0x5a; // actual rounded buddy padding, not vendor-visible frame metadata
+            b[page - 1] = 0xa5; b[page] = 0x96; c[0] = 0x69;
+            ok = a[whole - 1] == 0x5a && b[page - 1] == 0xa5 && b[page] == 0x96 && c[0] == 0x69 &&
+                 neko_nv_physical(scatter, count, 0) == ~uint64_t(0);
+        }
+    }
+    if (ordinary) neko_nv_release_pages(ordinary, ordinary_count, 0);
+    if (scatter) neko_nv_release_pages(scatter, count, 0);
+    if (contiguous) neko_nv_release_pages(contiguous, count, 1);
+    // Both actual scatter ranges underwent native checked TLB retirement.
+    if (scatter_va) for (uint32_t i = 0; i < count; ++i)
+        ok &= vmm::translate(scatter_va + i * page) == ~uint64_t(0);
+    if (ordinary_va) for (uint32_t i = 0; i < ordinary_count; ++i)
+        ok &= vmm::translate(ordinary_va + i * page) == ~uint64_t(0);
+    pmm::LowRamStats stats{};
+    const bool consistent = pmm::diagnostic_low_ram();
+    if (!ok || !consistent || !pmm::low_ram_stats(stats) || !stats.total_below) return 0;
+    // Report actual PMM usable inventory and separately whether any high
+    // frames are currently free. In a low-only guest do not claim a proof
+    // using mixed low/high availability or facts about the physical host.
+    term::write(stats.free_above ? "[nvidia] real PMM free RAM at/above 4GiB present after low-RAM check\n" :
+                                   "[nvidia] real PMM free RAM at/above 4GiB absent after low-RAM check\n");
+    return stats.total_above ? 2 : 1;
 }

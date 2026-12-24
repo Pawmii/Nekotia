@@ -13,6 +13,9 @@ typedef struct {
 } NekoNvHostFrame;
 
 void *neko_nv_pages(uint32_t count, int contiguous);
+// CPU-only placement of actual owned RAM, whole rounded contiguous backing
+// or each scatter frame below 4GiB. No DMA/address-domain authorization.
+void *neko_nv_pages_below_4g(uint32_t count, int contiguous);
 void neko_nv_release_pages(void *base, uint32_t count, int contiguous);
 uint64_t neko_nv_physical(void *base, uint32_t index, int contiguous);
 // Physical compound geometry of the native allocation (including buddy
@@ -34,6 +37,10 @@ typedef struct {
 int neko_nv_page_usage(NekoNvPageUsage *out);
 int neko_nv_pages_check(void);
 int neko_nv_scatter_lease_check(void);
+// Integration-only actual low PMM and host placement check. 1: usable high
+// RAM absent, 2: actual usable high RAM present, 0: refusal/invariant error.
+int neko_nv_dma32_host_check(void);
+int neko_nv_dma32_check(void);
 int neko_nv_phys_refs_check(void);
 
 #ifdef __cplusplus
