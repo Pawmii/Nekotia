@@ -141,20 +141,56 @@ int neko_nv_registry_stop(void)
     return 1;
 }
 
-#if !PORT_IS_FUNC_SUPPORTED(portMemExTrackingGetActiveStats)
-#error "native registry fixture requires actual NVPort active allocation counters"
+#if !PORT_IS_FUNC_SUPPORTED(portMemExTrackingGetActiveStats) || !PORT_IS_FUNC_SUPPORTED(portMemExTrackingGetTotalStats)
+#error "native registry fixture requires actual NVPort active and cumulative allocation counters"
 #endif
 static int allocation_snapshot(PORT_MEM_TRACK_ALLOCATOR_STATS *out)
 {
     return portMemExTrackingGetActiveStats(NULL, out) == NV_OK;
 }
 
+static int same_stats(const PORT_MEM_TRACK_ALLOCATOR_STATS *a,
+                      const PORT_MEM_TRACK_ALLOCATOR_STATS *b)
+{
+    return a->numAllocations == b->numAllocations && a->allocatedSize == b->allocatedSize &&
+           a->usefulSize == b->usefulSize && a->metaSize == b->metaSize;
+}
+
 static int same_allocations(const PORT_MEM_TRACK_ALLOCATOR_STATS *before)
 {
     PORT_MEM_TRACK_ALLOCATOR_STATS now;
-    return allocation_snapshot(&now) && now.numAllocations == before->numAllocations &&
-        now.allocatedSize == before->allocatedSize && now.usefulSize == before->usefulSize &&
-        now.metaSize == before->metaSize;
+    return allocation_snapshot(&now) && same_stats(&now, before);
+}
+
+static int total_snapshot(PORT_MEM_TRACK_ALLOCATOR_STATS *out)
+{
+    return portMemExTrackingGetTotalStats(NULL, out) == NV_OK;
+}
+
+static int real_allocations_grew(const PORT_MEM_TRACK_ALLOCATOR_STATS *before,
+                                const PORT_MEM_TRACK_ALLOCATOR_STATS *live,
+                                const PORT_MEM_TRACK_ALLOCATOR_STATS *total_before,
+                                const PORT_MEM_TRACK_ALLOCATOR_STATS *total_live)
+{
+    // Every new actual default owns a node and a copied name. This native
+    // vendor release profile does not track active byte sizes without
+    // allocation metadata. Count the real live owners and check genuinely
+    // available cumulative requested bytes; never claim unsupported bytes.
+    const NvU32 min_allocs = default_count() * 2;
+    if (live->numAllocations < before->numAllocations ||
+        live->numAllocations - before->numAllocations < min_allocs ||
+        total_live->numAllocations < total_before->numAllocations ||
+        total_live->numAllocations - total_before->numAllocations < min_allocs ||
+        total_live->usefulSize <= total_before->usefulSize ||
+        total_live->allocatedSize <= total_before->allocatedSize)
+        return 0;
+#if PORT_MEM_TRACK_ALLOC_SIZE
+    return live->usefulSize > before->usefulSize && live->allocatedSize > before->allocatedSize;
+#else
+    return !before->usefulSize && !live->usefulSize &&
+           !before->allocatedSize && !live->allocatedSize &&
+           !before->metaSize && !live->metaSize;
+#endif
 }
 
 static int verified_cold(const PORT_MEM_TRACK_ALLOCATOR_STATS *baseline)
@@ -166,21 +202,23 @@ static int verified_cold(const PORT_MEM_TRACK_ALLOCATOR_STATS *baseline)
 // duplicate direct/probe requests cannot touch that owner or its allocations.
 static int direct_cycle(const PORT_MEM_TRACK_ALLOCATOR_STATS *baseline, uint64_t *last)
 {
-    if (!verified_cold(baseline) || RmInitRegistry() != NV_OK)
+    PORT_MEM_TRACK_ALLOCATOR_STATS total_before;
+    if (!verified_cold(baseline) || !total_snapshot(&total_before) ||
+        RmInitRegistry() != NV_OK)
         return 0;
     uint64_t generation = neko_nv_registry_native_generation();
     if (!generation)
         return 0; // unknown actual registry owner; do not guess a release
-    PORT_MEM_TRACK_ALLOCATOR_STATS live;
+    PORT_MEM_TRACK_ALLOCATOR_STATS live, total_live, total_after;
     int ok = (!*last || generation == *last + 1) && check_defaults() &&
-        allocation_snapshot(&live) && live.numAllocations > baseline->numAllocations &&
-        live.allocatedSize > baseline->allocatedSize &&
-        live.usefulSize > baseline->usefulSize;
+        allocation_snapshot(&live) && total_snapshot(&total_live) &&
+        real_allocations_grew(baseline, &live, &total_before, &total_live);
     if (ok)
         ok = !neko_nv_registry_check() && !neko_nv_registry_start() &&
             !neko_nv_registry_stop() && RmInitRegistry() == NV_ERR_STATE_IN_USE &&
             neko_nv_registry_native_generation() == generation && check_defaults() &&
-            same_allocations(&live);
+            same_allocations(&live) && total_snapshot(&total_after) &&
+            same_stats(&total_live, &total_after);
     if (neko_nv_registry_native_generation() != generation ||
         RmDestroyRegistry(NULL) != NV_OK)
         return 0;
