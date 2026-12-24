@@ -54,6 +54,8 @@ bool fd_update_flags(const FdRef& ref, uint8_t mask, uint8_t value);
 bool fd_advance_dir(const FdRef& ref, uint32_t expected);
 bool fd_update_socket(const FdRef& ref, const Process::LinuxSocket& socket);
 int64_t user_path(uint64_t address, char* out);
+int64_t read_held_file(vfs::File* f, uint64_t buffer, uint64_t length);
+int64_t write_held_file(vfs::File* f, uint64_t buffer, uint64_t length);
 int64_t sys_read(uint64_t fd, uint64_t buffer, uint64_t length);
 int64_t sys_write(uint64_t fd, uint64_t buffer, uint64_t length);
 int64_t sys_close(uint64_t fd);

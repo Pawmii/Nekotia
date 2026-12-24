@@ -131,11 +131,11 @@ int64_t capability_fixture(uint64_t arg) {
     vfs::File* untrusted = nullptr;
     if (arg) {
         const uint64_t fd = arg - 1;
-        auto* p = proc::current();
+        auto* p = proc::fd_current();
         if (!p || fd >= proc::kMaxFiles) return proc::kErrBadFd;
         {
             sync::ScopedLock guard(p->lock);
-            untrusted = vfs::dup(p->files[fd]);
+            untrusted = vfs::try_dup(p->files[fd]);
         }
         if (!untrusted) return proc::kErrBadFd;
     }
@@ -383,6 +383,9 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             int result = neko_nv_device_facts_check_adapter(adapters[arg].state);
             return result < 0 ? proc::kErrIo : result;
         }
+        // Private actual ordinary File and exact slot test, no FD grants.
+        case 0xd047: return proc::fd_diagnostic_check(arg);
+        case 0xd048: return proc::fd_diagnostic_step(arg);
         case 0xd049:
             if (arg) return proc::kErrBadArgument;
             if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;

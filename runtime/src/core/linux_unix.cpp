@@ -383,6 +383,10 @@ int64_t connect(uint64_t fd, const char* name, uint32_t length, bool block) {
             free_end(server);
             return kErrNotFound;
         }
+        if (e->peer) {
+            free_end(server);
+            return kErrBusy; // another actual operation on this End connected it
+        }
     }
     e->peer = server, server->peer = e;
     ++e->refs;               // server's pointer to e

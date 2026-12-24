@@ -14,6 +14,7 @@
 //            thread_freed frees the address space, closes the files and wakes the parent in wait()
 //   wait   — the parent collects the exit code and the Process record is freed
 #include <neko/ipc.hpp>
+#include <neko/firmware_boot.hpp>
 #include <neko/process.hpp>
 #include <neko/linux.hpp>
 #include <neko/runtime.hpp>
@@ -25,6 +26,7 @@
 extern "C" uint64_t neko_user_copy(void* dst, const void* src, uint64_t length);  // syscall.S: 0 or -1 on #PF
 
 namespace neko::proc {
+namespace { struct FdFixture; void retire_fd_fixture(uint64_t subject, const FdFixture* expected = nullptr); }
 namespace detail {
 
 // ---------------------------------------------------------------- process table
@@ -477,6 +479,9 @@ uint32_t start_thread(Process* p, const StartInfo& start) {
 
 // Closes every file descriptor and drops the working directory.
 void close_files(Process* p) {
+    // Private test references do not survive the real originating
+    // process's last thread; no Process pointer is stored by the fixture.
+    retire_fd_fixture(p->fd_subject);
     for (uint32_t i = 0; i < kMaxFiles; ++i) {
         vfs::File* f;
         {
@@ -1389,6 +1394,173 @@ int64_t fd_dup_cloexec(const FdRef& source, FdRef& out) {
     return kErrTooManyFiles;
 }
 
+namespace {
+struct FdFixture {
+    FdRef normal, cloexec;
+    uint32_t refs = 1;
+};
+sync::SpinLock fd_fixture_lock;
+FdFixture* fd_fixture = nullptr;
+
+void drop_fd_fixture(FdFixture* fixture) {
+    if (!fixture || __atomic_sub_fetch(&fixture->refs, 1, __ATOMIC_ACQ_REL) != 0) return;
+    fixture->~FdFixture();
+    heap::free(fixture);
+}
+
+void retire_fd_fixture(uint64_t subject, const FdFixture* expected) {
+    FdFixture* removed = nullptr;
+    {
+        sync::ScopedLock guard(fd_fixture_lock);
+        if (fd_fixture && subject && fd_fixture->normal.subject == subject && (!expected || fd_fixture == expected)) {
+            removed = fd_fixture;
+            fd_fixture = nullptr;
+        }
+    }
+    drop_fd_fixture(removed);
+}
+
+FdFixture* hold_fd_fixture() {
+    sync::ScopedLock guard(fd_fixture_lock);
+    if (!fd_fixture || __atomic_load_n(&fd_fixture->refs, __ATOMIC_RELAXED) == UINT32_MAX) return nullptr;
+    __atomic_add_fetch(&fd_fixture->refs, 1, __ATOMIC_ACQ_REL);
+    return fd_fixture;
+}
+
+bool fixture_flags(const FdRef& ref, uint8_t expected) {
+    uint8_t flags = 0;
+    return sys::fd_snapshot(ref, &flags, nullptr, nullptr) && flags == expected;
+}
+
+bool fixture_pair(FdRef& normal, FdRef& cloexec) {
+    vfs::File* f = nullptr;
+    if (vfs::open("/dev/null", vfs::kRead, f) < 0) return false;
+    if (sys::install(f, 0, 0, {}, &normal) < 0) return false;
+    if (fd_dup_cloexec(normal, cloexec) < 0 || !fixture_flags(normal, 0) ||
+        !fixture_flags(cloexec, sys::kFdCloexec) || normal.fd == cloexec.fd ||
+        normal.file != cloexec.file || normal.generation == cloexec.generation) {
+        fd_close_exact(cloexec);
+        fd_close_exact(normal);
+        return false;
+    }
+    return true;
+}
+
+bool fixture_survivor(const FdRef& original, FdRef& live) {
+    return fd_acquire(original.fd, live) && live.file == original.file &&
+           live.subject == original.subject && live.generation == original.generation;
+}
+}
+
+int64_t fd_diagnostic_check(uint64_t arg) {
+    if (!sysinfo::integration_test_requested()) return kErrNotSupported;
+    if (arg) return kErrBadArgument;
+    if (!fd_current()) return kErrBadFd;
+    FdRef normal, stale, replacement;
+    if (!fixture_pair(normal, stale)) return kErrIo;
+    bool ok = fd_close_exact(stale) == 0 && !fd_matches_current(stale) &&
+              fd_close_exact(stale) == kErrBadFd;
+    // New real CLOEXEC descriptor, normally the lowest freed slot. The
+    // retained original File makes same-object numeric reuse an actual test.
+    ok &= fd_dup_cloexec(normal, replacement) >= 0;
+    ok &= replacement.fd == stale.fd && replacement.file == stale.file &&
+          replacement.generation != stale.generation && fixture_flags(replacement, sys::kFdCloexec) &&
+          !fd_matches_current(stale) && fd_close_exact(stale) == kErrBadFd;
+    ok &= fd_matches_current(replacement) && fd_matches_current(normal);
+    bool closed_replacement = fd_close_exact(replacement) == 0;
+    bool closed_normal = fd_close_exact(normal) == 0;
+    ok &= closed_replacement && closed_normal;
+    return ok ? 1 : kErrIo;
+}
+
+int64_t fd_diagnostic_step(uint64_t operation) {
+    if (!sysinfo::integration_test_requested()) return kErrNotSupported;
+    if (operation > 5) return kErrBadArgument;
+    Process* p = fd_current();
+    if (!p) return kErrBadFd;
+    if (!operation) {
+        // Own harmless File only; never take a supplied numeric descriptor.
+        // Allocate and publish outside the fixture lock; competing starts
+        // roll back only their own matching ordinary descriptors.
+        void* storage = heap::alloc(sizeof(FdFixture));
+        if (!storage) return kErrNoMemory;
+        auto* fresh = new (storage) FdFixture{};
+        if (!fixture_pair(fresh->normal, fresh->cloexec)) {
+            drop_fd_fixture(fresh);
+            return kErrIo;
+        }
+        const int64_t packed = int64_t(fresh->normal.fd | (fresh->cloexec.fd << 8));
+        bool installed = false;
+        {
+            sync::ScopedLock guard(fd_fixture_lock);
+            if (!fd_fixture) { fd_fixture = fresh; installed = true; }
+        }
+        if (!installed) {
+            fd_close_exact(fresh->cloexec);
+            fd_close_exact(fresh->normal);
+            drop_fd_fixture(fresh);
+            return kErrBusy;
+        }
+        return packed;
+    }
+    FdFixture* fixture = hold_fd_fixture();
+    if (!fixture) return kErrNotFound;
+    const FdRef& normal = fixture->normal;
+    const FdRef& cloexec = fixture->cloexec;
+    bool owner = p->fd_subject == normal.subject;
+    bool ok = false, retire = false;
+    FdRef live, other;
+    switch (operation) {
+        case 1: // real fork: same Files inherited, different process identity
+            if (!owner) {
+                ok = fd_acquire(normal.fd, live) && fd_acquire(cloexec.fd, other) &&
+                     live.file == normal.file && other.file == cloexec.file &&
+                     live.subject == other.subject && live.subject != normal.subject &&
+                     fixture_flags(live, 0) && fixture_flags(other, sys::kFdCloexec) &&
+                     !fd_matches_current(normal) && !fd_matches_current(cloexec) &&
+                     fd_close_exact(normal) == kErrBadFd && fd_close_exact(cloexec) == kErrBadFd;
+            }
+            break;
+        case 2: // actual origin, including after a failed exec
+            ok = owner && fixture_flags(normal, 0) && fixture_flags(cloexec, sys::kFdCloexec);
+            break;
+        case 3: // committed exec: same subject and surviving slot, new image
+            if (owner && fixture_survivor(normal, live) && live.image != normal.image) {
+                bool clo_retired = !fd_acquire(cloexec.fd, other) ||
+                    other.generation != cloexec.generation;
+                ok = clo_retired && fixture_flags(live, 0) &&
+                     !fd_matches_current(normal) && !fd_matches_current(cloexec) &&
+                     fd_close_exact(normal) == kErrBadFd && fd_close_exact(cloexec) == kErrBadFd;
+                if (ok) { ok = fd_close_exact(live) == 0; retire = ok; }
+            }
+            break;
+        case 4: // origin cancellation: never close an unrelated/reused slot
+            if (owner) {
+                if (fixture_survivor(normal, live)) fd_close_exact(live);
+                if (fixture_survivor(cloexec, other)) fd_close_exact(other);
+                ok = retire = true;
+            }
+            break;
+        case 5: // guest actually republished same File into target via dup3
+            if (owner && fixture_flags(normal, 0) && fd_acquire(cloexec.fd, other)) {
+                ok = other.file == cloexec.file && other.subject == cloexec.subject &&
+                     other.image == cloexec.image && other.generation != cloexec.generation &&
+                     fixture_flags(other, sys::kFdCloexec) && !fd_matches_current(cloexec) &&
+                     fd_close_exact(cloexec) == kErrBadFd;
+                if (ok) {
+                    bool target_closed = fd_close_exact(other) == 0;
+                    bool source_closed = fd_close_exact(normal) == 0;
+                    ok = target_closed && source_closed;
+                    retire = ok;
+                }
+            }
+            break;
+    }
+    if (retire) retire_fd_fixture(normal.subject, fixture);
+    drop_fd_fixture(fixture);
+    return ok ? 1 : kErrIo;
+}
+
 namespace sys {
 
 // ---- file descriptors
@@ -1530,8 +1702,7 @@ bool fd_update_socket(const FdRef& ref, const Process::LinuxSocket& socket) {
 
 constexpr uint64_t kChunk = 16 * 1024;  // bounce buffer between user memory and the VFS
 
-int64_t sys_read(uint64_t fd, uint64_t buffer, uint64_t length) {
-    vfs::File* f = take(fd);
+int64_t read_held_file(vfs::File* f, uint64_t buffer, uint64_t length) {
     if (!f) return kErrBadFd;
     auto* dst = reinterpret_cast<uint8_t*>(buffer);
     if (length > (1u << 20)) length = 1u << 20;
@@ -1561,12 +1732,15 @@ int64_t sys_read(uint64_t fd, uint64_t buffer, uint64_t length) {
         if (!regular || uint64_t(got) < n || sched::killed()) break;
     }
     heap::free(bounce);
-    vfs::close(f);
     return r < 0 ? r : int64_t(done);
 }
 
-int64_t sys_write(uint64_t fd, uint64_t buffer, uint64_t length) {
-    vfs::File* f = take(fd);
+int64_t sys_read(uint64_t fd, uint64_t buffer, uint64_t length) {
+    FdRef ref;
+    return fd_acquire(fd, ref) ? read_held_file(ref.file, buffer, length) : kErrBadFd;
+}
+
+int64_t write_held_file(vfs::File* f, uint64_t buffer, uint64_t length) {
     if (!f) return kErrBadFd;
     auto* src = reinterpret_cast<const uint8_t*>(buffer);
     if (length > (16u << 20)) length = 16u << 20;
@@ -1593,8 +1767,12 @@ int64_t sys_write(uint64_t fd, uint64_t buffer, uint64_t length) {
         if (uint64_t(put) < n) break;
     }
     heap::free(bounce);
-    vfs::close(f);
     return r < 0 ? r : int64_t(done);
+}
+
+int64_t sys_write(uint64_t fd, uint64_t buffer, uint64_t length) {
+    FdRef ref;
+    return fd_acquire(fd, ref) ? write_held_file(ref.file, buffer, length) : kErrBadFd;
 }
 
 // A path argument: copied into `out` (vfs::kMaxPath bytes).

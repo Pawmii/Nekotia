@@ -292,6 +292,10 @@ bool fd_acquire(uint64_t fd, FdRef& out);
 bool fd_matches_current(const FdRef& ref);
 int64_t fd_close_exact(const FdRef& ref);
 int64_t fd_dup_cloexec(const FdRef& source, FdRef& out);
+// Harmless private integration-only test objects. No caller-provided File,
+// user pointer, authority, or generation; never an NVIDIA capability grant.
+int64_t fd_diagnostic_check(uint64_t arg);
+int64_t fd_diagnostic_step(uint64_t operation);
 
 // File descriptors of the calling process, for system calls written in C#.
 int64_t install_file(vfs::File* f);  // the new fd (closes f when the table is full)

@@ -20,6 +20,7 @@ KERNEL_LDFLAGS += -u _ZN4neko12system_facts12low_power_s0Ev -u _ZN4neko12system_
 KERNEL_LDFLAGS += -u _ZN4neko14acpi_namespace6reportEv
 # Native harmless File/ref fixture only; no vendor cap fd or issuer exports.
 KERNEL_LDFLAGS += -u _ZN4neko10capability13fixture_checkEPNS_3vfs4FileES3_
+KERNEL_LDFLAGS += -u _ZN4neko4proc19fd_diagnostic_checkEm -u _ZN4neko4proc18fd_diagnostic_stepEm
 # Integration-only private-user backing pin tests, not RM memory import.
 KERNEL_LDFLAGS += -u _ZN4neko8user_pin24diagnostic_begin_currentEm -u _ZN4neko8user_pin15diagnostic_stepEm
 ifneq ($(NVIDIA_FW_DIR),)

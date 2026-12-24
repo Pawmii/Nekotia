@@ -1096,10 +1096,23 @@ int64_t unix_simple(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t flag
     return r == kErrBusy ? -EAGAIN : ret(r);
 }
 
+int64_t held_socket_ready(const SocketView& socket, uint32_t events, bool dontwait = false) {
+    uint8_t flags;
+    if (!sys::fd_snapshot(socket.ref, &flags, nullptr, nullptr)) return -EBADF;
+    if (!dontwait && !(flags & kNonBlock)) return 0;
+    uint32_t ready = vfs::poll(socket.ref.file, events);
+    return ready & (events | vfs::kPollHup) ? 0 : -EAGAIN;
+}
+
 int64_t do_sendto(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t addr, uint64_t addr_length) {
     SocketView s(fd);
     if (!s) return do_write(fd, buffer, length);  // send() on something else
-    if (s->kind == kTcp) return do_write(fd, buffer, length);
+    if (s->kind == kTcp) {
+        if (int64_t e = held_socket_ready(s, vfs::kPollOut)) return e;
+        int64_t r = sys::write_held_file(s.ref.file, buffer, length);
+        if (r == kErrBrokenPipe) signal(self()->pid, kSigPipe);
+        return ret(r);
+    }
     if (s->kind == kTcpNew) return -ENOTCONN;
     if (int64_t e = ensure_udp(s, 0)) return e;
     uint32_t ip = s->ip;
@@ -1112,7 +1125,13 @@ int64_t do_sendto(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t addr, 
 int64_t do_recvfrom(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t flags, uint64_t addr, uint64_t length_ptr) {
     SocketView s(fd);
     bool dontwait = flags & 0x40;
-    if (!s || s->kind == kTcp) {
+    if (s && s->kind == kTcp) {
+        if (int64_t e = held_socket_ready(s, vfs::kPollIn, dontwait)) return e;
+        int64_t r = sys::read_held_file(s.ref.file, buffer, length);
+        if (r >= 0 && addr) write_address(addr, length_ptr, s->ip, s->port);
+        return r == kErrBusy ? -EAGAIN : ret(r);
+    }
+    if (!s) {
         if (dontwait && !nonblocking(fd)) {
             vfs::File* f = take(fd);
             if (!f) return -EBADF;
@@ -1120,19 +1139,11 @@ int64_t do_recvfrom(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t flag
             vfs::close(f);
             if (!(r & (vfs::kPollIn | vfs::kPollHup))) return -EAGAIN;
         }
-        int64_t r = do_read(fd, buffer, length);
-        if (r >= 0 && s && addr) write_address(addr, length_ptr, s->ip, s->port);
-        return r;
+        return do_read(fd, buffer, length);
     }
     if (s->kind == kTcpNew) return -ENOTCONN;
     if (int64_t e = ensure_udp(s, 0)) return e;
-    if (would_block(fd, vfs::kPollIn)) return -EAGAIN;
-    if (dontwait) {
-        vfs::File* f = take(fd);
-        uint32_t r = f ? vfs::poll(f, vfs::kPollIn) : 0;
-        if (f) vfs::close(f);
-        if (!(r & vfs::kPollIn)) return -EAGAIN;
-    }
+    if (int64_t e = held_socket_ready(s, vfs::kPollIn, dontwait)) return e;
     uint32_t capacity = 0;
     if (addr && length_ptr) get(length_ptr, capacity);
     bool want_from = addr && capacity >= 8;
