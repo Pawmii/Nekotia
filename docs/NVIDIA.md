@@ -687,11 +687,10 @@ close, отдельную идентичность fork-потомка и сох
 В срезе `56e46ae` проверена непубликованная резервация обычных File для
 pipe, native Channel, AF_UNIX socketpair/accept и SCM_RIGHTS; публикация
 происходит после успешного вывода. Это ещё не транзакция выдачи полномочий:
-прочие пути, включая TCP accept, требуют отдельной проверки. Таблица
-наблюдения epoll пока хранит числовые FD; точная идентичность всей подписки
-до её удаления не реализована. Жизненный цикл ограниченных нативных shared
-mappings проверен отдельно ниже; удержание File не является разрешением GPU
-import или гарантией времени жизни GPU-буфера.
+прочие пути, включая TCP accept, требуют отдельной проверки. Точное время жизни обычных epoll File-наблюдений теперь проверено отдельно
+ниже, однако это ограниченное подмножество Linux. Жизненный цикл ограниченных
+нативных shared mappings также проверен отдельно; удержание File не является
+разрешением GPU import или гарантией времени жизни GPU-буфера.
 
 **Непубликованные обычные FD.** В том же срезе реальный `linuxtest` во всех
 12 BIOS/UEFI прогонах проверил отказ пары при недостатке слотов, корректные
@@ -773,6 +772,31 @@ Vulkan/EGL loader-only и compositor IPC-only 240/0 в обоих режимах
 RM-устройство или DMA-права. В том же срезе обычные BIOS/UEFI прошли 239/0,
 отдельные Vulkan/EGL loader-only и compositor IPC-only 240/0 каждый;
 все 12 штатных прогонов зелёные. Новая физическая веха ещё не достигнута.
+
+**Точное время жизни нативных scatter RAM и обычных epoll File.** Срез
+`86cfcdd`: все 14 отдельных BIOS/UEFI гостевых прогонов завершились
+успешно. NVIDIA с/без прошивок — четыре по 243/0; обычный профиль и
+изолированный writable MMIO — четыре по 239/0; Vulkan/EGL loader-only и
+native compositor IPC-only — шесть по 240/0. Во всех четырёх NVIDIA-гостях
+`0xd023` 16 раз прошёл реальную диагностику нативной scatter RAM:
+независимые соседние private owner leases, WB CPU данные, отказ
+устаревшему/неверному владельцу и индексу, запрет общей мутации arena,
+строгое retirement отображений и подтверждённое освобождение таблиц/кадров
+после TLB-синхронизации. Тестовый частичный map реально откатился; маркер
+`native owned scatter RAM strict retirement and actual partial-map rollback verified`.
+Это host RAM, не VRAM, GPU page import, raw PFN или DMA grant.
+
+В каждом из 14 прогонов `linuxtest` проверил обычные реальные epoll
+наблюдения: идентичность числового FD плюс File, независимую новую File
+по тому же номеру при сохранённом старом alias, точные ADD/MOD/DEL,
+last-close удаление слабых наблюдений без удержания старого pipe reader,
+fork/dup самого epoll, фактическую готовность eventfd/pipe и EPOLLONESHOT
+с MOD rearm. Пустое ожидание пробуждается после реального ADD+сигнала
+eventfd, отдельно измерены timeout и EINTR;
+`native epoll own File identity, weak last-close, fork, oneshot and real wait notifications verified`.
+Вложенный epoll и неподдерживаемые File не выдаются за готовые события.
+Это level-triggered/oneshot подмножество (EPOLLET остаётся level),
+не полная Linux epoll семантика, не GPU events/IRQ или capability.
 
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
@@ -923,15 +947,15 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `fbc5d36`). В `build/nvidia/audit/native/native.json` сравнивайте именно
+  `86cfcdd`). В `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
-  | Область аудита | Внешних имён до учёта ядра | После 120 экспортов ядра |
+  | Область аудита | Внешних имён до учёта ядра | После 122 экспортов ядра |
   |---|---:|---:|
-  | `raw_combined_link`: глобальные startup/driver roots | 176 | **56** |
-  | `raw_runtime_extended_link`: расширенный runtime/очередь | 178 | **58** |
-  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 248 | **128** |
+  | `raw_combined_link`: глобальные startup/driver roots | 178 | **56** |
+  | `raw_runtime_extended_link`: расширенный runtime/очередь | 180 | **58** |
+  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 250 | **128** |
 
   Расширенный набор добавляет два **явных будущих условия интеграции**
   `neko_nv_full_rm_work_ready` и `neko_nv_full_rm_device_work_ready`, а не
