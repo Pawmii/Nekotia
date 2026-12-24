@@ -13,6 +13,7 @@
 #include "rm_work_os.h"
 #include "cc_platform.h"
 #include "sys_platform.h"
+#include "acpi_namespace_os.h"
 
 #ifdef __use_altstack__
 #error "Nekotia uses the actual kernel worker stack for RM dispatch"
@@ -65,7 +66,7 @@ uint32_t neko_nv_rm_work_activate_after_init(uint32_t rm_init_ok)
     // and pass that return value, not a synthesized success or probe state.
     if (rm_init_ok != NV_TRUE || !portIsInitialized() ||
         !neko_nv_cc_platform_ready() || !neko_nv_sys_platform_known() ||
-        !neko_nv_full_rm_work_ready())
+        !neko_nv_acpi_static_config_ready() || !neko_nv_full_rm_work_ready())
         return NV_ERR_NOT_READY;
 
     OBJSYS *sys = SYS_GET_INSTANCE();
