@@ -1024,6 +1024,37 @@ refusal. Архив `build/nvidia-experiments/panic-early-901a639/`.
 аппаратное восстановление или готовность 3D. Обычная полная матрица для
 нового среза учитывается отдельно.
 
+**Actual NVPort/RM wrapper, operational log и typed export-cache.**
+Срез `0991689`: все **24** полных BIOS/UEFI прогона вновь успешны
+(14 NVIDIA по 243/0, 4 обычных/writable MMIO по 239/0, 6 открытых
+loader/compositor IPC-only по 240/0). Во всех 14 подписанных NVIDIA
+гостях следующий уточнённый порядок prepublication root-only checks
+наблюдался фактически, ровно по одному маркеру каждого этапа:
+TLS dynamic ID bound → TLS/DB39 → native log status → NVPort refs →
+NvLog/DBG11 → GPU-lock registry2 → native RM locks wrapper → registry6 →
+RMAPI lock → RMAPI cache → private server8 → empty opLog3 → typed export-cache,
+затем публикация signed nvidia.drv.
+
+* Actual status startup log проходит через те же 11 отказов, отдельно
+  проверены реальные NVPort TLS/NvLog/DBG reference counts с retirement
+  к base ref 1, а не предположенная готовность (`actual native log startup status propagated through eleven scoped allocation refusals; no OBJSYS`,
+  `actual NVPort TLS, NvLog and DBG reference counts verified through rollback and retirement to base ref 1; no OBJSYS`).
+* Реальный native RM locks wrapper receipt, duplicate/independent-owner
+  refusal и cold restart (`actual pinned native RM locks wrapper receipt, duplicate/independent-owner refusal, rollback and cold restart passed; no GPU locks acquired or OBJSYS`).
+* Actual пустой operational-event-log singleton, три отказа выделения,
+  полный rollback/restart (`actual pinned empty operational-event-log singleton, three allocation refusal rollbacks and cold restart passed; no entries, bindings or notifications`).
+* Actual private typed system memory-export cache storage и отказ RW lock
+  с rollback/cold restart (`actual pinned private typed system memory-export cache storage, RW failure rollback and cold restart passed; no export entries or client`).
+
+Во всех 24 текущих логах сохранились точные упорядоченные UART probe/drain
+и ordinary signal/wait markers; во всех подписанных гостях сохранились
+реальные file/backing/host timer, TDISP ordinary и строго раздельные
+firmware pair/partial/absent результаты. Отдельный intentional fatal
+профиль выше не засчитывается в эти 24. Это проверка ограниченных
+пустых/private lifecycle с точным отказом, не полный SYS/OBJSYS,
+не живой экспорт памяти, RM client/event provider, GSP или DMA grant.
+Новая аппаратная проверка не требуется.
+
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
 `build/nvidia-owned-mmio/`; код fixture присутствует только с
@@ -1265,7 +1296,7 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `711a2d1`). В `build/nvidia/audit/native/native.json` сравнивайте именно
+  `0991689`). В `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
@@ -1282,7 +1313,7 @@ read-only/uncached отображение и снятие отдельного *
   7 optional feature contracts. Путь устройства требует ещё 57 имён сверх
   расширенного набора (113 vendor/native ABI + те же 2 будущих условия;
   дополнительные 57 требуют анализа мест вызова).
-  Глобальная raw-компоновка проверяет 14 явно описанных замен закреплённых
+  Глобальная raw-компоновка проверяет 18 явно описанных замен закреплённых
   source units (`explicit_source_unit_replacements`); число unresolved
   ABI от добавления этих реально проверенных lifecycles не уменьшилось.
   Отдельная raw-only replacement `osinit-registry-native.o` передаёт
