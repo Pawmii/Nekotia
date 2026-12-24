@@ -184,10 +184,10 @@ int neko_nv_log_sink_stop(void)
     return !neko_nv_log_resources_live();
 }
 
-int neko_nv_log_vendor_start(void)
+uint32_t neko_nv_log_vendor_start_status(void)
 {
     if (!neko_nv_log_sink_check() || SYS_GET_INSTANCE() || !neko_nv_log_vendor_absent())
-        return 0;
+        return NV_ERR_INVALID_STATE;
 
     // Native prepublication is serialized. The real version-pinned
     // constructor now checks and owns its exact port/TLS/lock resources;
@@ -197,7 +197,7 @@ int neko_nv_log_vendor_start(void)
     {
         portAtomicDecrementU32(&nvlogInitCount);
         NV_ASSERT(refs == 1); // unexpected competing owner, no retained ref
-        return 0;
+        return NV_ERR_STATE_IN_USE;
     }
     NV_STATUS status = nvlogInit(NULL);
     if (status != NV_OK)
@@ -206,17 +206,23 @@ int neko_nv_log_vendor_start(void)
         // only the failed first reference reservation, never another owner.
         refs = portAtomicDecrementU32(&nvlogInitCount);
         NV_ASSERT(refs == 0);
-        return 0;
+        return status; // preserve the genuine vendor failure, not a guessed code
     }
     if (!DBG_INIT())
     {
         // The corrected genuine DBG constructor already unwound its
         // failed port reference. Only NvLog successfully owns resources.
         NVLOG_DESTROY();
-        return 0;
+        return NV_ERR_GENERIC; // same status as coreInitializeRm's DBG failure
     }
     log_started = NV_TRUE;
-    return vendor_live();
+    return vendor_live() ? NV_OK : NV_ERR_INVALID_STATE;
+}
+
+int neko_nv_log_vendor_start(void)
+{
+    // Preserve precisely the existing bool acquisition and owner lifecycle.
+    return neko_nv_log_vendor_start_status() == NV_OK;
 }
 
 int neko_nv_log_vendor_stop(void)

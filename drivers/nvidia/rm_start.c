@@ -325,11 +325,12 @@ static int try_real_log_cycle(NvU32 existing)
     PORT_MEM_TRACK_ALLOCATOR_STATS baseline;
     if (!neko_nv_log_sink_check() || !neko_nv_log_vendor_absent() ||
         !neko_nv_thread_native_idle() || !tls_live_refs(existing) ||
-        !allocation_snapshot(&baseline) || !neko_nv_log_vendor_start())
+        !allocation_snapshot(&baseline) || neko_nv_log_vendor_start_status() != NV_OK)
         return 0;
     if (!neko_nv_log_vendor_state_check() || !tls_live_refs(existing + 1))
         return 0; // ownership failed validation, never blindly destroy
     int ok = neko_nv_log_vendor_ref_check() && neko_nv_log_check() &&
+             neko_nv_log_vendor_start_status() == NV_ERR_INVALID_STATE &&
              !neko_nv_log_vendor_start() && !assertion_count;
     ok &= neko_nv_log_vendor_stop() && neko_nv_log_vendor_absent() &&
           neko_nv_nvlog_native_idle() && tls_live_refs(existing) &&
@@ -339,6 +340,10 @@ static int try_real_log_cycle(NvU32 existing)
 
 static int check_log_failure(NvU32 site, NvBool external_tls)
 {
+    // Exact status of the pinned native constructors at each scoped refusal.
+    // TLS failure propagates through nvlogInit; DBG is the actual bool ABI.
+    const NV_STATUS expected = site == NEKO_NV_INIT_TLS_ALLOCATOR ? NV_ERR_NO_MEMORY :
+        (site == NEKO_NV_INIT_DBG_LOCK ? NV_ERR_GENERIC : NV_ERR_INSUFFICIENT_RESOURCES);
     PORT_MEM_TRACK_ALLOCATOR_STATS baseline, owner;
     if (!neko_nv_tls_native_idle() || !neko_nv_thread_native_idle() ||
         !neko_nv_log_vendor_absent() || !allocation_snapshot(&baseline)) return 0;
@@ -349,9 +354,10 @@ static int check_log_failure(NvU32 site, NvBool external_tls)
         if (external_tls) tlsShutdown();
         return 0;
     }
-    int acquired = neko_nv_log_vendor_start();
+    NV_STATUS status = neko_nv_log_vendor_start_status();
+    int acquired = status == NV_OK;
     int hit = disarm_fault();
-    int ok = !acquired && hit && neko_nv_log_vendor_absent() &&
+    int ok = status == expected && hit && neko_nv_log_vendor_absent() &&
              neko_nv_nvlog_native_idle() && tls_live_refs(existing) &&
              neko_nv_thread_native_idle() && same_allocations(&owner);
     if (!ok)
@@ -408,6 +414,7 @@ int neko_nv_log_init_failure_check(void)
         log_verified_cases == NV_ARRAY_ELEMENTS(cold) + NV_ARRAY_ELEMENTS(external);
     if (log_faults_verified)
     {
+        neko_nv_log("[nvidia] actual native log startup status propagated through eleven scoped allocation refusals; no OBJSYS\n");
         neko_nv_log("[nvidia] actual pinned NvLog/DBG allocation failures, rollback and restart passed (cases ");
         neko_nv_log_number(log_verified_cases);
         neko_nv_log("); no OBJSYS\n");

@@ -15,6 +15,8 @@ int neko_nv_log_sink_start(void);
 int neko_nv_log_sink_check(void);
 int neko_nv_log_sink_stop(void);
 int neko_nv_log_resources_live(void);
+// The exact existing native owner, returning actual pinned NV_STATUS.
+uint32_t neko_nv_log_vendor_start_status(void);
 int neko_nv_log_vendor_start(void);
 int neko_nv_log_vendor_stop(void);
 int neko_nv_log_vendor_absent(void);
