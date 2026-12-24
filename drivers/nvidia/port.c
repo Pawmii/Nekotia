@@ -212,7 +212,8 @@ static int native_base_dependents(void)
     // reference. The loader additionally orders registry/HAL/temporary
     // files and real vendor lifecycle; this does not claim global RM exists.
     return !neko_nv_control_events_absent() || nvidia_caps_root ||
-           neko_nv_log_resources_live() || threadStateDatabase.spinlock ||
+           neko_nv_log_resources_live() || !neko_nv_thread_native_idle() ||
+           !neko_nv_tls_native_idle() ||
            !neko_nv_gpu_lock_boot_clean() || !neko_nv_registry_boot_clean() ||
            !neko_nv_rmapi_lock_boot_clean() || !neko_nv_rmapi_cache_boot_clean() ||
            !neko_nv_server_boot_clean() || !neko_nv_oplog_boot_clean() || SYS_GET_INSTANCE();
@@ -220,7 +221,8 @@ static int native_base_dependents(void)
 
 int neko_nv_port_base_idle(void)
 {
-    return !base_owned && !portIsInitialized() && !native_base_dependents();
+    return !base_owned && !portIsInitialized() && neko_nv_port_native_refs() == 0 &&
+           !native_base_dependents();
 }
 
 int neko_nv_port_base_start(void)
@@ -238,7 +240,8 @@ int neko_nv_port_base_check(void)
 
 int neko_nv_port_base_stop(void)
 {
-    if (!neko_nv_can_sleep() || !neko_nv_port_base_check() || native_base_dependents())
+    if (!neko_nv_can_sleep() || !neko_nv_port_base_check() ||
+        neko_nv_port_native_refs() != 1 || native_base_dependents())
         return 0;
     // Release our actual one reference, not someone's nested vendor
     // reference. An unexpected remaining reference is a failed lifecycle,

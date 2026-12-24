@@ -48,6 +48,7 @@
 #include "rmapi_cache_os.h"
 #include "server_boot.h"
 #include "oplog_boot.h"
+#include "native_init_patch.h"
 
 using namespace neko;
 
@@ -80,6 +81,15 @@ struct ProbeResources {
 };
 ProbeResources resources{};
 bool base_fixture_passed;
+
+// Actual module-owned children of NVPort that must have retired before
+// destroying the remaining root/sink/base in the private handoff. The
+// observer does not acquire or release anything, and accepts no fake cold
+// states based only on a wrapper's successful return.
+bool native_base_children_cold() {
+    return neko_nv_control_events_absent() && neko_nv_log_vendor_absent() &&
+           neko_nv_tls_native_idle() && neko_nv_thread_native_idle();
+}
 
 bool stop_prerequisites() {
     // Reverse ownership, before publication only. Never tear down the
@@ -121,6 +131,8 @@ bool stop_prerequisites() {
         neko_nv_thread_state_stop();
         resources.thread_state = false;
     }
+    if (resources.base && (neko_nv_port_native_refs() != 1 || !native_base_children_cold()))
+        panic("nvidia: NVPort children or reference count not retired before base owner cleanup");
     if (resources.sink) {
         if (!neko_nv_log_sink_stop()) return false;
         resources.sink = false;
@@ -319,6 +331,11 @@ bool check_base_resource_handoff() {
     if (!neko_nv_oplog_boot_clean())
         panic("nvidia: operational-event-log still live before base rollback");
     if (vendor && !neko_nv_log_vendor_stop()) return false;
+    // This private owner has exactly one base reference left. A status
+    // mismatch may be an ordinary fixture failure, but a real unresolved
+    // child/ref is not permission to retire its parents or module image.
+    if (neko_nv_port_native_refs() != 1 || !native_base_children_cold())
+        panic("nvidia: private handoff NVPort children or reference count did not retire");
     if (root && !neko_nv_caps_root_stop()) return false;
     if (sink && !neko_nv_log_sink_stop()) return false;
     if (!neko_nv_port_base_stop()) return false;
@@ -524,6 +541,11 @@ int64_t driver_load() {
             panic("nvidia: private resource-server storage still owned at failed module load");
         if (!neko_nv_oplog_boot_clean())
             panic("nvidia: operational-event-log still owned at failed module load");
+        // The base's true zero-ref/child-owner predicate also covers early
+        // failures (including unsuccessful vendor or TLS stop) that could
+        // otherwise return with actual module-owned state still live.
+        if (!neko_nv_port_base_idle())
+            panic("nvidia: NVPort/native child ownership still live at failed module load");
     }
     return status;
 }
