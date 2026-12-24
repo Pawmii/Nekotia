@@ -156,6 +156,7 @@ int main(int argc, char **argv) {
     printf("nvtest: verified DMA topology profile %lu (discovery only)\n", topology);
     CHECK(ioctl(fd, 0xd033, 0UL) == 1); // firmware screen origin only, never a fabricated GPU match
     CHECK(ioctl(fd, 0xd034, 0UL) == 1); // actual NVOC private probe catalog, not full RM/engine init
+    CHECK(ioctl(fd, 0xd036, 0UL) == 1); // truthful measured CC facts, not an attestation or confidential GPU grant
     CHECK(ioctl(fd, 0xd035, 0UL) == 1); // real native RM platform/time/barrier and checked debug registry callbacks
     CHECK(ioctl(fd, 0xd02e, 0UL) == 1);  // public fixed-vector interoperability only
     int fw_mask = ioctl(fd, 0xd021, 0UL);
