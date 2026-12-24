@@ -1,6 +1,9 @@
 // linuxtest — a static Linux (musl) program that exercises Nekotia's Linux compatibility layer
 // (runtime/src/core/linux.cpp). Built by the Makefile with build/sysroot/bin/neko-cc; the kernel self test
 // runs it and expects exit code 0. Usage: linuxtest [net]   (net: also DNS + HTTP to example.com)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -8,6 +11,9 @@
 #include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -467,6 +473,125 @@ static void event_objects(void) {
 
 extern char** environ;
 
+// Bounded concurrent protection/unmap regression. Threads use disjoint
+// freshly allocated private regions in the same address space, never write
+// a read-only page, and never address the other worker's mappings. Yielding
+// creates scheduling opportunities but does not assert a CPU migration.
+enum { VM_ROUNDS=12, VM_PAGE=4096, VM_WORKERS=2 };
+struct vm_start { atomic_uint ready, go; };
+struct vm_worker {
+    struct vm_start *start;
+    unsigned id, round;
+    int error;
+    const char *failed_at;
+};
+
+#define VM_EXPECT(expression, stage) do { \
+    if (!(expression)) { w->failed_at=(stage); w->error=EIO; goto done; } \
+} while (0)
+#define VM_SYSCALL(expression, stage) do { \
+    if (!(expression)) { w->failed_at=(stage); w->error=errno; goto done; } \
+} while (0)
+static void *private_vm_worker(void *arg) {
+    struct vm_worker *w=arg;
+    volatile uint8_t *p=MAP_FAILED;
+    size_t bytes=0;
+    atomic_fetch_add_explicit(&w->start->ready,1,memory_order_release);
+    while (!atomic_load_explicit(&w->start->go,memory_order_acquire))
+        sched_yield();
+    for (w->round=0;w->round<VM_ROUNDS;++w->round) {
+        uint8_t tag=(uint8_t)(0x21+64*w->id+w->round);
+        uint8_t tag2=(uint8_t)(tag^0xffu);
+        bytes=2*VM_PAGE;
+        p=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        VM_SYSCALL(p!=MAP_FAILED,"mmap two private pages");
+        VM_EXPECT(!p[0] && !p[VM_PAGE-1] && !p[VM_PAGE] && !p[bytes-1],"initial zero fill");
+        p[0]=p[VM_PAGE-1]=tag;
+        p[VM_PAGE]=p[bytes-1]=tag2;
+        VM_SYSCALL(mprotect((void*)p,VM_PAGE,PROT_READ)==0,"first page read-only");
+        VM_SYSCALL(sched_yield()==0,"yield after first protection");
+        VM_EXPECT(p[0]==tag && p[VM_PAGE-1]==tag && p[VM_PAGE]==tag2 && p[bytes-1]==tag2,"contents after first protection");
+        VM_SYSCALL(mprotect((void*)p,VM_PAGE,PROT_READ|PROT_WRITE)==0,"first page restore read/write");
+        p[VM_PAGE-1]=(uint8_t)(tag^0x0fu);
+        VM_SYSCALL(mprotect((void*)(p+VM_PAGE),VM_PAGE,PROT_READ)==0,"second page read-only");
+        VM_SYSCALL(sched_yield()==0,"yield after second protection");
+        VM_EXPECT(p[VM_PAGE-1]==(uint8_t)(tag^0x0fu) && p[VM_PAGE]==tag2 && p[bytes-1]==tag2,"contents after second protection");
+        VM_SYSCALL(mprotect((void*)(p+VM_PAGE),VM_PAGE,PROT_READ|PROT_WRITE)==0,"second page restore read/write");
+        p[VM_PAGE]=(uint8_t)(tag2^0x0fu);
+        VM_EXPECT(p[0]==tag && p[VM_PAGE]==(uint8_t)(tag2^0x0fu),"write after restore");
+        VM_SYSCALL(munmap((void*)p,bytes)==0,"unmap two private pages");
+        p=MAP_FAILED;
+        // Fresh placement, not MAP_FIXED: never race another thread for an
+        // unmapped address. Check that reallocation exposes no old contents.
+        bytes=VM_PAGE;
+        p=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        VM_SYSCALL(p!=MAP_FAILED,"fresh private remap");
+        VM_EXPECT(!p[0] && !p[bytes/2] && !p[bytes-1],"fresh remap zero fill");
+        p[0]=tag2;p[bytes-1]=tag;
+        VM_SYSCALL(sched_yield()==0,"yield after fresh remap");
+        VM_EXPECT(p[0]==tag2 && p[bytes-1]==tag,"fresh remap contents");
+        VM_SYSCALL(munmap((void*)p,bytes)==0,"unmap fresh page");
+        p=MAP_FAILED;
+    }
+done:
+    if (p!=MAP_FAILED && munmap((void*)p,bytes)<0 && !w->failed_at) {
+        w->failed_at="cleanup munmap";w->error=errno;
+    }
+    return NULL;
+}
+#undef VM_EXPECT
+#undef VM_SYSCALL
+
+static void concurrent_private_memory(void) {
+    struct vm_start start={0};
+    struct vm_worker w[VM_WORKERS]={0};
+    pthread_t thread[VM_WORKERS];
+    struct timespec deadline;
+    if (clock_gettime(CLOCK_REALTIME,&deadline)!=0) {
+        check(0,"SMP private VM: read join deadline");
+        return;
+    }
+    deadline.tv_sec+=10;
+    unsigned started=0;
+    int create_error=0;
+    for (unsigned i=0;i<VM_WORKERS;++i) {
+        w[i].start=&start;w[i].id=i;
+        create_error=pthread_create(&thread[i],NULL,private_vm_worker,&w[i]);
+        if (create_error) break;
+        ++started;
+    }
+    // Both threads must reach their start gates. A deadline prevents an
+    // unavailable worker from leaving its peer waiting forever.
+    struct timespec now;
+    int ready_error=0;
+    while (atomic_load_explicit(&start.ready,memory_order_acquire)<started) {
+        if (clock_gettime(CLOCK_REALTIME,&now)!=0 ||
+            now.tv_sec>deadline.tv_sec ||
+            (now.tv_sec==deadline.tv_sec && now.tv_nsec>=deadline.tv_nsec)) {
+            ready_error=ETIMEDOUT;break;
+        }
+        sched_yield();
+    }
+    atomic_store_explicit(&start.go,1,memory_order_release);
+    int ok=started==VM_WORKERS && !ready_error;
+    if (create_error) printf("  SMP private VM: pthread_create error %d (%s)\n",create_error,strerror(create_error));
+    if (ready_error) puts("  SMP private VM: worker start deadline expired");
+    for (unsigned i=0;i<started;++i) {
+        int e=pthread_timedjoin_np(thread[i],NULL,&deadline);
+        if (e) {
+            printf("  FAIL  SMP private VM: worker %u join error %d (%s)\n",i,e,strerror(e));
+            fflush(stdout);
+            _Exit(1); // do not return while a worker could still use the stack fixture
+        }
+        if (w[i].failed_at) {
+            printf("  SMP private VM: worker %u round %u: %s, errno %d (%s)\n",
+                   i,w[i].round,w[i].failed_at,w[i].error,strerror(w[i].error));
+            ok=0;
+        }
+    }
+    check(ok,"SMP private VM: two concurrent owners, protection/unmap and fresh remap integrity");
+}
+
 static void processes(void) {
     int global = 5;
     pid_t pid = fork();
@@ -549,6 +674,7 @@ int main(int argc, char** argv) {
     large_readonly_mapping();
     memory();
     threads();
+    concurrent_private_memory();
     pipes_and_time();
     processes();
     signals();
