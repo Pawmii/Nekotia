@@ -55,7 +55,7 @@ void init(uint64_t hhdm_offset);
 void add_region(void* virt_base, size_t size);  // usable RAM, any alignment
 
 void* alloc_page();  // zero-filled, nullptr when out of memory
-void free_page(void* page);
+void free_page(void* page); // tagged private-user owner drop defers reuse until its last lease
 
 void* alloc_order(uint32_t order);  // 2^order contiguous, aligned, zero-filled frames
 void free_order(void* block, uint32_t order);

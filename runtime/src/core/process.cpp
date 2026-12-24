@@ -20,6 +20,7 @@
 #include <neko/vfs.hpp>
 
 #include "process_internal.hpp"
+#include "user_pin_internal.hpp"
 
 extern "C" uint64_t neko_user_copy(void* dst, const void* src, uint64_t length);  // syscall.S: 0 or -1 on #PF
 
@@ -180,7 +181,7 @@ bool map_pages(Process* p, uint64_t start, uint64_t end, vmm::PageFlags flags) {
             vmm::space_add_flags(p->pml4, v, flags);
             continue;
         }
-        void* frame = pmm::alloc_page();
+        void* frame = pmm::user_backing::allocate();
         if (!frame) return false;
         if (!vmm::space_map(p->pml4, v, pmm::virt_to_phys(frame), flags)) {
             pmm::free_page(frame);
@@ -1163,7 +1164,7 @@ bool demand_page(uint64_t address) {
     sync::ScopedLock guard(p->lock);  // two threads touching the same page: one maps it
     if (!reserved(p, v)) return false;
     if (vmm::space_translate(p->pml4, v) != ~0ull) return true;  // mapped meanwhile
-    void* frame = pmm::alloc_page();
+    void* frame = pmm::user_backing::allocate();
     if (!frame) return false;  // out of memory: the access faults (the process ends with 142)
     if (!vmm::space_map(p->pml4, v, pmm::virt_to_phys(frame), vmm::PageFlags::Write)) {
         pmm::free_page(frame);

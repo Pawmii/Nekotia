@@ -2,7 +2,8 @@
 //
 // Every usable RAM region becomes a zone. A zone keeps one metadata byte per
 // frame (carved from the start of the region): kFreeHead | order for the first
-// frame of a free block, 0 otherwise. Free blocks of each order are kept in a
+// frame of a free block; a private user order-0 frame has its own owner/pin
+// state; 0 otherwise. Free blocks of each order are kept in a
 // doubly linked list stored inside the blocks themselves (through the HHDM).
 //
 // One spin lock guards the lists and the metadata: every CPU allocates and frees (process exit on
@@ -12,11 +13,21 @@
 // order k is n ^ 2^k), so alloc_order(4) gives 64 KiB that is also 64 KiB aligned —
 // what DMA engines want.
 #include <neko/runtime.hpp>
+#include <neko/user_pin.hpp>
+#include "user_pin_internal.hpp"
 
 namespace neko::pmm {
 namespace {
 
 constexpr uint8_t kFreeHead = 0x80;
+// Private user order-0 frames have explicit mapping ownership. The lower
+// nibble counts independent leases (bounded at 15 per frame). No ordinary
+// kernel/DMA/compound frame can be pinned through this tag.
+constexpr uint8_t kUserPage = 0x40;
+constexpr uint8_t kUserMapped = 0x20;
+constexpr uint8_t kUserRetired = 0x10;
+constexpr uint8_t kUserPinMask = 0x0f;
+static_assert(kUserPinMask == user_pin::kMaxPinsPerPage);
 constexpr uint32_t kMaxZones = 64;
 
 struct FreeBlock {
@@ -132,8 +143,9 @@ void add_region(void* virt_base, size_t size) {
     }
 }
 
-void* alloc_order(uint32_t order) {
-    if (order > kMaxOrder) return nullptr;
+namespace {
+void* allocate_order(uint32_t order, bool private_user) {
+    if (order > kMaxOrder || (private_user && order)) return nullptr;
     uint64_t pfn;
     {
         sync::ScopedLock guard(g_lock);
@@ -147,18 +159,107 @@ void* alloc_order(uint32_t order) {
             --o;
             push(*z, pfn + (1ull << o), o);
         }
+        if (private_user) z->meta[pfn - z->first_pfn] = kUserPage;
     }
     void* p = phys_to_virt(pfn * kPageSize);
     mem::set(p, 0, kPageSize << order);
     return p;
 }
 
+// Callers hold g_lock. The address is derived from a validated private PTE,
+// not a user supplied physical address or HHDM pointer.
+uint8_t* user_entry(uint64_t physical) {
+    if (!physical || (physical & (kPageSize - 1))) return nullptr;
+    uint64_t pfn = physical / kPageSize;
+    auto* zone = zone_of(pfn);
+    if (!zone) return nullptr;
+    auto* entry = &zone->meta[pfn - zone->first_pfn];
+    return (*entry & (kFreeHead | kUserPage)) == kUserPage ? entry : nullptr;
+}
+} // namespace
+
+void* alloc_order(uint32_t order) { return allocate_order(order, false); }
+
+namespace user_backing {
+void* allocate() { return allocate_order(0, true); }
+
+bool adopt(uint64_t physical) {
+    sync::ScopedLock guard(g_lock);
+    auto* entry = user_entry(physical);
+    if (!entry || *entry != kUserPage) return false;
+    *entry = kUserPage | kUserMapped;
+    return true;
+}
+
+bool tagged(uint64_t physical) {
+    sync::ScopedLock guard(g_lock);
+    return user_entry(physical) != nullptr;
+}
+
+bool mapped(uint64_t physical) {
+    sync::ScopedLock guard(g_lock);
+    auto* entry = user_entry(physical);
+    return entry && (*entry & (kUserMapped | kUserRetired)) == kUserMapped;
+}
+
+bool retain(uint64_t physical) {
+    sync::ScopedLock guard(g_lock);
+    auto* entry = user_entry(physical);
+    if (!entry || (*entry & (kUserMapped | kUserRetired)) != kUserMapped ||
+        (*entry & kUserPinMask) == kUserPinMask)
+        return false;
+    ++*entry;
+    return true;
+}
+
+bool put(uint64_t physical, bool& returned) {
+    returned = false;
+    sync::ScopedLock guard(g_lock);
+    auto* entry = user_entry(physical);
+    if (!entry || !(*entry & kUserPinMask)) return false;
+    uint8_t state = *entry & (kUserMapped | kUserRetired);
+    if (state != kUserMapped && state != kUserRetired) return false;
+    --*entry;
+    if (*entry == (kUserPage | kUserRetired)) {
+        *entry = 0; // clear even if coalescing moves the free head elsewhere
+        release(physical / kPageSize, 0);
+        returned = true;
+    }
+    return true;
+}
+} // namespace user_backing
+
 void free_order(void* block, uint32_t order) {
     if (!block) return;
     if ((reinterpret_cast<uintptr_t>(block) & (kPageSize - 1)) != 0)
         crash::fail(crash::StopCode::HeapCorruption, "pmm: free of an unaligned address");
     sync::ScopedLock guard(g_lock);
-    release(pfn_of(block), order);
+    const uint64_t pfn = pfn_of(block);
+    auto* zone = zone_of(pfn);
+    if (zone && order <= kMaxOrder) {
+        const uint64_t n = 1ull << order;
+        if (n > zone->first_pfn + zone->pages - pfn)
+            crash::fail(crash::StopCode::HeapCorruption, "pmm: free crosses a zone");
+        if (!order) {
+            uint8_t& entry = zone->meta[pfn - zone->first_pfn];
+            if ((entry & (kFreeHead | kUserPage)) == kUserPage) {
+                if (entry & kUserRetired)
+                    crash::fail(crash::StopCode::HeapCorruption, "pmm: duplicate private user owner drop");
+                if (entry & kUserPinMask) {
+                    if (!(entry & kUserMapped))
+                        crash::fail(crash::StopCode::HeapCorruption, "pmm: pin without private mapping owner");
+                    entry = kUserPage | kUserRetired | (entry & kUserPinMask);
+                    return; // lease(s), not this mapping, now own the backing
+                }
+                entry = 0;
+            }
+        } else {
+            for (uint64_t i = 0; i < n; ++i)
+                if ((zone->meta[pfn - zone->first_pfn + i] & (kFreeHead | kUserPage)) == kUserPage)
+                    crash::fail(crash::StopCode::HeapCorruption, "pmm: compound free of private user backing");
+        }
+    }
+    release(pfn, order);
 }
 
 void* alloc_page() { return alloc_order(0); }

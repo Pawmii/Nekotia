@@ -10,6 +10,8 @@
 #include <neko/process.hpp>
 #include <neko/sched.hpp>
 #include <neko/smp.hpp>
+#include <neko/user_pin.hpp>
+#include "../../core/user_pin_internal.hpp"
 
 extern "C" char __kernel_start[], __text_start[], __text_end[], __rodata_start[], __rodata_end[];
 extern "C" char __data_start[], __data_end[], __symbols_start[], __symbols_end[];
@@ -48,6 +50,64 @@ uint64_t g_stack_guards[64];
 uint32_t g_stack_count = 0;
 uint64_t g_kernel_phys = 0;
 sync::SpinLock g_vm_lock;  // recursive: the heap grower maps pages while holding it
+
+// Private user pin leases share the VMM lock with page-table changes. PMM
+// retains the underlying order-0 frame independently of its PTE. Never store
+// a Process* that could outlive exit, or give a raw frame to a device/user.
+using PinAccess = user_pin::Access;
+using PinResult = user_pin::Result;
+using PinLease = user_pin::Lease;
+using PinInfo = user_pin::Info;
+struct PinRecord {
+    PinRecord* next;
+    const void* consumer;
+    uint64_t id;
+    uint64_t address; // original private VA span, not reused for backing lookup
+    uint64_t* origin; // nulled before the source address space is destroyed
+    uint32_t pid;
+    uint32_t pages;
+    PinAccess access;
+}; // followed by `pages` entries of private native frame backing
+PinRecord* g_pins;
+uint32_t g_pinned_pages;
+uint64_t g_next_pin_id = 1;
+
+uint64_t* pin_frames(PinRecord* pin) { return reinterpret_cast<uint64_t*>(pin + 1); }
+
+PinRecord* find_pin(const void* consumer, PinLease lease) {
+    if (!consumer || !lease.id) return nullptr;
+    for (auto* p = g_pins; p; p = p->next)
+        if (p->id == lease.id && p->consumer == consumer) return p;
+    return nullptr;
+}
+
+void retire_pins(uint64_t* space) {
+    // g_vm_lock held. Existing leases hold frames but cannot be newly used
+    // by a different process or a replacement image. No exit-time waiting.
+    for (auto* p = g_pins; p; p = p->next)
+        if (p->origin == space) p->origin = nullptr;
+}
+
+PinResult check_pin_owner(const PinRecord* p, const proc::Process* process) {
+    if (!p) return PinResult::Stale;
+    if (!p->origin) return PinResult::Retired;
+    if (!process || p->origin != process->pml4 || p->pid != process->pid)
+        return PinResult::Denied;
+    return PinResult::Ok;
+}
+
+void pin_info(const PinRecord* p, PinInfo& out) {
+    out = {p->pages, p->access, p->origin != nullptr};
+}
+
+// Called only for a stored, validated frame reference, not a user-supplied
+// physical address. A failed put indicates a violated native invariant.
+bool drop_pin(uint64_t physical) {
+    bool returned = false;
+    if (!pmm::user_backing::put(physical, returned))
+        panic("vmm: missing private user backing pin");
+    return returned;
+}
 
 bool has(PageFlags f, PageFlags bit) { return (f & bit) != PageFlags::None; }
 
@@ -112,6 +172,26 @@ uint64_t* entry_in(uint64_t* t, uint64_t virt, int level, bool create, bool soft
 }
 
 uint64_t* entry(uint64_t virt, int level, bool create) { return entry_in(root(), virt, level, create); }
+
+// g_vm_lock held: validate every relevant level, not just a translation.
+// PTEs must belong to this native address space and their backing must be
+// explicitly tagged by PMM. Foreign object mappings and MMIO are excluded.
+PinResult private_user_frame(uint64_t* t, uint64_t va, PinAccess access, uint64_t& physical) {
+    if (!t || t == g_pml4 || va >= proc::kUserEnd) return PinResult::Denied;
+    const uint64_t need = kPresent | kUser | (access == PinAccess::ReadWrite ? kWritable : 0);
+    for (int level = 3; level > 0; --level) {
+        uint64_t e = t[(va >> (12 + 9 * level)) & 0x1ff];
+        if (!(e & kPresent)) return PinResult::NotMapped;
+        if ((e & need) != need || (e & kHuge)) return PinResult::Denied;
+        t = table(e);
+    }
+    uint64_t e = t[(va >> 12) & 0x1ff];
+    if (!(e & kPresent)) return PinResult::NotMapped;
+    if ((e & need) != need || (e & (kForeign | kWriteThrough | kCacheDisable | kPat4K | kGlobal)))
+        return PinResult::Denied;
+    physical = e & kAddress;
+    return pmm::user_backing::mapped(physical) ? PinResult::Ok : PinResult::Denied;
+}
 
 void invalidate(uint64_t virt) { __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory"); }
 
@@ -463,6 +543,7 @@ uint64_t* space_create() {
 void space_destroy(uint64_t* pml4) {
     if (!pml4 || pml4 == g_pml4) return;
     sync::ScopedLock vm_guard(g_vm_lock);
+    retire_pins(pml4); // no stale lease can bind to a recycled page-table root
     for (int i = 0; i < 256; ++i) {  // the lower half only: the upper half belongs to the kernel
         if (!(pml4[i] & kPresent)) continue;
         uint64_t* pdpt = table(pml4[i]);
@@ -488,36 +569,56 @@ void space_destroy(uint64_t* pml4) {
 }
 
 int64_t space_copy(uint64_t* from, uint64_t* to) {
-    if (!from || !to) return -1;
+    if (!from || !to || from == to) return -1;
+    // The source process is current and cannot destroy its address space
+    // during fork; unmap does not reclaim intermediate page tables. Read
+    // each table pointer under the VMM lock, and hold that lock across each
+    // leaf lookup + copy. This prevents copying a freed/reused user frame.
     int64_t copied = 0;
     for (int i = 0; i < 256; ++i) {
-        if (!(from[i] & kPresent)) continue;
-        uint64_t* pdpt = table(from[i]);
+        uint64_t* pdpt;
+        {
+            sync::ScopedLock guard(g_vm_lock);
+            if (!(from[i] & kPresent)) continue;
+            pdpt = table(from[i]);
+        }
         for (int j = 0; j < 512; ++j) {
-            if (!(pdpt[j] & kPresent)) continue;
-            uint64_t* pd = table(pdpt[j]);
+            uint64_t* pd;
+            {
+                sync::ScopedLock guard(g_vm_lock);
+                if (!(pdpt[j] & kPresent)) continue;
+                pd = table(pdpt[j]);
+            }
             for (int k = 0; k < 512; ++k) {
-                if (!(pd[k] & kPresent)) continue;
-                uint64_t* pt = table(pd[k]);
+                uint64_t* pt;
+                {
+                    sync::ScopedLock guard(g_vm_lock);
+                    if (!(pd[k] & kPresent)) continue;
+                    pt = table(pd[k]);
+                }
                 for (int l = 0; l < 512; ++l) {
+                    sync::ScopedLock guard(g_vm_lock);
                     uint64_t e = pt[l];
                     if (!(e & kPresent)) continue;
                     uint64_t virt = (uint64_t(i) << 39) | (uint64_t(j) << 30) | (uint64_t(k) << 21) | (uint64_t(l) << 12);
                     uint64_t phys = e & kAddress;
-                    if (!(e & kForeign)) {  // its own page: a private copy
-                        void* page = pmm::alloc_page();
+                    if (!(e & kForeign)) {
+                        // Fork copies the source page; it does not inherit
+                        // any lease or the original frame's ownership tag.
+                        if (!pmm::user_backing::mapped(phys)) return -1;
+                        void* page = pmm::user_backing::allocate();
                         if (!page) return -1;
                         mem::copy(page, pmm::phys_to_virt(phys), kPage);
                         phys = pmm::virt_to_phys(page);
-                        ++copied;
                     }
-                    sync::ScopedLock vm_guard(g_vm_lock);
                     uint64_t* dst = entry_in(to, virt, 0, true, true);
-                    if (!dst) {
+                    if (!dst || (*dst & kPresent) ||
+                        (!(e & kForeign) && !pmm::user_backing::adopt(phys))) {
                         if (!(e & kForeign)) pmm::free_page(pmm::phys_to_virt(phys));
                         return -1;
                     }
                     *dst = phys | (e & ~kAddress);
+                    if (!(e & kForeign)) ++copied;
                 }
             }
         }
@@ -526,11 +627,18 @@ int64_t space_copy(uint64_t* from, uint64_t* to) {
 }
 
 bool space_map(uint64_t* pml4, uint64_t virt, uint64_t phys, PageFlags flags) {
-    if (virt >= 0x0000800000000000ull) return false;
+    if (!pml4 || pml4 == g_pml4 || virt >= proc::kUserEnd ||
+        (virt & (kPage - 1)) || (phys & ~kAddress)) return false;
     sync::ScopedLock vm_guard(g_vm_lock);
-    uint64_t* pte = entry_in(pml4, virt & ~(kPage - 1), 0, true, true);
+    uint64_t* pte = entry_in(pml4, virt, 0, true, true);
     if (!pte || (*pte & kPresent)) return false;
-    *pte = (phys & kAddress) | leaf_flags(flags | PageFlags::User, false);
+    if (has(flags, PageFlags::Shared)) {
+        // Shared object/device mappings must not alias a private tagged frame.
+        if (pmm::user_backing::tagged(phys)) return false;
+    } else if (!pmm::user_backing::adopt(phys)) {
+        return false; // a fresh native private frame transfers its owner once
+    }
+    *pte = phys | leaf_flags(flags | PageFlags::User, false);
     return true;
 }
 
@@ -545,7 +653,8 @@ uint64_t space_unmap(uint64_t* pml4, uint64_t virt) {
         *pte = 0;
     }
     invalidate(virt);
-    smp::tlb_shootdown(virt);  // other threads of the program may run on other CPUs
+    if (!smp::tlb_shootdown_range_checked(virt, 1))
+        panic("vmm: private user unmap TLB acknowledgement failed");
     return phys;
 }
 
@@ -572,7 +681,10 @@ uint64_t space_unmap_range(uint64_t* pml4, uint64_t virt, uint64_t pages, void (
         }
         uint64_t start = virt + done * kPage;
         smp::tlb_flush_local(start, n);
-        smp::tlb_shootdown_range(start, n);  // before anyone may reuse the frames
+        // Owner-drop callbacks can return unpinned frames immediately. A
+        // timeout MUST NOT let a stale TLB alias survive physical reuse.
+        if (!smp::tlb_shootdown_range_checked(start, n))
+            panic("vmm: user unmap range TLB acknowledgement failed");
         for (uint64_t i = 0; i < n; ++i) {
             if (frames[i] == ~0ull) continue;
             ++mapped;
@@ -592,7 +704,8 @@ bool space_protect(uint64_t* pml4, uint64_t virt, PageFlags flags) {
         *pte = (*pte & kAddress) | leaf_flags(flags | PageFlags::User, false);
     }
     invalidate(virt);
-    smp::tlb_shootdown(virt);
+    if (!smp::tlb_shootdown_range_checked(virt, 1))
+        panic("vmm: user protection TLB acknowledgement failed");
     return true;
 }
 
@@ -640,3 +753,158 @@ Stats stats() {
 }
 
 }  // namespace neko::vmm
+
+namespace neko::user_pin {
+namespace {
+using namespace neko::vmm;
+
+Result copy_current(const void* consumer, Lease lease, uint64_t offset,
+                    const void* buffer, uint32_t bytes, bool write) {
+    // These are trusted kernel buffers, never a user VA or arbitrary PFN.
+    uint64_t ptr = reinterpret_cast<uint64_t>(buffer);
+    if (!buffer || ptr < 0xffff800000000000ull || !bytes || bytes > kMaxCopyBytes ||
+        bytes - 1 > ~uint64_t(0) - ptr) return Result::Invalid;
+    auto* process = proc::current();
+    if (!process) return Result::Denied;
+    sync::ScopedLock process_guard(process->lock);
+    sync::ScopedLock vm_guard(g_vm_lock);
+    auto* pin = find_pin(consumer, lease);
+    auto result = check_pin_owner(pin, process);
+    if (result != Result::Ok) return result;
+    if (write && pin->access != Access::ReadWrite) return Result::Denied;
+    uint64_t total = uint64_t(pin->pages) * pmm::kPageSize;
+    if (offset > total || bytes > total - offset) return Result::Invalid;
+    // A new CPU write is not an in-flight DMA completion. It must still
+    // target the same currently writable private mapping, never bypass a
+    // later mprotect/unmap or mutate a newly reused virtual address.
+    if (write) {
+        uint64_t first = offset / pmm::kPageSize;
+        uint64_t last = (offset + bytes - 1) / pmm::kPageSize;
+        for (uint64_t i = first; i <= last; ++i) {
+            uint64_t physical = 0;
+            if (private_user_frame(pin->origin, pin->address + i * pmm::kPageSize,
+                                   Access::ReadWrite, physical) != Result::Ok ||
+                physical != pin_frames(pin)[i]) return Result::Denied;
+        }
+    }
+    auto* data = static_cast<const uint8_t*>(buffer);
+    while (bytes) {
+        uint64_t index = offset / pmm::kPageSize;
+        uint64_t off = offset % pmm::kPageSize;
+        uint32_t part = pmm::kPageSize - off;
+        if (part > bytes) part = bytes;
+        // Only dereference the actual retained native backing, from a lease
+        // whose identity and access were just validated under the lock.
+        auto* backing = static_cast<uint8_t*>(pmm::phys_to_virt(pin_frames(pin)[index])) + off;
+        if (write) mem::copy(backing, data, part);
+        else mem::copy(const_cast<uint8_t*>(data), backing, part);
+        offset += part; data += part; bytes -= part;
+    }
+    return Result::Ok;
+}
+} // namespace
+
+Result acquire_current(const void* consumer, uint64_t address, uint32_t pages,
+                       Access access, Lease& out) {
+    if (!consumer || out.id || !address || (address & (pmm::kPageSize - 1)) || !pages ||
+        pages > kMaxLeasePages || (access != Access::Read && access != Access::ReadWrite) ||
+        address >= proc::kUserEnd || uint64_t(pages) * pmm::kPageSize > proc::kUserEnd - address)
+        return Result::Invalid;
+    auto* process = proc::current();
+    if (!process) return Result::Denied;
+    // Allocate metadata before taking the process/VMM locks, since the
+    // heap may grow via VMM. No sleeping or allocation in the transaction.
+    auto* record = static_cast<PinRecord*>(heap::alloc_zeroed(sizeof(PinRecord) + uint64_t(pages) * sizeof(uint64_t)));
+    if (!record) return Result::NoMemory;
+    Result result = Result::Limit;
+    uint32_t acquired = 0;
+    {
+        sync::ScopedLock process_guard(process->lock);
+        sync::ScopedLock vm_guard(g_vm_lock);
+        uint32_t used = 0;
+        for (auto* p = g_pins; p; p = p->next)
+            if (p->origin == process->pml4) used += p->pages;
+        if (!process->pml4 || process->pml4 == g_pml4) result = Result::Denied;
+        else if (g_next_pin_id && g_pinned_pages <= kMaxGlobalPages - pages &&
+                 used <= kMaxProcessPages - pages) {
+            while (acquired < pages) {
+                uint64_t physical = 0;
+                result = private_user_frame(process->pml4, address + uint64_t(acquired) * pmm::kPageSize,
+                                            access, physical);
+                if (result != Result::Ok) break;
+                if (!pmm::user_backing::retain(physical)) { result = Result::Limit; break; }
+                pin_frames(record)[acquired++] = physical;
+            }
+            if (acquired == pages) {
+                record->consumer = consumer;
+                record->id = g_next_pin_id++;
+                record->address = address;
+                record->origin = process->pml4;
+                record->pid = process->pid;
+                record->pages = pages;
+                record->access = access;
+                record->next = g_pins;
+                g_pins = record;
+                g_pinned_pages += pages;
+                out.id = record->id;
+                return Result::Ok;
+            }
+            // All-or-nothing, including permission failure on a later page.
+            while (acquired) drop_pin(pin_frames(record)[--acquired]);
+        }
+    }
+    heap::free(record);
+    return result;
+}
+
+Result inspect_current(const void* consumer, Lease lease, Info& out) {
+    auto* process = proc::current();
+    if (!process) return Result::Denied;
+    sync::ScopedLock process_guard(process->lock);
+    sync::ScopedLock vm_guard(g_vm_lock);
+    auto* pin = find_pin(consumer, lease);
+    auto result = check_pin_owner(pin, process);
+    if (result == Result::Ok) pin_info(pin, out);
+    return result;
+}
+
+Result inspect_lifetime(const void* consumer, Lease lease, Info& out) {
+    sync::ScopedLock vm_guard(g_vm_lock);
+    auto* pin = find_pin(consumer, lease);
+    if (!pin) return Result::Stale;
+    pin_info(pin, out);
+    return Result::Ok;
+}
+
+Result copy_from_current(const void* consumer, Lease lease, uint64_t offset,
+                         void* kernel_dst, uint32_t bytes) {
+    return copy_current(consumer, lease, offset, kernel_dst, bytes, false);
+}
+
+Result copy_to_current(const void* consumer, Lease lease, uint64_t offset,
+                       const void* kernel_src, uint32_t bytes) {
+    return copy_current(consumer, lease, offset, kernel_src, bytes, true);
+}
+
+Result release(const void* consumer, Lease& lease, ReleaseInfo* out) {
+    if (out) *out = {};
+    PinRecord* record = nullptr;
+    uint32_t returned = 0;
+    {
+        sync::ScopedLock vm_guard(g_vm_lock);
+        auto** link = &g_pins;
+        while (*link && ((*link)->id != lease.id || (*link)->consumer != consumer))
+            link = &(*link)->next;
+        if (!consumer || !lease.id || !*link) return Result::Stale;
+        record = *link;
+        *link = record->next;
+        g_pinned_pages -= record->pages;
+        for (uint32_t i = 0; i < record->pages; ++i)
+            if (drop_pin(pin_frames(record)[i])) ++returned;
+        lease.id = 0;
+    }
+    heap::free(record); // no heap growth/lock while holding VMM
+    if (out) out->returned_pages = returned;
+    return Result::Ok;
+}
+} // namespace neko::user_pin
