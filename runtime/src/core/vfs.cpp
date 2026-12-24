@@ -21,6 +21,9 @@ struct Node {
     bool borrowed;  // `data` points into the initrd module: not ours to free or to write
     uint32_t id;
     uint32_t refs;
+    const void* owner_cookie;   // private: set only by protected ramfs API
+    uint32_t owner_generation; // monotonic, never reused; not public Stat::id
+    uint64_t owned_subtree;     // number of linked protected nodes including self
     Node* parent;
     Node* children;  // directories, in creation order
     Node* next;      // sibling
@@ -57,6 +60,7 @@ Node* g_root = nullptr;
 Node* g_kernel_cwd = nullptr;  // shared by every kernel thread
 Node* g_console = nullptr;
 uint32_t g_next_id = 1;
+uint64_t g_next_owned_generation = 1; // refuse exhaustion instead of reusing IDs
 ConsoleReader g_console_reader = nullptr;
 
 uint64_t g_nodes = 0;
@@ -228,9 +232,49 @@ int64_t walk_parent(const char* path, Node*& dir, char* name) {
     return 0;
 }
 
+// Protected namespace invariants, checked with the VFS lock held. An ordinary
+// path can enter by relative paths or aliases: protection follows actual
+// node ancestry, never the caller's string prefix.
+bool in_owned_ancestry(const Node* n) {
+    for (; n; n = n->parent)
+        if (n->owner_cookie) return true;
+    return false;
+}
+
+int64_t protected_mutation(const Node* n) {
+    if (in_owned_ancestry(n)) return kErrAccess;
+    if (n->owned_subtree) return kErrBusy; // moving/unlinking this ancestor changes protected canonical paths
+    return 0;
+}
+
+int64_t canonical_owned_path(const char* path) {
+    if (int64_t e = check_path(path)) return e;
+    if (path[0] != '/' || !path[1]) return kErrBadArgument;
+    const char* p = path + 1;
+    for (;;) {
+        const char* start = p;
+        while (*p && *p != '/') ++p;
+        uint32_t length = uint32_t(p - start);
+        if (length > kMaxName) return kErrNameTooLong;
+        if (!length || is_dot(start, length) || is_dotdot(start, length)) return kErrBadArgument;
+        if (!*p) return 0;
+        ++p; // a repeated/trailing slash creates an empty component and fails
+    }
+}
+
+int64_t owned_ancestry(const Node* n, const void* owner) {
+    for (; n; n = n->parent) {
+        if (!n->linked && n != g_root) return kErrNotFound;
+        if (n->fs_ops || n->mount_root) return kErrNotSupported;
+        if (n->owner_cookie && n->owner_cookie != owner) return kErrAccess;
+    }
+    return 0;
+}
+
 // Creates `name` in `dir` (which must not have it yet).
 int64_t make(Node* dir, const char* name, Type type, Node*& out) {
     if (!dir->linked) return kErrNotFound;
+    if (in_owned_ancestry(dir)) return kErrAccess;
     Node* n = new_node(name, uint32_t(str::length(name)), type);
     if (!n) return kErrNoMemory;
     attach(dir, n);
@@ -488,6 +532,7 @@ bool all_zero(const uint8_t* p, uint32_t n) {
 // the last component (copied to `last`); with `last` null every component is a directory.
 Node* make_dirs_locked(Node* base, const char* rel, char* last) {
     Node* dir = base;
+    if (in_owned_ancestry(dir)) return nullptr;
     const char *p = rel, *s;
     uint32_t len;
     char name[kMaxName + 1];
@@ -496,7 +541,7 @@ Node* make_dirs_locked(Node* base, const char* rel, char* last) {
         if (len > kMaxName) return nullptr;
         if (have) {
             dir = make_dir_locked(dir, name);
-            if (!dir) return nullptr;
+            if (!dir || in_owned_ancestry(dir)) return nullptr;
         }
         if (is_dot(s, len) || is_dotdot(s, len)) {  // archives we build never contain "..": just skip
             have = false;
@@ -506,7 +551,10 @@ Node* make_dirs_locked(Node* base, const char* rel, char* last) {
         name[len] = 0;
         have = true;
     }
-    if (!last) return have ? make_dir_locked(dir, name) : dir;
+    if (!last) {
+        Node* result = have ? make_dir_locked(dir, name) : dir;
+        return result && !in_owned_ancestry(result) ? result : nullptr;
+    }
     if (!have) return nullptr;
     str::copy(last, name, kMaxName + 1);
     return dir;
@@ -649,6 +697,7 @@ int64_t open(const char* path, uint32_t flags, File*& out) {
         Node* dir;
         char name[kMaxName + 1];
         e = walk_parent(path, dir, name);
+        if (e == 0 && in_owned_ancestry(dir)) e = kErrAccess;
         if (e == 0 && !dir->fs_ops) {  // ramfs: create it right here
             e = make(dir, name, Type::File, n);
             if (e == 0) ++n->refs;
@@ -1088,6 +1137,7 @@ int64_t mkdir(const char* path) {
     Node* dir;
     char name[kMaxName + 1];
     int64_t e = walk_parent(path, dir, name);
+    if (e == 0 && in_owned_ancestry(dir)) e = kErrAccess;
     if (e == 0 && child(dir, name, uint32_t(str::length(name)))) e = kErrExists;
     if (e < 0 || !dir->fs_ops) {
         Node* n;
@@ -1109,6 +1159,7 @@ int64_t remove(const char* path) {
     Node* n;
     int64_t e = walk(path, n);
     if (e == 0 && (n == g_root || !n->parent || n->mount_root)) e = kErrBusy;
+    if (e == 0) e = protected_mutation(n);
     if (e == 0 && n->type == Type::Directory && n->children) e = kErrNotEmpty;
     if (e < 0 || !n->fs_ops) {
         if (e == 0) {
@@ -1138,13 +1189,16 @@ int64_t rename(const char* from, const char* to) {
     Node* target = nullptr;
     int64_t e = walk(from, n);
     if (e == 0 && (n == g_root || !n->parent || n->mount_root)) e = kErrBusy;
+    if (e == 0) e = protected_mutation(n);
     if (e == 0) e = walk_parent(to, dir, name);
     if (e == 0 && !dir->linked) e = kErrNotFound;
+    if (e == 0 && in_owned_ancestry(dir)) e = kErrAccess;
     if (e == 0) {
         for (Node* d = dir; d; d = d->parent)  // a directory cannot move into itself
             if (d == n) e = kErrBusy;
     }
     if (e == 0) target = child(dir, name, uint32_t(str::length(name)));
+    if (e == 0 && target) e = protected_mutation(target);
     if (e == 0 && target == n) {
         g_lock.unlock();
         return 0;
@@ -1191,6 +1245,7 @@ int64_t create_device(const char* path, const DeviceOps* ops, void* context) {
     char name[kMaxName + 1];
     int64_t e = walk_parent(path, dir, name);
     if (e < 0) return e;
+    if (in_owned_ancestry(dir)) return kErrAccess;
     if (child(dir, name, uint32_t(str::length(name)))) return kErrExists;
     return make_device_locked(dir, name, ops, context) ? 0 : kErrNoMemory;
 }
@@ -1202,6 +1257,7 @@ int64_t create_per_open_device(const char* path, const PerOpenDeviceOps* ops, vo
     char name[kMaxName + 1];
     int64_t e = walk_parent(path, dir, name);
     if (e < 0) return e;
+    if (in_owned_ancestry(dir)) return kErrAccess;
     if (child(dir, name, uint32_t(str::length(name)))) return kErrExists;
     // The fallback table is deliberately empty. No node-control path or
     // physical mapping is reachable for the per-open device.
@@ -1209,6 +1265,255 @@ int64_t create_per_open_device(const char* path, const PerOpenDeviceOps* ops, vo
     if (!n) return kErrNoMemory;
     n->per_open_ops = ops;
     return 0;
+}
+
+namespace {
+
+// Owned creation is distinct from ordinary make(). In particular, do not
+// adopt an existing unowned directory or file just because its path matches.
+int64_t create_owned(const char* path, Type type, const DeviceOps* ops, void* context,
+                     const void* owner, uint32_t& generation) {
+    generation = 0;
+    if (!owner || (type != Type::Directory && (type != Type::Device || !ops)))
+        return kErrBadArgument;
+    Locked guard;
+    if (int64_t e = canonical_owned_path(path)) return e;
+    Node* dir;
+    char name[kMaxName + 1];
+    int64_t e = walk_parent(path, dir, name);
+    if (e < 0) return e;
+    if ((e = owned_ancestry(dir, owner)) < 0) return e;
+    if (type == Type::Device && dir->owner_cookie != owner) return kErrAccess;
+    if (child(dir, name, uint32_t(str::length(name)))) return kErrExists;
+    if (g_next_owned_generation > 0xffffffffull) return kErrLimit;
+    Node* n = new_node(name, uint32_t(str::length(name)), type);
+    if (!n) return kErrNoMemory;
+    n->owner_cookie = owner;
+    n->owner_generation = uint32_t(g_next_owned_generation++);
+    n->owned_subtree = 1;
+    n->ops = ops;
+    n->context = context;
+    attach(dir, n);
+    for (Node* a = dir; a; a = a->parent) ++a->owned_subtree;
+    generation = n->owner_generation;
+    return 0;
+}
+
+// Exact canonical path, cookie and generation checked in a single namespace
+// transaction. The caller already holds g_lock.
+int64_t lookup_owned(const char* path, const void* owner, uint32_t generation, Node*& n) {
+    if (!owner || !generation) return kErrBadArgument;
+    if (int64_t e = canonical_owned_path(path)) return e;
+    int64_t e = walk(path, n);
+    if (e < 0) return e;
+    if (n->owner_cookie != owner) return kErrAccess;
+    if (n->owner_generation != generation) return kErrNotFound;
+    return owned_ancestry(n, owner);
+}
+
+} // namespace
+
+int64_t mkdir_owned(const char* path, const void* owner, uint32_t& generation) {
+    return create_owned(path, Type::Directory, nullptr, nullptr, owner, generation);
+}
+
+int64_t create_owned_device(const char* path, const DeviceOps* ops, void* context,
+                            const void* owner, uint32_t& generation) {
+    return create_owned(path, Type::Device, ops, context, owner, generation);
+}
+
+int64_t check_owned(const char* path, const void* owner, uint32_t generation) {
+    Locked guard;
+    Node* n;
+    return lookup_owned(path, owner, generation, n);
+}
+
+int64_t remove_owned(const char* path, const void* owner, uint32_t generation) {
+    Locked guard;
+    Node* n;
+    int64_t e = lookup_owned(path, owner, generation, n);
+    if (e < 0) return e;
+    if (!n->parent || n == g_root || n->mount_root) return kErrBusy;
+    if (n->type == Type::Directory && n->children) return kErrNotEmpty;
+    if (n->owned_subtree != 1) return kErrIo;
+    // A stale or unexpected invariant error must not partially adjust the
+    // ancestor counts. Validate the whole chain before unlinking.
+    for (Node* a = n; a; a = a->parent)
+        if (!a->owned_subtree) return kErrIo;
+    for (Node* a = n; a; a = a->parent) --a->owned_subtree;
+    detach(n);
+    release(n); // drop tree ref only: open/duplicated/mapped refs still own the node and context
+    return 0;
+}
+
+namespace {
+
+// Integration-boot fixture. This is a real VFS device with an immutable
+// test byte, not a fabricated hardware/capability endpoint.
+struct OwnedFixture {
+    uint32_t refs, closes, releases;
+    uint8_t value;
+};
+
+void fixture_put(OwnedFixture* f) {
+    if (f && __atomic_sub_fetch(&f->refs, 1u, __ATOMIC_ACQ_REL) == 0) heap::free(f);
+}
+int64_t fixture_read(void* context, uint64_t, void* out, uint64_t n) {
+    if (!n) return 0;
+    *static_cast<uint8_t*>(out) = static_cast<OwnedFixture*>(context)->value;
+    return 1;
+}
+void fixture_close(void* context, uint32_t) {
+    auto* f = static_cast<OwnedFixture*>(context);
+    __atomic_add_fetch(&f->closes, 1u, __ATOMIC_RELEASE);
+}
+void fixture_release(void* context) {
+    auto* f = static_cast<OwnedFixture*>(context);
+    __atomic_add_fetch(&f->releases, 1u, __ATOMIC_RELEASE);
+    fixture_put(f); // the node's reference
+}
+const DeviceOps kOwnedFixtureOps{
+    fixture_read, nullptr, nullptr, fixture_close, fixture_release,
+    nullptr, nullptr, nullptr, nullptr
+};
+
+bool fixture_create(const char* path, const void* owner, uint8_t value,
+                    OwnedFixture*& f, uint32_t& generation) {
+    f = static_cast<OwnedFixture*>(heap::alloc_zeroed(sizeof(OwnedFixture)));
+    if (!f) return false;
+    f->refs = 2; // test and proposed node refs
+    f->value = value;
+    if (create_owned_device(path, &kOwnedFixtureOps, f, owner, generation) == 0) return true;
+    fixture_put(f); // node was never published, caller still owns one ref
+    return false;
+}
+bool fixture_byte(File* f, uint8_t expected) {
+    uint8_t byte = 0;
+    return read(f, &byte, sizeof(byte)) == 1 && byte == expected;
+}
+
+} // namespace
+
+bool owned_namespace_check() {
+    // Only the integration boot calls this, before userspace. Never adopt
+    // a pre-existing name or overwrite another fixture/user file.
+    constexpr const char* base = "/proc/.neko-vfs-owned-check";
+    constexpr const char* root = "/proc/.neko-vfs-owned-check/root";
+    constexpr const char* probe = "/proc/.neko-vfs-owned-check/root/probe";
+    constexpr const char* alias_path = "/proc/.neko-vfs-owned-check//root/probe";
+    constexpr const char* wrong = "/proc/.neko-vfs-owned-check/root/other-owner";
+    constexpr const char* plain = "/proc/.neko-vfs-owned-check/plain";
+    constexpr const char* renamed = "/proc/.neko-vfs-owned-check/renamed";
+    constexpr const char* denied = "/proc/.neko-vfs-owned-check/root/denied";
+    constexpr const char* moved = "/proc/.neko-vfs-owned-check-moved";
+    static uint8_t cookie, other_cookie;
+
+    Stat st{};
+    if (stat(moved, st) != kErrNotFound || mkdir(base) != 0) return false;
+    uint32_t root_id = 0, old_id = 0, new_id = 0, wrong_id = 0;
+    OwnedFixture *old_state = nullptr, *new_state = nullptr;
+    File *f = nullptr, *alias = nullptr, *fresh = nullptr, *regular = nullptr;
+    bool base_moved = false, plain_exists = false, renamed_exists = false;
+    bool ok = [&]() {
+        if (mkdir_owned(root, &cookie, root_id) != 0 || !root_id) return false;
+        if (check_owned(root, &other_cookie, root_id) != kErrAccess ||
+            check_owned(root, &cookie, root_id + 1) != kErrNotFound ||
+            mkdir_owned(wrong, &other_cookie, wrong_id) != kErrAccess ||
+            mkdir(denied) != kErrAccess || remove(root) != kErrAccess ||
+            remove(base) != kErrBusy)
+            return false;
+        int64_t e = rename(base, moved);
+        if (e == 0) base_moved = true;
+        if (e != kErrBusy) return false;
+
+        // An unowned sibling below the pinned ancestor is still ordinary
+        // ramfs; create/write/rename/remove must keep working.
+        if (open(plain, kWrite | kCreate | kExclusive, regular) != 0) return false;
+        plain_exists = true;
+        const uint8_t byte = 7;
+        if (write(regular, &byte, sizeof(byte)) != 1) return false;
+        close(regular);
+        regular = nullptr;
+        if (rename(plain, renamed) != 0) return false;
+        plain_exists = false;
+        renamed_exists = true;
+        if (remove(renamed) != 0) return false;
+        renamed_exists = false;
+
+        if (!fixture_create(probe, &cookie, 0xa3, old_state, old_id)) return false;
+        if (check_owned(probe, &cookie, old_id) != 0 ||
+            check_owned(alias_path, &cookie, old_id) != kErrBadArgument ||
+            remove(alias_path) != kErrAccess ||
+            remove_owned(probe, &other_cookie, old_id) != kErrAccess ||
+            remove_owned(probe, &cookie, old_id + 1) != kErrNotFound ||
+            remove_owned(root, &cookie, root_id) != kErrNotEmpty)
+            return false;
+        if (open(probe, kRead, f) != 0 || !fixture_byte(f, 0xa3)) return false;
+        alias = dup(f);
+        close(f);
+        f = nullptr;
+        if (__atomic_load_n(&old_state->closes, __ATOMIC_ACQUIRE)) return false;
+        uint32_t stale = old_id;
+        if (remove_owned(probe, &cookie, old_id) != 0) return false;
+        old_id = 0;
+        if (stat(probe, st) != kErrNotFound ||
+            __atomic_load_n(&old_state->releases, __ATOMIC_ACQUIRE) || !fixture_byte(alias, 0xa3))
+            return false;
+
+        // Recreate the same name while the old open file holds its node.
+        // The old generation cannot unlink the replacement, and the old
+        // descriptor still reads the old distinct context.
+        if (!fixture_create(probe, &cookie, 0x5c, new_state, new_id) ||
+            new_id == stale ||
+            remove_owned(probe, &cookie, stale) != kErrNotFound ||
+            check_owned(probe, &cookie, new_id) != 0 ||
+            open(probe, kRead, fresh) != 0 ||
+            !fixture_byte(fresh, 0x5c) || !fixture_byte(alias, 0xa3))
+            return false;
+        close(fresh);
+        fresh = nullptr;
+        if (__atomic_load_n(&new_state->closes, __ATOMIC_ACQUIRE) != 1 ||
+            __atomic_load_n(&new_state->releases, __ATOMIC_ACQUIRE))
+            return false;
+        if (remove_owned(probe, &cookie, new_id) != 0) return false;
+        new_id = 0;
+        close(alias);
+        alias = nullptr;
+        return __atomic_load_n(&new_state->releases, __ATOMIC_ACQUIRE) == 1 &&
+               __atomic_load_n(&old_state->closes, __ATOMIC_ACQUIRE) == 1 &&
+               __atomic_load_n(&old_state->releases, __ATOMIC_ACQUIRE) == 1;
+    }();
+
+    // Always release our actual references and only remove owned fixture
+    // nodes by their exact generation. A failure never adopts/removes
+    // another actor's name. Contexts remain allocated if an unexpected
+    // node or file still retains them.
+    close(regular);
+    close(f);
+    close(alias);
+    close(fresh);
+    if (base_moved && rename(moved, base) != 0) {
+        fixture_put(old_state);
+        fixture_put(new_state);
+        return false; // invariant violation; no unsafe forced deletion
+    }
+    bool clean = true;
+    if (plain_exists) clean &= remove(plain) == 0;
+    if (renamed_exists) clean &= remove(renamed) == 0;
+    if (new_id) clean &= remove_owned(probe, &cookie, new_id) == 0;
+    if (old_id) clean &= remove_owned(probe, &cookie, old_id) == 0;
+    if (wrong_id) clean &= remove_owned(wrong, &other_cookie, wrong_id) == 0;
+    if (root_id) clean &= remove_owned(root, &cookie, root_id) == 0;
+    fixture_put(old_state);
+    fixture_put(new_state);
+    // After all owned descendants disappear, the ancestor pin must also
+    // disappear; ordinary rename and remove work again.
+    if (clean && rename(base, moved) == 0) clean = remove(moved) == 0;
+    else {
+        clean = false;
+        (void)remove(base);
+    }
+    return ok && clean;
 }
 
 namespace {
@@ -1357,6 +1662,7 @@ int64_t mount(const char* path, const FsOps* ops, void* fs, const char* source, 
     int64_t e = walk(path, n);
     if (e < 0) return e;
     if (n->type != Type::Directory) return kErrNotDirectory;
+    if ((e = protected_mutation(n)) < 0) return e;
     if (n == g_root || n->fs_ops || n->children) return kErrBusy;  // an empty ramfs directory only
     Mount* m = nullptr;
     for (Mount& slot : g_mounts)
@@ -1404,6 +1710,7 @@ int64_t unmount(const char* path) {
         for (Mount& slot : g_mounts)
             if (slot.root == n) m = &slot;
         if (!m) return kErrBadArgument;  // not a mount point
+        if (int64_t protected_error = protected_mutation(n)) return protected_error;
         if (busy_locked(n, true)) return kErrBusy;
     }
     m->ops->sync(m->fs);
@@ -1413,6 +1720,7 @@ int64_t unmount(const char* path) {
     {
         Locked guard;
         root = m->root;
+        if (int64_t protected_error = protected_mutation(root)) return protected_error;
         if (busy_locked(root, true)) return kErrBusy;  // opened while we synced
         ops = m->ops;
         fs = m->fs;
@@ -1484,6 +1792,7 @@ bool mount_info(uint32_t index, MountInfo& out) {
 
 Node* add_node(Node* dir, const char* name, Type type, uint64_t size, void* fs_data, bool hold) {
     Locked guard;
+    if (in_owned_ancestry(dir)) return nullptr;
     Node* n = new_node(name, uint32_t(str::length(name)), type);
     if (!n) return nullptr;
     n->size = size;
@@ -1496,12 +1805,17 @@ Node* add_node(Node* dir, const char* name, Type type, uint64_t size, void* fs_d
 void detach_node(Node* n) {
     Locked guard;
     if (!n->linked) return;
+    // FsOps nodes cannot be part of owned ramfs ancestry. Do not permit a
+    // mistaken kernel caller to bypass the protected namespace contract.
+    if (protected_mutation(n) < 0) panic("vfs: FsOps detach of protected ramfs node");
     detach(n);
     release(n);
 }
 
 void move_node(Node* n, Node* dir, const char* name) {
     Locked guard;
+    if (protected_mutation(n) < 0 || in_owned_ancestry(dir))
+        panic("vfs: FsOps move into or out of protected ramfs node");
     detach(n);
     str::copy(n->name, name, sizeof(n->name));
     attach(dir, n);

@@ -158,6 +158,26 @@ int64_t rename(const char* from, const char* to);  // also moves between directo
 inline int64_t rename(const uint8_t* from, const uint8_t* to) { return rename(reinterpret_cast<const char*>(from), reinterpret_cast<const char*>(to)); }
 int64_t create_device(const char* path, const DeviceOps* ops, void* context);
 int64_t create_per_open_device(const char* path, const PerOpenDeviceOps* ops, void* node_context);
+
+// Kernel-only protected ramfs namespace. An owner cookie is a private stable
+// kernel address; it is never a user capability or a permission on its own.
+// Owned paths must be absolute and canonical (no empty, "." or ".." parts).
+// mkdir_owned starts a root under unowned ramfs directories or extends its
+// own subtree; create_owned_device requires a same-owner parent. Returned
+// generation is an opaque non-recycled ID, distinct from public Stat::id.
+// Ordinary creation within an owned directory and ordinary mutation of
+// owned nodes or their protected ancestors are refused. Only the matching
+// cookie + generation + exact canonical path may check/unlink an owned node;
+// a directory must be empty. Open files keep their existing node/context
+// references after unlink; DeviceOps.release still runs at the last ref.
+int64_t mkdir_owned(const char* path, const void* owner, uint32_t& generation);
+int64_t create_owned_device(const char* path, const DeviceOps* ops, void* context,
+                            const void* owner, uint32_t& generation);
+int64_t check_owned(const char* path, const void* owner, uint32_t generation);
+int64_t remove_owned(const char* path, const void* owner, uint32_t generation);
+// Integration-boot regression only, before userspace publication: isolated
+// temporary ramfs fixture, fully removed on success. Not a user syscall.
+bool owned_namespace_check();
 // The caller must already hold a File reference. Match the exact registered
 // ops pointer, not a path or any user-provided context pointer.
 void* per_open_context(File* f, const PerOpenDeviceOps* ops);
