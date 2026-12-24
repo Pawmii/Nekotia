@@ -542,6 +542,13 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             if (arg) return proc::kErrBadArgument;
             if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
             return neko_nv_thread_init_failure_status() ? 1 : proc::kErrIo;
+        case 0xd04f: {
+            if (arg) return proc::kErrBadArgument;
+            // Standard ephemeral P384 with the actual native entropy
+            // policy: 1 denied and checked, 2 real pair; never SPDM-ready.
+            const int result = neko_nv_spdm_ecdh_check();
+            return (result == 1 || result == 2) ? result : proc::kErrIo;
+        }
         default: return proc::kErrNotSupported;
     }
 }
