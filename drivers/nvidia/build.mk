@@ -143,7 +143,7 @@ NV_NATIVE_AUDIT := $(abspath $(BUILD)/audit/native)
 NV_NATIVE_VENDOR := $(NV_NATIVE_AUDIT)/vendor-objects
 # Original adapter C objects prior to the release links' section GC. Keep
 # these separate from vendor source units and from actual retained exports.
-NV_RAW_ADAPTERS := $(addprefix $(NV_RM)/_out/neko/,bridge.o log_format.o log_sink.o port.o pages.o gsp.o rm_start.o log_boot.o registry_boot.o pci.o mmio.o adapter_state.o nvlink_os.o spdm_os.o mbedtls-aes.o mbedtls-block_cipher.o mbedtls-gcm.o mbedtls-md.o mbedtls-sha256.o mbedtls-sha512.o mbedtls-hkdf.o mbedtls-constant_time.o mbedtls-platform_util.o)
+NV_RAW_ADAPTERS := $(addprefix $(NV_RM)/_out/neko/,bridge.o osapi-native.o kernel-gsp-native.o nvlog-printf-native.o nvassert-early.o log_format.o log_sink.o port.o pages.o gsp.o rm_start.o log_boot.o registry_boot.o pci.o mmio.o adapter_state.o nvlink_os.o spdm_os.o mbedtls-aes.o mbedtls-block_cipher.o mbedtls-gcm.o mbedtls-md.o mbedtls-sha256.o mbedtls-sha512.o mbedtls-hkdf.o mbedtls-constant_time.o mbedtls-platform_util.o)
 .PHONY: audit-native-rm
 audit-native-rm: $(MOD)/nvidia.sys $(MOD)/nvidia.prelink $(NV_ROOT)/.ready
 	@mkdir -p $(NV_NATIVE_VENDOR)

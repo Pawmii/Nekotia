@@ -153,10 +153,64 @@ SOURCE_REPLACEMENTS = {
 }
 
 
+COMPILED_REPLACEMENTS = {
+    "osapi.o": ("osapi-native.o", "osapi.c", ("RmPerformVersionCheck",)),
+    "kernel_gsp.o": ("kernel-gsp-native.o", "kernel_gsp.c",
+                     ("_kgspFwContainerGetSection", "_kgspFwContainerVerifyVersion")),
+    "nvlog_printf.o": ("nvlog-printf-native.o", "nvlog_printf.c",
+                       ("neko_nv_vendor_dbg_printf", "neko_nv_vendor_dbg_vprintf")),
+}
+
+
+def source_identity(path, filename):
+    output = subprocess.run(["llvm-readelf", "-s", str(path)], check=True,
+                            stdout=subprocess.PIPE, text=True).stdout
+    return any(" FILE " in line and line.split()[-1] == filename for line in output.splitlines())
+
+
+def priority(name):
+    if "random_bytes" in name:
+        return "authenticated-entropy"
+    if any(x in name for x in ("queue_work", "nano_timer", "schedule_uvm", "wait_queue", "wait_interruptible")):
+        return "deferred-work-and-timers"
+    if any(x in name for x in ("_cap_", "administrator", "check_access", "_pid", "_euid", "file_private", "user_mapping", "file_va")) or name == "nvidia_caps_root":
+        return "authorization-and-process-file-lifetime"
+    if any(x in name for x in ("dma_", "iommu", "_pages", "sgt", "cache_", "_page", "_map_", "offline_page")):
+        return "memory-dma-and-cache-ownership"
+    if any(x in name for x in ("acpi_", "pci_", "screen", "chassis", "gpu_accessible", "gpu_os_info", "s0ix", "audio_dynamic")):
+        return "platform-device-provenance"
+    if any(x in name for x in ("os_cc_", "cgroup_", "vgpu", "vgx", "nvswitch", "grid_", "imex_", "fabric", "soc_", "tegra")):
+        return "optional-feature-provenance"
+    return "other-native-abi"
+
+
 def select_raw(vendor_units, raw, providers, source_dir):
-    raw_names = {p.name for p in raw}
+    raw_by_name = {p.name: p for p in raw}
+    raw_names = set(raw_by_name)
     selected, replacements = [], []
+    release_only = []
+    # Full native closure uses the ordinary upstream assertion implementation
+    # and actual journal.c. Early hook remapping applies to the shipping probe
+    # only, with a distinct hook name, no assertion suppression.
+    early = raw_by_name.get("nvassert-early.o")
+    if early is not None:
+        if (not source_identity(early, "nvassert.c") or
+                "neko_nv_early_rcdb_assert" not in nm(early, undefined=True)):
+            raise RuntimeError("unverified early assertion alternative")
+        release_only.append({"release_object": early.name, "full_native_vendor_unit": "nvassert.o",
+                             "reason": "full native audit uses actual vendor RCDB journal; shipping early hook is pre-OBJSYS only"})
     for p in vendor_units:
+        compiled = COMPILED_REPLACEMENTS.get(p.name)
+        if compiled and compiled[0] in raw_names:
+            alternative, filename, symbols = compiled
+            obj = raw_by_name[alternative]
+            defs = nm(obj)
+            if not source_identity(obj, filename) or not all(defs.get(name) == "T" for name in symbols):
+                raise RuntimeError(f"unverified selected native provider {alternative}")
+            replacements.append({"vendor_unit": p.name, "replacement_object": alternative,
+                                 "original_compiled_source": filename, "exact_exported_entry_names": list(symbols)})
+            continue
+
         replacement = SOURCE_REPLACEMENTS.get(p.name)
         if replacement:
             source, include, object_name = replacement
@@ -169,9 +223,9 @@ def select_raw(vendor_units, raw, providers, source_dir):
         selected.append(p)
     # Do not feed the separately prelinked C closures into the raw link;
     # vendor units + raw adapter C objects supply their actual constituents.
-    selected += list(raw) + [p for p in providers if p.name not in {"nvidia.rm.o", "nvidia.port.o"}]
+    selected += [p for p in raw if p.name != "nvassert-early.o"] + [p for p in providers if p.name not in {"nvidia.rm.o", "nvidia.port.o"}]
     unique, aliases = unique_exact_inputs(selected)
-    return unique, replacements, aliases
+    return unique, replacements, aliases, release_only
 
 
 def test():
@@ -246,12 +300,24 @@ def main():
         vendor_units = [Path(line) for line in a.vendor_manifest.read_text().splitlines() if line]
         if not vendor_units or any(not p.is_file() for p in vendor_units):
             raise RuntimeError("native upstream object manifest missing or incomplete")
-        raw_inputs, replacements, raw_aliases = select_raw(vendor_units, a.raw_provider, providers, a.source_dir)
+        raw_inputs, replacements, raw_aliases, release_only = select_raw(vendor_units, a.raw_provider, providers, a.source_dir)
         report["raw_combined_link"] = link_attempt(a.ld, a.out, raw_inputs, "raw-combined")
         report["raw_combined_link"]["vendor_unit_count"] = len(vendor_units)
         report["raw_combined_link"]["input_object_count"] = len(raw_inputs)
         report["raw_combined_link"]["explicit_source_unit_replacements"] = replacements
         report["raw_combined_link"]["coalesced_byte_identical_inputs"] = raw_aliases
+        report["raw_combined_link"]["release_only_alternatives"] = release_only
+        raw_link = report["raw_combined_link"]
+        if "unresolved" in raw_link:
+            unresolved = {x["symbol"] for x in raw_link["unresolved"]}
+            raw_link["resolved_by_kernel_exports"] = sorted(unresolved & kernel)
+            missing = sorted(unresolved - kernel)
+            raw_link["actual_missing_after_kernel_export_table"] = [
+                {"symbol": name, "class": classify(name), "milestone": priority(name)}
+                for name in missing]
+            raw_link["actual_missing_by_milestone"] = dict(sorted(Counter(priority(name) for name in missing).items()))
+            raw_link["actual_external_linux_thunks"] = sorted(
+                name for name in missing if name.startswith(("__x86_indirect_thunk_", "__x86_return_thunk")))
     (a.out / "native.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     (a.out / "startup-native.imports").write_text("".join(n+"\n" for n in sorted(imports)))
     (a.out / "startup-native.remaining").write_text("".join(x["symbol"]+"\n" for x in report["unimplemented_or_unretained"]))
@@ -266,9 +332,11 @@ def main():
     if "raw_combined_link" in report:
         print("raw link:", report["raw_combined_link"]["status"],
               len(report["raw_combined_link"]["explicit_source_unit_replacements"]),
-              "explicit source-unit replacements")
+              "explicit source-unit replacements",
+              len(report["raw_combined_link"].get("actual_missing_after_kernel_export_table", [])),
+              "missing in successful raw closure (zero if link blocked)")
     print("report:", a.out / "native.json")
-    if report["external_linux_thunks"]:
+    if report["external_linux_thunks"] or report.get("raw_combined_link", {}).get("actual_external_linux_thunks"):
         raise SystemExit("native codegen unexpectedly requires external Linux thunks")
 
 

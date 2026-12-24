@@ -1,10 +1,8 @@
 // The pinned coreInitializeRm calls NVLOG_INIT(NULL) then DBG_INIT(). Use
 // their real implementations, but check alloc failures before publication.
-#define nvDbg_Printf neko_nv_vendor_dbg_printf
-#define nvDbg_vPrintf neko_nv_vendor_dbg_vprintf
-#include "src/kernel/diagnostics/nvlog_printf.c"
-#undef nvDbg_Printf
-#undef nvDbg_vPrintf
+#include "core/core.h"
+#include "core/printf.h"
+#include "core/system.h"
 #include "nvlog/nvlog.h"
 #include "tls/tls.h"
 #include <nv.h>
@@ -12,6 +10,10 @@
 #include <os-interface.h>
 #include "bridge.h"
 #include "log.h"
+
+// Original pinned nvlog_printf.c is compiled once with only these two
+// entry names changed, so the native early wrapper can sanitize its inputs.
+extern void neko_nv_vendor_dbg_printf(const char *, int, const char *, int, const char *, ...);
 
 static NvBool log_started;
 static PORT_SPINLOCK *record_lock;
@@ -161,7 +163,7 @@ int neko_nv_log_stop(void)
     NVLOG_DESTROY();
     log_started = NV_FALSE;
     int ok = !record_count && !record_fault && !nvlogInitCount &&
-             !NvLogLogger.mainLock && !NvLogLogger.buffersLock && !NvLogLogger.flushCbsLock && !_nv_dbg_lock;
+             !NvLogLogger.mainLock && !NvLogLogger.buffersLock && !NvLogLogger.flushCbsLock;
     if (!ok)
         neko_nv_log("[nvidia] NvLog lifecycle or crash-record mismatch\n");
     portSyncMutexDestroy(check_lock);

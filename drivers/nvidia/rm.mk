@@ -5,7 +5,36 @@ $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/bridge.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/log_format.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/log_sink.c))
 
-$(OUTPUTDIR)/probe.o: $(OUTPUTDIR)/bridge.o $(OUTPUTDIR)/log_format.o $(OUTPUTDIR)/log_sink.o $(OUTPUTDIR)/gpu_mgr.o $(OUTPUTDIR)/os-hypervisor.o $(NEKO_NV)/rm.mk
+# Original upstream units with tightly scoped visibility/name adaptation.
+# Preserve actual static helper functions and globalize ONLY their fixed names
+# in generated output copies. Do not touch the pinned source or standard
+# vendor objects. No duplicate-definition flags or stripped checks.
+$(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,arch/nvalloc/unix/src/osapi.c,$(OUTPUTDIR)/osapi-keep.o))
+$(OUTPUTDIR)/osapi-keep.o: CFLAGS += -fkeep-static-functions
+$(OUTPUTDIR)/osapi-native.o: $(OUTPUTDIR)/osapi-keep.o $(NEKO_NV)/rm.mk
+	llvm-nm --defined-only $< | grep -Eq ' [tT] RmPerformVersionCheck$$'
+	llvm-objcopy --globalize-symbol=RmPerformVersionCheck $< $@
+	llvm-nm --defined-only $@ | grep -Eq ' T RmPerformVersionCheck$$'
+
+$(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,src/kernel/gpu/gsp/kernel_gsp.c,$(OUTPUTDIR)/kernel-gsp-keep.o))
+$(OUTPUTDIR)/kernel-gsp-keep.o: CFLAGS += -fkeep-static-functions
+$(OUTPUTDIR)/kernel-gsp-native.o: $(OUTPUTDIR)/kernel-gsp-keep.o $(NEKO_NV)/rm.mk
+	llvm-nm --defined-only $< | grep -Eq ' [tT] _kgspFwContainerGetSection$$'
+	llvm-nm --defined-only $< | grep -Eq ' [tT] _kgspFwContainerVerifyVersion$$'
+	llvm-objcopy --globalize-symbol=_kgspFwContainerGetSection --globalize-symbol=_kgspFwContainerVerifyVersion $< $@
+	llvm-nm --defined-only $@ | grep -Eq ' T _kgspFwContainerGetSection$$'
+	llvm-nm --defined-only $@ | grep -Eq ' T _kgspFwContainerVerifyVersion$$'
+
+$(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,src/kernel/diagnostics/nvlog_printf.c,$(OUTPUTDIR)/nvlog-printf-native.o))
+$(OUTPUTDIR)/nvlog-printf-native.o: CFLAGS += -DnvDbg_Printf=neko_nv_vendor_dbg_printf -DnvDbg_vPrintf=neko_nv_vendor_dbg_vprintf
+
+# Native release is deliberately pre-OBJSYS, so assertions use an attributed
+# early journal rather than executing upstream RCDB/GPU-probe paths. The full
+# raw audit retains ordinary nvassert.o and journal.o exactly once instead.
+$(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,src/libraries/utils/nvassert.c,$(OUTPUTDIR)/nvassert-early.o))
+$(OUTPUTDIR)/nvassert-early.o: CFLAGS += -DrcdbRmAssert=neko_nv_early_rcdb_assert -DrcdbRmAssertStatus=neko_nv_early_rcdb_assert_status
+
+$(OUTPUTDIR)/probe.o: $(OUTPUTDIR)/bridge.o $(OUTPUTDIR)/osapi-native.o $(OUTPUTDIR)/hal_mgr.o $(OUTPUTDIR)/log_format.o $(OUTPUTDIR)/log_sink.o $(OUTPUTDIR)/gpu_mgr.o $(OUTPUTDIR)/os-hypervisor.o $(NEKO_NV)/rm.mk
 	$(LD) -r --gc-sections -u nv_printf -u nv_vprintf -u nv_dev_printf -u nv_dev_vprintf -u os_snprintf -u os_vsnprintf -u os_log_error -u os_dbg_set_level -u neko_nv_match -u neko_nv_chip -u neko_nv_version_check \
 		-u nv_get_firmware -u nv_put_firmware -u neko_nv_verify_ga10x -u neko_nv_version -u neko_nv_boot_offset -o $@ $(filter %.o,$^)
 	llvm-objcopy --strip-unneeded $@
@@ -26,9 +55,9 @@ $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/nvlink_os.c))
 include $(NEKO_NV)/mbedtls.mk
 # coreInitializeRm -> sysConstruct -> threadStateGlobalAlloc. Retain only this
 # real prerequisite, not unresolved GPU/OBJSYS or full RM startup entry points.
-RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread_state.o tls.o map.o os_init.o system.o log_boot.o nvlog.o registry_boot.o registry.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o)
+RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread_state.o tls.o map.o os_init.o system.o log_boot.o nvlog-printf-native.o nvlog.o registry_boot.o registry.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o)
 PORT_OBJS := $(call BUILD_OBJECT_LIST,$(filter src/libraries/nvport/%.c,$(SRCS)))
-$(OUTPUTDIR)/neko-runtime.o: $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/gsp.o $(OUTPUTDIR)/nvassert.o $(OUTPUTDIR)/nvstatus.o $(OUTPUTDIR)/osapi.o $(OUTPUTDIR)/pci.o $(OUTPUTDIR)/mmio.o $(RM_THREAD_OBJS) $(PORT_OBJS) $(NEKO_SPDM_OBJS) $(NEKO_NV)/rm.mk
+$(OUTPUTDIR)/neko-runtime.o: $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/gsp.o $(OUTPUTDIR)/kernel-gsp-native.o $(OUTPUTDIR)/nvassert-early.o $(OUTPUTDIR)/nvstatus.o $(OUTPUTDIR)/osapi-native.o $(OUTPUTDIR)/pci.o $(OUTPUTDIR)/mmio.o $(RM_THREAD_OBJS) $(PORT_OBJS) $(NEKO_SPDM_OBJS) $(NEKO_NV)/rm.mk
 	$(LD) -r --gc-sections -u neko_nv_port_start -u neko_nv_port_stop -u neko_nv_port_check \
 		-u neko_nv_gsp_image_size -u nv_get_ctl_state -u neko_nv_pages_check -u nv_alloc_pages -u nv_free_pages \
 		-u nv_dma_map_alloc -u nv_dma_unmap_alloc -u nv_alloc_kernel_mapping -u nv_free_kernel_mapping \

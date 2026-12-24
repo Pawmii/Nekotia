@@ -26,8 +26,8 @@ static void early_assert(NvU32 status, NvU32 line, NvU64 ip)
     // The raw kernel return address is deliberately not exported from this ABI.
     (void)ip;
 }
-void rcdbRmAssert(NvU32 line, NvU64 ip) { early_assert(0, line, ip); }
-void rcdbRmAssertStatus(NvU32 status, NvU32 line, NvU64 ip)
+void neko_nv_early_rcdb_assert(NvU32 line, NvU64 ip) { early_assert(0, line, ip); }
+void neko_nv_early_rcdb_assert_status(NvU32 status, NvU32 line, NvU64 ip)
 {
     early_assert(status, line, ip);
 }

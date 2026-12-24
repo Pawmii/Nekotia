@@ -1,11 +1,28 @@
-// Compile with the upstream headers and flags. RmPerformVersionCheck is private to
-// osapi.c. Its public wrapper needs a live RM thread state, which we don't have yet.
+// Compile original vendor units exactly once. The generated native osapi
+// output exposes only its existing private version checker; the public RM
+// wrapper needs full RM thread-state machinery, which isn't initialized yet.
 #include <nvUnixVersion.h>
 #define NV_FIRMWARE_FOR_NAME(name) "/lib/firmware/nvidia/" NV_VERSION_STRING "/" name ".bin"
-#include "arch/nvalloc/unix/src/osapi.c"
+#include <nv_ref.h>
+#include <nv.h>
+#include <nv_escape.h>
+#include <nv-ioctl.h>
+#include <os-interface.h>
+#include "gpu/gpu.h"
+#include "gpu_mgr/gpu_mgr.h"
+#include "g_hal.h"
 #include <nv-firmware-chip-family-select.h>
-#include "g_hal_archimpl.h"
+#include <nv-firmware.h>
 #include "bridge.h"
+
+extern NV_STATUS RmPerformVersionCheck(void *data, NvU32 size);
+
+// The vendor's actual table is defined in hal_mgr.c by g_hal_archimpl.h.
+// Its declared FLAT layout and dimension match the pinned generated code;
+// do not instantiate a second copy by including the defining header.
+extern const struct ChipID {
+    NvU32 arch, impl, hidrev;
+} chipID[HAL_IMPL_MAXIMUM];
 
 int neko_nv_match(uint8_t cls, uint8_t sub, uint16_t vendor, uint16_t device,
                   uint16_t sub_vendor, uint16_t sub_device)
