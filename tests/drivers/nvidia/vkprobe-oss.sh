@@ -57,7 +57,7 @@ make --no-print-directory -f tests/drivers/nvidia/vkprobe.mk SDK="$sdk" LIB="$li
 llvm-readelf --wide --program-headers --dynamic-table "$work/out/vkprobe" > "$work/vkprobe.readelf"
 llvm-nm --dynamic --undefined-only "$work/out/vkprobe" > "$work/vkprobe.imports"
 grep -E 'Requesting program interpreter|NEEDED' "$work/vkprobe.readelf"
-grep -E 'vkEnumeratePhysicalDevices|vkCreateDevice|vkCmdCopyImageToBuffer|vkWaitForFences' "$work/vkprobe.imports"
+grep -E 'vkEnumeratePhysicalDevices|vkCreateDevice|vkCmdCopyImageToBuffer|vkWaitForFences|vkCreateGraphicsPipelines|vkCreateShaderModule|vkCmdDraw' "$work/vkprobe.imports"
 echo "ELF built, NOT executed. Reproducible fixture directory: $work"
 if [[ $mode == --guest-overlay ]]; then
     # Only the four pinned OSS ELF objects, the locally-built probe, a test marker and license texts.

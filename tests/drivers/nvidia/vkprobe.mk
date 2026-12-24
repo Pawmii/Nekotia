@@ -7,6 +7,7 @@ SRC := tests/drivers/nvidia/vkprobe.c
 CROSS_CLANG ?= clang
 .PHONY: vkprobe
 vkprobe:
+	python3 tests/drivers/nvidia/vkprobe-shaders.py
 	@set -eu; for f in "$(SDK)/include/vulkan/vulkan.h" "$(SDK)/include/vulkan/vulkan_core.h" \
 	    "$(SDK)/include/stddef.h" "$(SDK)/include/stdio.h" "$(SDK)/crt/crt1.o" "$(SDK)/crt/crti.o" \
 	    "$(SDK)/crt/crtn.o" "$(LIB)/ld-linux-x86-64.so.2" "$(LIB)/libvulkan.so.1" "$(LIB)/libc.so.6"; do \
