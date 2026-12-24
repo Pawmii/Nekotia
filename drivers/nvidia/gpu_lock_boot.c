@@ -4,6 +4,9 @@
 #include "core/core.h"
 #include "core/locks.h"
 #include "gpu_lock_boot.h"
+#include "rm_locks_boot.h"
+#include "core/system.h"
+#include "registry_boot.h"
 #include "native_init_patch.h"
 #include "rm_start.h"
 #include "port.h"
@@ -32,7 +35,7 @@ static int arm_fault(NvU32 site)
 {
     if (__atomic_load_n(&fault_thread, __ATOMIC_ACQUIRE) ||
         !neko_nv_init_fixture_allowed() || !neko_nv_can_sleep() ||
-        !neko_nv_gpu_lock_native_idle())
+        neko_nv_rm_locks_native_owned() || !neko_nv_gpu_lock_native_idle())
         return 0;
     NvU64 thread = neko_nv_thread();
     if (!thread) return 0;
@@ -55,7 +58,7 @@ int neko_nv_gpu_lock_boot_clean(void)
     // The loader serializes this with all fixture and global lifecycle entry.
     return !fixture_unverified &&
            !__atomic_load_n(&fault_thread, __ATOMIC_ACQUIRE) &&
-           neko_nv_gpu_lock_native_idle();
+           !neko_nv_rm_locks_native_owned() && neko_nv_gpu_lock_native_idle();
 }
 
 #if !PORT_IS_FUNC_SUPPORTED(portMemExTrackingGetActiveStats) || \
@@ -94,7 +97,8 @@ static int same_total(const PORT_MEM_TRACK_ALLOCATOR_STATS *before)
 
 static int verify_cold(const PORT_MEM_TRACK_ALLOCATOR_STATS *baseline)
 {
-    return neko_nv_gpu_lock_native_idle() && same_allocations(baseline);
+    return !neko_nv_rm_locks_native_owned() &&
+           neko_nv_gpu_lock_native_idle() && same_allocations(baseline);
 }
 
 // Release NVPort tracks active counts even without a block-size header.
@@ -137,29 +141,61 @@ static int fail_stage(const char *stage)
     return 0;
 }
 
-// Retire only a verified unused actual owner. If ownership is uncertain,
-// leave it and fail rather than freeing an unknown partial state.
-static void retire_if_empty(void)
+static int wrapper_parent_ready(void)
 {
-    if (neko_nv_gpu_lock_native_empty_ready())
-        rmGpuLockInfoDestroy();
+    return !SYS_GET_INSTANCE() && neko_nv_init_fixture_allowed() &&
+           neko_nv_can_sleep() && neko_nv_port_base_check() &&
+           neko_nv_log_sink_check() && neko_nv_log_vendor_absent() &&
+           neko_nv_control_events_absent() && neko_nv_registry_boot_clean() &&
+           neko_nv_tls_native_idle() && neko_nv_thread_native_idle();
 }
 
-static int real_cycle(const PORT_MEM_TRACK_ALLOCATOR_STATS *baseline)
+// The digest-pinned native basic lock model's original legacy semaphore
+// and metering macros do not evaluate pSys. The actual compiled wrapper
+// has no SYS read (only real GPU-lock registry calls/receipt). Pass a
+// literal NULL only in this private, actual SYS-absent fixture.
+static NV_STATUS actual_init(NvBool via_wrapper)
+{
+    if (!via_wrapper) return rmGpuLockInfoInit();
+    if (!wrapper_parent_ready()) return NV_ERR_INVALID_STATE;
+    return rmLocksAlloc(NULL);
+}
+
+static void actual_destroy(NvBool via_wrapper)
+{
+    if (!via_wrapper) rmGpuLockInfoDestroy();
+    else if (wrapper_parent_ready()) rmLocksFree(NULL);
+}
+
+static int actual_empty_owner(NvBool via_wrapper)
+{
+    return neko_nv_gpu_lock_native_empty_ready() &&
+           (neko_nv_rm_locks_native_owned() != 0) == (via_wrapper != 0);
+}
+
+// Retire only a verified unused actual owner. A direct inner fixture
+// never adopts/destroys the outer wrapper's actual owner, or vice versa.
+static void retire_if_empty(NvBool via_wrapper)
+{
+    if (actual_empty_owner(via_wrapper))
+        actual_destroy(via_wrapper);
+}
+
+static int real_cycle(const PORT_MEM_TRACK_ALLOCATOR_STATS *baseline, NvBool via_wrapper)
 {
     PORT_MEM_TRACK_ALLOCATOR_STATS total_before;
     NvLength requested = portSyncSpinlockSize + portSyncSemaphoreSize;
     if (!verify_cold(baseline) || !total_snapshot(&total_before) ||
         !portSyncSpinlockSize || !portSyncSemaphoreSize || requested < portSyncSpinlockSize)
         return fail_stage("cold/cumulative baseline or native lock sizes");
-    NV_STATUS status = rmGpuLockInfoInit();
+    NV_STATUS status = actual_init(via_wrapper);
     if (status != NV_OK) {
         neko_nv_log("[nvidia] global GPU-lock fixture constructor status ");
         neko_nv_log_number(status);
         neko_nv_log("\n");
         return 0;
     }
-    if (!neko_nv_gpu_lock_native_empty_ready())
+    if (!actual_empty_owner(via_wrapper))
         return fail_stage("actual empty owner");
     PORT_MEM_TRACK_ALLOCATOR_STATS live, total_live;
     int measured = allocation_snapshot(&live) && total_snapshot(&total_live);
@@ -186,27 +222,28 @@ static int real_cycle(const PORT_MEM_TRACK_ALLOCATOR_STATS *baseline)
     if (ok) {
         // Duplicate construction must neither replace the existing actual
         // owner nor consume even a cumulative tracked allocation.
-        ok = rmGpuLockInfoInit() == NV_ERR_STATE_IN_USE &&
-             neko_nv_gpu_lock_native_empty_ready() && same_allocations(&live) &&
+        ok = actual_init(via_wrapper) == NV_ERR_STATE_IN_USE &&
+             actual_empty_owner(via_wrapper) && same_allocations(&live) &&
              same_total(&total_live);
         if (!ok) fail_stage("duplicate construction changed real owner/counters");
     }
-    retire_if_empty();
+    retire_if_empty(via_wrapper);
     if (!verify_cold(baseline)) return fail_stage("destructor did not restore active baseline");
     // An already retired singleton must tolerate redundant destruction
     // without freeing anything a second time.
-    rmGpuLockInfoDestroy();
-    if (!verify_cold(baseline)) return fail_stage("duplicate destruction changed active baseline");
+    actual_destroy(via_wrapper);
+    if (!verify_cold(baseline) || (ok && !same_total(&total_live)))
+        return fail_stage("duplicate destruction changed active/cumulative baseline");
     return ok;
 }
 
 static int failure_cycle(NvU32 site, NV_STATUS expected,
-                         const PORT_MEM_TRACK_ALLOCATOR_STATS *baseline)
+                         const PORT_MEM_TRACK_ALLOCATOR_STATS *baseline, NvBool via_wrapper)
 {
     PORT_MEM_TRACK_ALLOCATOR_STATS total_before, total_after;
     if (!verify_cold(baseline) || !total_snapshot(&total_before) || !arm_fault(site))
         return fail_stage("cold fault admission/baseline");
-    NV_STATUS status = rmGpuLockInfoInit();
+    NV_STATUS status = actual_init(via_wrapper);
     int hit = disarm_fault();
     int cold = verify_cold(baseline);
     int measured = total_snapshot(&total_after);
@@ -229,11 +266,11 @@ static int failure_cycle(NvU32 site, NV_STATUS expected,
         neko_nv_log("\n");
         // Only a well-formed unused actual owner may be retired on error;
         // the outer fixture checks the original allocator snapshot again.
-        retire_if_empty();
+        retire_if_empty(via_wrapper);
         return 0;
     }
-    rmGpuLockInfoDestroy();  // failed init has no owner; must remain cold
-    return verify_cold(baseline) && same_total(&total_after) && real_cycle(baseline);
+    actual_destroy(via_wrapper);  // failed init has no owner; must remain cold
+    return verify_cold(baseline) && same_total(&total_after) && real_cycle(baseline, via_wrapper);
 }
 
 int neko_nv_gpu_lock_boot_check(void)
@@ -247,9 +284,9 @@ int neko_nv_gpu_lock_boot_check(void)
     PORT_MEM_TRACK_ALLOCATOR_STATS baseline;
     if (!allocation_snapshot(&baseline)) return fail_stage("active allocation baseline");
     fixture_unverified = NV_TRUE;
-    int ok = real_cycle(&baseline) &&
-             failure_cycle(NEKO_NV_GPU_LOCK_SPIN, NV_ERR_INSUFFICIENT_RESOURCES, &baseline) &&
-             failure_cycle(NEKO_NV_GPU_LOCK_ALLOC_SEM, NV_ERR_NO_MEMORY, &baseline);
+    int ok = real_cycle(&baseline, NV_FALSE) &&
+             failure_cycle(NEKO_NV_GPU_LOCK_SPIN, NV_ERR_INSUFFICIENT_RESOURCES, &baseline, NV_FALSE) &&
+             failure_cycle(NEKO_NV_GPU_LOCK_ALLOC_SEM, NV_ERR_NO_MEMORY, &baseline, NV_FALSE);
     if (!verify_cold(&baseline) ||
         __atomic_load_n(&fault_thread, __ATOMIC_ACQUIRE))
         return fail_stage("final cold ownership/baseline");
@@ -258,5 +295,58 @@ int neko_nv_gpu_lock_boot_check(void)
         !neko_nv_tls_native_idle() || !neko_nv_thread_native_idle())
         return fail_stage("cycle result or final private prerequisites");
     neko_nv_log("[nvidia] actual pinned global GPU-lock registry allocation failures, rollback and restart passed (cases 2); no GPU locks acquired or OBJSYS\n");
+    return 1;
+}
+
+
+// The wrapper must not adopt an independent direct actual registry owner or
+// consume it through an unowned wrapper destructor.
+static int independent_inner_cycle(const PORT_MEM_TRACK_ALLOCATOR_STATS *baseline)
+{
+    PORT_MEM_TRACK_ALLOCATOR_STATS total_before, total_live, live;
+    NvLength requested = portSyncSpinlockSize + portSyncSemaphoreSize;
+    if (!verify_cold(baseline) || !total_snapshot(&total_before) ||
+        !portSyncSpinlockSize || !portSyncSemaphoreSize || requested < portSyncSpinlockSize)
+        return fail_stage("independent inner baseline");
+    if (actual_init(NV_FALSE) != NV_OK || !actual_empty_owner(NV_FALSE))
+        return fail_stage("independent actual registry constructor");
+    int ok = allocation_snapshot(&live) && total_snapshot(&total_live) &&
+             active_growth(baseline, &live) &&
+             total_growth(&total_before, &total_live, 2, requested);
+    if (ok) {
+        // Real wrapper must reject an inner actual owner WITHOUT adopting
+        // it. Only call unowned wrapper Free if the actual receipt is still
+        // unowned; a surprising adoption is quarantined, not blindly freed.
+        NV_STATUS status = actual_init(NV_TRUE);
+        if (!neko_nv_rm_locks_native_owned())
+            actual_destroy(NV_TRUE);
+        ok = status == NV_ERR_STATE_IN_USE && actual_empty_owner(NV_FALSE) &&
+             same_allocations(&live) && same_total(&total_live);
+        if (!ok) fail_stage("wrapper adopted or retired independent actual owner");
+    }
+    retire_if_empty(NV_FALSE);
+    if (!verify_cold(baseline)) return fail_stage("independent owner retirement baseline");
+    return ok;
+}
+
+int neko_nv_rm_locks_boot_check(void)
+{
+    if (!wrapper_parent_ready() || !neko_nv_early_assertions_clear() ||
+        !neko_nv_gpu_lock_boot_clean())
+        return fail_stage("initial native wrapper prerequisites");
+    PORT_MEM_TRACK_ALLOCATOR_STATS baseline;
+    if (!allocation_snapshot(&baseline))
+        return fail_stage("native wrapper allocation baseline");
+    fixture_unverified = NV_TRUE;
+    int ok = independent_inner_cycle(&baseline) && real_cycle(&baseline, NV_TRUE) &&
+             failure_cycle(NEKO_NV_GPU_LOCK_SPIN, NV_ERR_INSUFFICIENT_RESOURCES, &baseline, NV_TRUE) &&
+             failure_cycle(NEKO_NV_GPU_LOCK_ALLOC_SEM, NV_ERR_NO_MEMORY, &baseline, NV_TRUE);
+    if (!verify_cold(&baseline) || !wrapper_parent_ready() ||
+        __atomic_load_n(&fault_thread, __ATOMIC_ACQUIRE))
+        return fail_stage("final actual wrapper/inner/parent prerequisites");
+    fixture_unverified = NV_FALSE;
+    if (!ok || !neko_nv_early_assertions_clear())
+        return fail_stage("wrapper cycle result or early assertion");
+    neko_nv_log("[nvidia] actual pinned native RM locks wrapper receipt, duplicate/independent-owner refusal, rollback and cold restart passed; no GPU locks acquired or OBJSYS\n");
     return 1;
 }
