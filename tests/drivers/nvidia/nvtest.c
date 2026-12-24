@@ -472,6 +472,10 @@ int main(int argc, char **argv) {
     CHECK(capability_metadata_checks(fd,no_gpu)==0);
     CHECK(ioctl(fd,0xd03f,0UL)==1); // honest optional-service absence: no enterprise/FD/peer grants
     CHECK(ioctl(fd,0xd03f,1UL)==-1 && errno==EINVAL);
+    if (no_gpu) {
+        CHECK(ioctl(fd,0xd049,0UL)==1); // real private RAM-file/TASK_SIZE lifecycle fixture, not a GPU suspend
+        CHECK(ioctl(fd,0xd049,1UL)==-1 && errno==EINVAL);
+    }
     CHECK(ioctl(fd,0xd045,0UL)==1); // exact x86 whole-cache unavailable status, no fabricated coherency or cache operation
     CHECK(ioctl(fd,0xd045,1UL)==-1 && errno==EINVAL);
     CHECK(ioctl(fd,0xd041,0UL)==1); // private trace fixture + real aggregate, no fabricated GPU events
