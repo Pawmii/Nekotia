@@ -157,11 +157,11 @@ $(OUTPUTDIR)/port.o: $(NEKO_NV)/oplog_boot.h
 # Single actual system.c derivative, including the existing genuine g_pSys
 # symbol. Only the private typed empty cache lifecycle is signed-retained.
 NEKO_SYSTEM_EXPORT_SRC := $(OUTPUTDIR)/system-export-src
-$(NEKO_SYSTEM_EXPORT_SRC)/system.c $(NEKO_SYSTEM_EXPORT_SRC)/manifest.json &: $(NEKO_NV)/system_export_patch.py $(NEKO_NV)/sys_export_cache_boot.h src/kernel/core/system.c generated/g_system_nvoc.h generated/g_system_nvoc.c src/libraries/containers/multimap.c src/libraries/containers/map.c src/kernel/mem_mgr/mem_export.c
+$(NEKO_SYSTEM_EXPORT_SRC)/system.c $(NEKO_SYSTEM_EXPORT_SRC)/manifest.json &: $(NEKO_NV)/system_export_patch.py $(NEKO_NV)/sys_export_cache_boot.h src/kernel/core/system.c generated/g_system_nvoc.h generated/g_system_nvoc.c src/libraries/containers/multimap.c src/libraries/containers/map.c src/kernel/mem_mgr/mem_export.c generated/g_object_nvoc.c src/libraries/nvoc/src/runtime.c inc/kernel/diagnostics/tracer.h arch/nvalloc/unix/src/os.c arch/nvalloc/unix/include/nv.h ../../kernel-open/common/inc/nv.h
 	python3 -I $(NEKO_NV)/system_export_patch.py --source $(CURDIR) --out $(NEKO_SYSTEM_EXPORT_SRC)
 $(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_SYSTEM_EXPORT_SRC)/system.c,$(OUTPUTDIR)/system-export-native.o))
 $(OUTPUTDIR)/system-export-native.o: CFLAGS += -I$(NEKO_NV) -I$(CURDIR)/src/kernel/core
-$(OUTPUTDIR)/system-export-native.o: $(NEKO_SYSTEM_EXPORT_SRC)/manifest.json $(NEKO_NV)/sys_export_cache_boot.h $(NEKO_NV)/platform_os.h $(NEKO_NV)/port.h
+$(OUTPUTDIR)/system-export-native.o: $(NEKO_SYSTEM_EXPORT_SRC)/manifest.json $(NEKO_NV)/sys_export_cache_boot.h $(NEKO_NV)/platform_os.h $(NEKO_NV)/port.h $(NEKO_NV)/caps_os.h
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/sys_export_cache_boot.c))
 $(OUTPUTDIR)/sys_export_cache_boot.o: $(NEKO_NV)/sys_export_cache_boot.h $(NEKO_NV)/registry_boot.h $(NEKO_NV)/native_init_patch.h $(NEKO_NV)/rm_start.h $(NEKO_NV)/port.h $(NEKO_NV)/log.h $(NEKO_NV)/bridge.h
 $(OUTPUTDIR)/port.o: $(NEKO_NV)/sys_export_cache_boot.h

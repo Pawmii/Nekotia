@@ -589,6 +589,12 @@ SYSTEM_EXPORT_EVIDENCE = {
     "src/libraries/containers/multimap.c": "76a1b6b323b7c1a183d3860cb3930dadb688ce545f8700e55ce58047f72827e7",
     "src/libraries/containers/map.c": "40c3f3906053a4f13dd43bd9d03a079428d8c5346fabd7f399c9402dd9d2d77c",
     "src/kernel/mem_mgr/mem_export.c": "5e65d8a8d3965e5d2fe998ebbc9e1b9bc91d30b81a4d5a2c338d63fdf386b21c",
+    "generated/g_object_nvoc.c": "a2fda394bc0ca25a93c041b57492521c1d07dfb0adfd4a0198662866ce07ad9a",
+    "src/libraries/nvoc/src/runtime.c": "2ec8b55992388d74a8e11058f6d4aea8011f9905e21b9add850f3aa52c6109a1",
+    "inc/kernel/diagnostics/tracer.h": "1d931af25a26549a9a45dfe9cbd9320fcb48e44e7cd3e478bced76cc1dbd213d",
+    "arch/nvalloc/unix/src/os.c": "b773ec615228c5bc8188b14ec69036e47b55e83c60c6deaf23f5514eb77328c5",
+    "arch/nvalloc/unix/include/nv.h": "3af6bbd7e441bc4b7de6c3ae01651f6e5044aa96198c281d11c09062e61443d8",
+    "../../kernel-open/common/inc/nv.h": "d662d734a90790fbdf0a2ae2562ab06fb31427f6c3e8f3aca89ae74fcc42f75a",
 }
 SYSTEM_EXPORT_CALLER = "    status = osRmInitRm();\n    if (status != NV_OK)\n        goto failed;"
 
@@ -617,7 +623,9 @@ def system_export_provenance(manifest, source_dir, raw_by_name):
             row.get("original_sha256") != SYSTEM_EXPORT_SHA or row.get("generated_sha256") != hashlib.sha256(
                 generated.read_bytes()).hexdigest() or not row.get("changes") or
             row.get("preserved_os_registry_status_caller") is not True or
+            row.get("raw_early_child_failure_runtime_proved") is not False or
             generated.read_text().count(SYSTEM_EXPORT_CALLER) != 1 or
+            not {"neko_nv_caps_root_check", "nvidia_caps_root", "objGetChild_IMPL"} <= set(nm(obj, undefined=True)) or
             nm(obj).get("g_pSys") != "B" or
             not source_identity(helper, "sys_export_cache_boot.c") or
             not all(nm(helper).get(n) == "T" for n in ("neko_nv_sys_export_cache_boot_check",
@@ -1398,6 +1406,13 @@ def main():
             "raw_replacement_source": SYSTEM_EXPORT_SOURCE,
             "preserved_OS_registry_status_caller": True,
             "limitation": "actual private typed empty storage with RW lock rollback/retirement, existing genuine g_pSys; no OBJSYS, export entries, clients or permission, full system initialization not executed"})
+        report["native_foundations"].append({
+            "facility": "pinned-raw-only-early-system-child-failure-ownership",
+            "raw_replacement_source": SYSTEM_EXPORT_SOURCE,
+            "same_compiled_system_provider": "system-export-native.o",
+            "raw_early_child_failure_runtime_proved": False,
+            "runtime_proved": False,
+            "limitation": "source-bound early owned child/capability rollback only, same genuine system source and unchanged checked registry status caller; full root entry/late unwind and activation not executed or admitted in signed probe"})
     if any(p.name == "oplog-native.o" for p in a.raw_provider):
         oplog_roots = {"opEventLogConstruct", "opEventLogDestruct",
                        "neko_nv_oplog_native_idle", "neko_nv_oplog_native_empty",
