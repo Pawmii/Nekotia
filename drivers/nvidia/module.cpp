@@ -1,6 +1,7 @@
 // Native transport for the portable RM code. No hardware DMA, display takeover or register writes.
 #include "../module.hpp"
 #include <neko/firmware_boot.hpp>
+#include <neko/capability.hpp>
 #include "bridge.h"
 #include "port.h"
 #include "pages.h"
@@ -104,6 +105,37 @@ bool check_prerequisites() {
         return false;
     term::write("[nvidia] upstream NVLink empty init/unload passed (no fabric enabled)\n");
     return true;
+}
+
+int64_t capability_fixture(uint64_t arg) {
+    // Integration-only and harmless. The caller may supply an existing
+    // descriptor for a rejection check (fd+1), never an authority, identity,
+    // user pointer or capability for issuance. A temporary File reference
+    // is acquired under the actual current fd-table lock; no slot changes.
+    if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
+    vfs::File* untrusted = nullptr;
+    if (arg) {
+        const uint64_t fd = arg - 1;
+        auto* p = proc::current();
+        if (!p || fd >= proc::kMaxFiles) return proc::kErrBadFd;
+        {
+            sync::ScopedLock guard(p->lock);
+            untrusted = vfs::dup(p->files[fd]);
+        }
+        if (!untrusted) return proc::kErrBadFd;
+    }
+    vfs::File* metadata = nullptr;
+    // Verify the genuine registered metadata tree before opening an exact
+    // file for the negative type test. No metadata descriptor is a grant.
+    if (!neko_nv_caps_check() ||
+        vfs::open("/proc/driver/nvidia/capabilities/mig/config", vfs::kRead, metadata) < 0) {
+        vfs::close(untrusted);
+        return proc::kErrIo;
+    }
+    bool ok = capability::fixture_check(metadata, untrusted);
+    vfs::close(metadata);
+    vfs::close(untrusted); // only our extra reference, never the caller's fd
+    return ok ? 1 : proc::kErrIo;
 }
 
 void probe(Adapter& adapter, const pci::Device& d) {
@@ -319,6 +351,7 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
         case 0xd041:
             if (arg) return proc::kErrBadArgument;
             return neko_nv_trace_check() ? 1 : proc::kErrIo;
+        case 0xd044: return capability_fixture(arg);
         case 0xd045:
             if (arg) return proc::kErrBadArgument;
             return neko_nv_cache_check() ? 1 : proc::kErrIo;

@@ -18,6 +18,8 @@ KERNEL_LDFLAGS += -u _ZN4neko11cc_platform16classifier_checkEv -u _ZN4neko11cc_p
 KERNEL_LDFLAGS += -u _ZN4neko3vfs11check_ownedEPKcPKvj -u _ZN4neko3vfs11mkdir_ownedEPKcPKvRj -u _ZN4neko3vfs12remove_ownedEPKcPKvj -u _ZN4neko3vfs21owned_namespace_checkEv -u _ZN4neko3vfs21create_owned_metadataEPKcPKvmS4_Rj -u _ZN4neko3vfs23check_owned_metadata_fdEmPKv
 KERNEL_LDFLAGS += -u _ZN4neko12system_facts12low_power_s0Ev -u _ZN4neko12system_facts15parser_selftestEv -u _ZN4neko12system_facts16notebook_chassisEv -u _ZN4neko12system_facts23acpi_inventory_completeEv -u _ZN4neko3pci18inventory_completeEv
 KERNEL_LDFLAGS += -u _ZN4neko14acpi_namespace6reportEv
+# Native harmless File/ref fixture only; no vendor cap fd or issuer exports.
+KERNEL_LDFLAGS += -u _ZN4neko10capability13fixture_checkEPNS_3vfs4FileES3_
 ifneq ($(NVIDIA_FW_DIR),)
 NV_FIRMWARE := $(addprefix $(NVIDIA_FW_DIR)/,gsp_ga10x.bin ucodes_ga10x.bin)
 TEST_MEMORY := 512M
@@ -168,7 +170,7 @@ $(MOD)/nvidia.acpi_namespace_os.o: drivers/nvidia/acpi_namespace_os.cpp drivers/
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
-$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/cache_os.h drivers/nvidia/trace_os.h drivers/nvidia/optional_platform_os.h drivers/nvidia/acpi_namespace_os.h drivers/nvidia/memory_stats_os.h drivers/nvidia/rng_os.h drivers/nvidia/sys_platform.h drivers/nvidia/caps_os.h drivers/nvidia/cc_platform.h drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/rm_start_hal.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h drivers/nvidia/spdm_os.h drivers/nvidia/dma_topology.h drivers/nvidia/process_os.h drivers/nvidia/screen_os.h drivers/nvidia/platform_os.h
+$(MOD)/nvidia.o: drivers/nvidia/module.cpp runtime/include/neko/capability.hpp drivers/nvidia/cache_os.h drivers/nvidia/trace_os.h drivers/nvidia/optional_platform_os.h drivers/nvidia/acpi_namespace_os.h drivers/nvidia/memory_stats_os.h drivers/nvidia/rng_os.h drivers/nvidia/sys_platform.h drivers/nvidia/caps_os.h drivers/nvidia/cc_platform.h drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/rm_start_hal.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h drivers/nvidia/spdm_os.h drivers/nvidia/dma_topology.h drivers/nvidia/process_os.h drivers/nvidia/screen_os.h drivers/nvidia/platform_os.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 

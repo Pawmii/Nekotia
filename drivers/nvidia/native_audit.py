@@ -457,6 +457,12 @@ def main():
         "vendor_contract": "kernel-open/nvidia/os-interface.c non-AARCH64 status branch returns NV_ERR_NOT_SUPPORTED",
         "availability": "exact unsupported status, no whole-cache execution; no I/O coherence or DMA grant claimed",
         "limitation": "nv_dma_cache_invalidate is a distinct void ABI and remains unresolved until real mapping, cache and domain ownership; not a successful no-op or a replacement with WC SFENCE"})
+    cap_hooks = ("os_nv_cap_validate_and_dup_fd", "os_nv_cap_close_fd", "nv_acquire_fabric_mgmt_cap")
+    report["native_foundations"] = [{
+        "facility": "kernel-typed-capability-file-reference",
+        "kernel_fixture_exported": "_ZN4neko10capability13fixture_checkEPNS_3vfs4FileES3_" in kernel,
+        "vendor_capability_hooks_retained": {name: name in prelink and name in final for name in cap_hooks},
+        "limitation": "private native authority/object identity and revocable typed VFS File references only; no GPU/Fabric issuance, UID policy, process fd slot lease/owner generation or exact vendor FD dup/close semantics; metadata grants no rights"}]
     report.update(schema_version=1, roots=list(ROOTS),
                   vendor_artifact=a.vendor.name, module_provider_artifacts=[p.name for p in providers],
                   raw_pre_gc_provider_artifacts=[p.name for p in a.raw_provider],
