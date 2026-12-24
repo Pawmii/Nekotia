@@ -243,6 +243,22 @@ $(BUILD)/linux/%: tests/linux/%.c $(wildcard $(NEKO_CC))
 
 INITRD_FILES := $(shell find initrd -type f 2>/dev/null)
 
+# Optional, private image only. The default/NVIDIA initrds do not acquire Linux NVIDIA libraries.
+.PHONY: nvidia-userspace
+nvidia-userspace:
+	@test -d build/nvidia-userspace-input/root && test -f build/nvidia-userspace-trust.json || { echo "Provide authorized files in build/nvidia-userspace-input/root and independent build/nvidia-userspace-trust.json (docs/NVIDIA.md)"; exit 1; }
+	$(MAKE) NVIDIA=1 BUILD=build/nvidia-userspace NV_PRIVATE_STACK=1 build/nvidia-userspace/drivers/nvidia.sys iso
+
+ifeq ($(NV_PRIVATE_STACK),1)
+ifneq ($(NVIDIA):$(BUILD),1:build/nvidia-userspace)
+$(error NV_PRIVATE_STACK requires the isolated nvidia-userspace build)
+endif
+.PHONY: nvidia-private-overlay
+nvidia-private-overlay:
+	python3 -I scripts/nvidia-userspace.py
+$(BUILD)/initrd.tar: nvidia-private-overlay
+endif
+
 initrd: $(BUILD)/initrd.tar
 
 $(BUILD)/initrd.tar: $(DRIVER_FILES) $(DRIVER_LICENSES) $(NV_FIRMWARE) $(USER_BINS) $(LINUX_BINS) $(LINUX_LIBS) $(PORT_BINS) $(PORT_CERTS) $(INITRD_FILES) $(FONT)
@@ -261,6 +277,7 @@ $(BUILD)/initrd.tar: $(DRIVER_FILES) $(DRIVER_LICENSES) $(NV_FIRMWARE) $(USER_BI
 	$(if $(PORT_CERTS),mkdir -p $(BUILD)/initrd_root/etc/ssl && cp $(PORT_CERTS) $(BUILD)/initrd_root/etc/ssl/cert.pem)
 	$(if $(PORT_NETSURF_RES),mkdir -p $(BUILD)/initrd_root/usr/share && cp -r $(PORT_NETSURF_RES) $(BUILD)/initrd_root/usr/share/netsurf)
 	tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf $@ -C $(BUILD)/initrd_root .
+	$(if $(filter 1,$(NV_PRIVATE_STACK)),tar --concatenate --file=$@ build/nvidia-userspace-overlay.tar)
 	@echo "initrd: $@ ($$(du -h $@ | cut -f1), $$(tar -tf $@ | wc -l) entries)"
 
 $(BUILD)/limine.conf: boot/limine.conf

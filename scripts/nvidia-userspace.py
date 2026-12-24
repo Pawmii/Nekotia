@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Offline validator for one narrow x86-64 glibc/NVIDIA layout. Never runs its inputs."""
+import argparse
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+PROJECT = Path(__file__).resolve().parents[1]
+RELEASE = "620.73.04"
+STAGE = Path("build/nvidia-userspace-input/root")
+TRUST = Path("build/nvidia-userspace-trust.json")
+OVERLAY = "nvidia-userspace-overlay.tar"
+PROBE = "/bin/vkprobe"
+INTERP = "/lib64/ld-linux-x86-64.so.2"
+LOADER = "/lib64/libvulkan.so.1"
+LIBC = "/lib64/libc.so.6"
+ICD = "/usr/share/vulkan/icd.d/nvidia_icd.json"
+NAMES = {"libEGL_nvidia.so.0", "libGLX_nvidia.so.0"}
+LIBNAME = re.compile(r"^[A-Za-z0-9_+.-]+\.so(?:\.[A-Za-z0-9_+.-]+)*$")
+MAX_BLOB = 512 * 1024 * 1024
+
+def require(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+def unique(items):
+    out = {}
+    for k, v in items:
+        require(k not in out, f"duplicate JSON key: {k}")
+        out[k] = v
+    return out
+
+def json_object(data):
+    doc = json.loads(data, object_pairs_hook=unique)
+    require(isinstance(doc, dict), "expected a JSON object")
+    return doc
+
+def inventory(raw):
+    manifest = json_object(raw)
+    require(set(manifest) == {"driver_version", "sha256"} and manifest["driver_version"] == RELEASE,
+            f"trusted manifest must pin driver_version {RELEASE} and sha256")
+    files = manifest["sha256"]
+    require(isinstance(files, dict) and 5 <= len(files) <= 128, "expected 5..128 manifest entries")
+    for name, pin in files.items():
+        require(isinstance(name, str) and (name in (PROBE, ICD) or
+                name.startswith("/lib64/") and LIBNAME.fullmatch(name[7:]) and len(name[7:]) <= 63),
+                f"path outside the staging profile: {name!r}")
+        require(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin), f"invalid SHA-256: {name}")
+    for path in (PROBE, INTERP, LOADER, LIBC, ICD):
+        require(path in files, f"missing required path: {path}")
+    return files
+
+def open_dir(parent, name):
+    return os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=parent)
+
+@contextlib.contextmanager
+def walk_fd(base, components):
+    fd = os.dup(base)
+    try:
+        for part in components:
+            require(part not in ("", ".", ".."), "unsafe path component")
+            new = open_dir(fd, part)
+            os.close(fd)
+            fd = new
+        yield fd
+    finally:
+        os.close(fd)
+
+def read_regular(root, name, limit):
+    parts = name.split("/")
+    with walk_fd(root, parts[:-1]) as fd:
+        f = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(f, "rb") as stream:
+            st = os.fstat(f)
+            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= limit,
+                    f"expected a single-link regular file within size limit: {name}")
+            data = stream.read(st.st_size + 1)
+            require(len(data) == st.st_size and len(data) <= limit, f"file changed during read: {name}")
+            return data
+
+def tree(fd, prefix="", depth=0):
+    require(depth <= 6, "unexpected directory depth")
+    for name in os.listdir(fd):
+        path = prefix + "/" + name
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if stat.S_ISDIR(st.st_mode):
+            with walk_fd(fd, [name]) as sub:
+                yield from tree(sub, path, depth+1)
+        else:
+            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, f"link or special file: {path}")
+            yield path
+
+def readelf(data, flags):
+    # llvm-readelf on stdin reads EXACTLY the bytes pinned and written to the private tar.
+    r = subprocess.run(["llvm-readelf", "--wide", *flags, "-"], input=data,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    require(r.returncode == 0 and not r.stderr, "invalid ELF: " + r.stderr.decode(errors="replace")[:300])
+    return r.stdout.decode("ascii", errors="replace")
+
+def inspect_elf(data, name, exports=False):
+    require(len(data) >= 64 and data[:7] == b"\x7fELF\x02\x01\x01", f"{name}: not little-endian ELF64")
+    kind, machine = struct.unpack_from("<HH", data, 16)
+    require(machine == 62 and kind in (2, 3), f"{name}: not x86-64 ET_EXEC/ET_DYN")
+    table = readelf(data, ["--program-headers", "--dynamic-table"])
+    require(re.search(r"^\s*LOAD\s", table, re.M) and re.search(r"^\s*DYNAMIC\s", table, re.M),
+            f"{name}: missing loadable/dynamic segment")
+    require(not re.search(r"\((RPATH|RUNPATH|FILTER|AUXILIARY|AUDIT|DEPAUDIT)\)", table),
+            f"{name}: alternative search/dependency paths are outside this layout")
+    interp = re.findall(r"Requesting program interpreter: ([^\]]+)\]", table)
+    deps = re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", table)
+    soname = re.findall(r"\(SONAME\)\s+Library soname: \[([^\]]+)\]", table)
+    require(len(interp) <= 1 and len(soname) <= 1 and all(LIBNAME.fullmatch(d) for d in deps),
+            f"{name}: ambiguous interpreter/SONAME or unsafe DT_NEEDED")
+    syms = set()
+    if exports:
+        for line in readelf(data, ["--dyn-syms"]).splitlines():
+            cols = line.split()
+            if len(cols) >= 8 and cols[3] == "FUNC" and cols[4] in ("GLOBAL", "WEAK") and (
+                    cols[5] in ("DEFAULT", "PROTECTED") and cols[6] != "UND"):
+                syms.add(cols[7].partition("@")[0])
+    return kind, interp, soname, deps, syms
+
+def closure(records):
+    for path, (_, _, _, deps, _) in records.items():
+        for needed in deps:
+            require("/lib64/" + needed in records, f"{path}: missing DT_NEEDED {needed}")
+
+def icd_target(raw):
+    doc = json_object(raw)
+    icd = doc.get("ICD")
+    require(doc.get("file_format_version") == "1.0.0" and isinstance(icd, dict), "unsupported ICD manifest")
+    require(isinstance(icd.get("api_version"), str) and re.fullmatch(r"1\.[0-9]+\.[0-9]+", icd["api_version"]),
+            "invalid Vulkan ICD api_version")
+    path = icd.get("library_path")
+    require(isinstance(path, str) and path in (NAMES | {"/lib64/" + x for x in NAMES}), "unexpected ICD library_path")
+    return "/lib64/" + path.split("/")[-1]
+
+def add_file(tar, path, data):
+    info = tarfile.TarInfo("." + path)
+    info.size = len(data)
+    info.mode = 0o444 if path == ICD else 0o555
+    tar.addfile(info, io.BytesIO(data))
+
+def pack(raw_manifest, root, out):
+    pins = inventory(raw_manifest)
+    require(set(tree(root)) == set(pins), "staged files differ from the trusted SHA-256 inventory")
+    records, target = {}, None
+    with tarfile.open(fileobj=out, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for path, pin in sorted(pins.items()):
+            data = read_regular(root, path[1:], 65536 if path == ICD else MAX_BLOB)
+            require(hashlib.sha256(data).hexdigest() == pin, f"SHA-256 mismatch: {path}")
+            if path == ICD:
+                target = icd_target(data)
+            else:
+                elf = inspect_elf(data, path, path in (LOADER, LIBC) or path.split("/")[-1] in NAMES)
+                records[path] = elf
+                kind, interp, soname, deps, _ = elf
+                if path == PROBE:
+                    require(interp == [INTERP] and "libvulkan.so.1" in deps, "vkprobe requires glibc interpreter and Vulkan loader")
+                else:
+                    require(kind == 3 and (not interp or interp == [INTERP]) and soname == [path[7:]],
+                            f"{path}: wrong ELF type, interpreter or SONAME (stage by SONAME)")
+            add_file(tar, path, data)
+        closure(records)
+        require(target in records and "vk_icdGetInstanceProcAddr" in records[target][4], "missing NVIDIA ICD or its loader entry point")
+        require({"vkGetInstanceProcAddr", "vkEnumeratePhysicalDevices"} <= records[LOADER][4], "missing Vulkan loader exports")
+        require({"gnu_get_libc_version", "__libc_start_main"} <= records[LIBC][4], "missing glibc exports")
+        versions = {}
+        for name in records:
+            if name.startswith("/lib64/libnvidia-") or "_nvidia.so." in name:
+                match = re.search(r"\.so\.(\d{3}\.\d+\.\d+)$", name)
+                if match:
+                    versions[name] = match[1]
+                    require(match[1] == RELEASE, f"{name}: conflicting NVIDIA release")
+        # A stray unrelated .so with the right release in its filename isn't enough.
+        todo = [target]
+        linked = set()
+        while todo:
+            path = todo.pop()
+            if path not in linked:
+                linked.add(path)
+                todo.extend("/lib64/" + n for n in records[path][3])
+        require(linked.intersection(versions), "no release-specific NVIDIA SONAME in the ICD's DT_NEEDED closure")
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="validate supplied files without publishing an overlay")
+    args = parser.parse_args()
+    anchor = os.open(PROJECT, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        with walk_fd(anchor, STAGE.parts) as root, walk_fd(anchor, ["build"]) as outdir:
+            manifest = read_regular(anchor, TRUST.as_posix(), 65536)
+            # Temporary and final file are private, in the same already-open project build directory.
+            tmpdir = f"/proc/self/fd/{outdir}"
+            with tempfile.NamedTemporaryFile(dir=tmpdir) as tmp:
+                pack(manifest, root, tmp)
+                tmp.flush()
+                if not args.check:
+                    # Atomically replace by hardlink+rename; never follow a pre-existing output symlink.
+                    link = Path(tmp.name).name + ".publish"
+                    os.link(tmp.name, link, dst_dir_fd=outdir)
+                    try:
+                        os.replace(link, OVERLAY, src_dir_fd=outdir, dst_dir_fd=outdir)
+                    finally:
+                        try: os.unlink(link, dir_fd=outdir)
+                        except FileNotFoundError: pass
+        print("verified user-pinned x86-64 Vulkan staging; not a GPU execution test")
+    finally:
+        os.close(anchor)
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as e:
+        sys.exit(f"nvidia-userspace: {e}; provide {STAGE} and independently trusted {TRUST}")
