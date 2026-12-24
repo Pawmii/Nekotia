@@ -66,10 +66,11 @@ $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/sys_platform.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/rng_os.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/memory_stats_os.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/acpi_namespace_os.c))
+$(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/optional_platform_os.c))
 include $(NEKO_NV)/mbedtls.mk
 # coreInitializeRm -> sysConstruct -> threadStateGlobalAlloc. Retain only this
 # real prerequisite, not unresolved GPU/OBJSYS or full RM startup entry points.
-RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread_state.o tls.o map.o os_init.o system.o log_boot.o nvlog-printf-native.o nvlog.o registry_boot.o registry.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o process_os.o rm_start_hal.o runtime.o g_object_nvoc.o g_hal_mgr_nvoc.o g_hal_nvoc.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o)
+RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread_state.o tls.o map.o os_init.o system.o log_boot.o nvlog-printf-native.o nvlog.o registry_boot.o registry.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o process_os.o rm_start_hal.o runtime.o g_object_nvoc.o g_hal_mgr_nvoc.o g_hal_nvoc.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o optional_platform_os.o)
 PORT_OBJS := $(call BUILD_OBJECT_LIST,$(filter src/libraries/nvport/%.c,$(SRCS)))
 $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/gsp.o $(OUTPUTDIR)/kernel-gsp-native.o $(OUTPUTDIR)/nvassert-early.o $(OUTPUTDIR)/nvstatus.o $(OUTPUTDIR)/osapi-native.o $(OUTPUTDIR)/pci.o $(OUTPUTDIR)/mmio.o $(RM_THREAD_OBJS) $(PORT_OBJS) $(NEKO_SPDM_OBJS) $(NEKO_NV)/rm.mk
 	$(LD) -r --gc-sections $(NV_PROBE_ROOTS) -u neko_nv_port_start -u neko_nv_port_stop -u neko_nv_port_check \
@@ -102,6 +103,9 @@ $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)
 		-u neko_nv_sys_platform_check -u os_is_nvswitch_present -u nv_platform_supports_s0ix -u nv_is_chassis_notebook \
 		-u nv_acpi_is_battery_present -u nv_acpi_ddc_method -u nv_acpi_dod_method -u nv_acpi_dsm_method -u nv_acpi_mux_method -u nv_acpi_rom_method \
 		-u neko_nv_acpi_namespace_check -u neko_nv_acpi_static_config_ready -u neko_nv_acpi_static_config_check -u osInitSystemStaticConfig \
+		-u neko_nv_optional_platform_check -u os_cgroup_implementation -u os_cgroup_for_pid -u os_cgroup_get_from_fd -u os_cgroup_parent -u os_dmem_cgroup_state_evict_valuable \
+		-u os_is_grid_supported -u os_get_grid_csp_support -u os_call_vgpu_vfio -u os_device_vm_present -u os_inject_vgx_msi \
+		-u os_dma_buf_enabled -u os_imex_channel_is_supported -u os_imex_channel_count -u os_imex_channel_get \
 		-u os_get_random_bytes -u libspdm_random_bytes -u neko_nv_rng_check \
 		-u neko_nv_mmio_check_abi -u os_map_kernel_space -u os_unmap_kernel_space \
 		-u neko_nv_adapter_create -u neko_nv_adapter_destroy -u neko_nv_adapter_state_check -u neko_nv_adapter_conversion_check -u neko_nv_adapter_reservation_status \

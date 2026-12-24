@@ -28,6 +28,7 @@
 #include "rng_os.h"
 #include "memory_stats_os.h"
 #include "acpi_namespace_os.h"
+#include "optional_platform_os.h"
 
 using namespace neko;
 
@@ -307,6 +308,9 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             }
             return proc::kErrBadArgument;
         }
+        case 0xd03f:
+            if (arg) return proc::kErrBadArgument;
+            return neko_nv_optional_platform_check() ? 1 : proc::kErrIo;
         case 0xd040:
             if (arg) return proc::kErrBadArgument;
             return static_cast<uint32_t>(published_stage);

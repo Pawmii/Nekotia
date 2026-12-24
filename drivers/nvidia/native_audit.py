@@ -436,6 +436,18 @@ def main():
         "private_vendor_static_config_preflight_retained": all(name in prelink and name in final for name in
             ("neko_nv_acpi_static_config_check", "osInitSystemStaticConfig")),
         "limitation": "retained symbol presence does not prove the no-service profile or successful runtime preflight; diagnostics require native measured service and known platform/CC facts"}]
+    optional_contract = {"os_cgroup_implementation", "os_cgroup_for_pid", "os_cgroup_get_from_fd",
+                         "os_cgroup_parent", "os_dmem_cgroup_state_evict_valuable", "os_is_grid_supported",
+                         "os_get_grid_csp_support", "os_call_vgpu_vfio", "os_device_vm_present", "os_inject_vgx_msi",
+                         "os_dma_buf_enabled", "os_imex_channel_is_supported", "os_imex_channel_count", "os_imex_channel_get"}
+    retained_optional = sorted(optional_contract & set(prelink) & set(final))
+    report["conditional_native_profiles"].append({
+        "profile": "native-desktop-optional-services-absent",
+        "retained_export_names": retained_optional,
+        "required_profile_exports_complete": set(retained_optional) == optional_contract,
+        "vendor_contract": "kernel-open/nvidia/os-interface.c conditional absent-controller and non-GRID/non-VGPU/non-Device-VM branches; DMA-BUF feature flag and IMEX typed service availability",
+        "availability": "native cgroup, GRID/CSP/vGPU/Device-VM, DMA-BUF and IMEX services absent; no resource, account, authorization, IRQ or DMA operation completed",
+        "limitation": "conditional availability ABI only; actual dmem charge/uncharge, cgroup reference lifetime and real DMA/IMEX authorization still require ownership and service implementation; staged diagnostics do not initialize OBJSYS or memacct"})
     report.update(schema_version=1, roots=list(ROOTS),
                   vendor_artifact=a.vendor.name, module_provider_artifacts=[p.name for p in providers],
                   raw_pre_gc_provider_artifacts=[p.name for p in a.raw_provider],
