@@ -33,6 +33,7 @@ struct Node {
     uint64_t capacity;
     const DeviceOps* ops;
     const PerOpenDeviceOps* per_open_ops;  // non-null only for additive per-open control devices
+    PerOpenPoll per_open_poll; // separate immutable optional callback; legacy ops ABI unchanged
     void* context;
     uint64_t created_ms;
     uint64_t modified_ms;
@@ -1060,7 +1061,9 @@ File* open_object(const char* name, const DeviceOps* ops, void* context, uint32_
     return f;
 }
 
-int64_t open_per_open_object(const PerOpenDeviceOps* ops, void* node_context, uint32_t flags, File*& out) {
+namespace {
+int64_t open_per_open_impl(const PerOpenDeviceOps* ops, PerOpenPoll readiness, void* node_context,
+                           uint32_t flags, File*& out) {
     out = nullptr;
     if (!ops || !ops->open || !ops->close || !(flags & (kRead | kWrite)) ||
         ((flags & kTruncate) && !(flags & kWrite))) return kErrBadArgument;
@@ -1071,9 +1074,22 @@ int64_t open_per_open_object(const PerOpenDeviceOps* ops, void* node_context, ui
         if (!n) return kErrNoMemory;
         n->ops = &kNoOps;
         n->per_open_ops = ops;
+        n->per_open_poll = readiness;
         n->context = node_context;
     }
     return finish_retained_open(n, flags, out); // consumes the private node ref
+}
+} // namespace
+
+int64_t open_per_open_object(const PerOpenDeviceOps* ops, void* node_context, uint32_t flags, File*& out) {
+    return open_per_open_impl(ops, nullptr, node_context, flags, out);
+}
+
+int64_t open_per_open_poll_object(const PerOpenDeviceOps* ops, PerOpenPoll readiness, void* node_context,
+                                  uint32_t flags, File*& out) {
+    out = nullptr;
+    if (!readiness) return kErrBadArgument;
+    return open_per_open_impl(ops, readiness, node_context, flags, out);
 }
 
 void* object_context(File* f, const DeviceOps* ops) {
@@ -1163,8 +1179,10 @@ File* watch_acquire(const FileWatch& watch) {
 }
 
 bool supports_poll_events(File* held) {
-    return held && held->node->type == Type::Device && !held->node->per_open_ops &&
-           held->node->ops && held->node->ops->poll;
+    if (!held || held->node->type != Type::Device) return false;
+    const Node* n = held->node;
+    if (n->per_open_ops) return n->per_open_poll && held->per_open_context;
+    return n->ops && n->ops->poll;
 }
 
 namespace {
@@ -1196,8 +1214,13 @@ uint32_t poll(File* f, uint32_t wanted) {
     if (!f) return 0;
     Node* n = f->node;
     uint32_t r;
-    if (n->type == Type::Device && n->ops->poll) r = n->ops->poll(n->context, f->flags);
-    else r = kPollIn | kPollOut;  // files and directories never block
+    if (n->type == Type::Device && n->per_open_ops) {
+        // The retained File pins its own context and the immutable Node.
+        // A version-only/control-only object has no inherent readiness.
+        // Never fall through to legacy node-context/default readiness.
+        r = n->per_open_poll && f->per_open_context ? n->per_open_poll(f->per_open_context, f->flags) : 0;
+    } else if (n->type == Type::Device && n->ops->poll) r = n->ops->poll(n->context, f->flags);
+    else r = kPollIn | kPollOut;  // preserve legacy default readiness
     if (!(f->flags & kRead)) r &= ~kPollIn;
     if (!(f->flags & kWrite)) r &= ~kPollOut;
     return r & (wanted | kPollHup);
@@ -1537,9 +1560,10 @@ const DeviceOps kOwnedMetadataOps{
 // adopt an existing unowned directory or file just because its path matches.
 int64_t create_owned(const char* path, Type type, const DeviceOps* ops, void* context,
                      const void* owner, uint32_t& generation, OwnedMetadata* metadata = nullptr,
-                     const PerOpenDeviceOps* per_open = nullptr) {
+                     const PerOpenDeviceOps* per_open = nullptr, PerOpenPoll readiness = nullptr) {
     generation = 0;
     if (!owner || (type != Type::Directory && (type != Type::Device || !ops)) ||
+        (readiness && !per_open) ||
         (per_open && (type != Type::Device || ops != &kNoOps || metadata || !per_open->open || !per_open->close)))
         return kErrBadArgument;
     Locked guard;
@@ -1564,6 +1588,7 @@ int64_t create_owned(const char* path, Type type, const DeviceOps* ops, void* co
     n->owned_subtree = 1;
     n->ops = ops;
     n->per_open_ops = per_open;
+    n->per_open_poll = readiness;
     n->context = context;
     // Set the payload's generation before publication, under the same
     // namespace lock. A racing open never observes an unbound identity.
@@ -1619,6 +1644,13 @@ int64_t create_owned_per_open_device(const char* path, const PerOpenDeviceOps* o
     generation = 0;
     if (!ops || !ops->open || !ops->close) return kErrBadArgument;
     return create_owned(path, Type::Device, &kNoOps, node_context, owner, generation, nullptr, ops);
+}
+
+int64_t create_owned_per_open_poll_device(const char* path, const PerOpenDeviceOps* ops, PerOpenPoll readiness,
+                                          void* node_context, const void* owner, uint32_t& generation) {
+    generation = 0;
+    if (!ops || !ops->open || !ops->close || !readiness) return kErrBadArgument;
+    return create_owned(path, Type::Device, &kNoOps, node_context, owner, generation, nullptr, ops, readiness);
 }
 
 int64_t check_owned_per_open(File* file, const char* path, const PerOpenDeviceOps* ops,
@@ -1822,14 +1854,35 @@ void owned_open_fixture_close(void* state, uint32_t) {
     heap::free(state);
     __atomic_sub_fetch(&owned_open_fixture_live, 1u, __ATOMIC_RELAXED);
 }
-const PerOpenDeviceOps kOwnedOpenFixtureOps{owned_open_fixture_open, owned_open_fixture_close, nullptr};
+// Harmless test-local pending state consumed by control, not an RM/GPU
+// event. These callbacks always operate on a single real File context.
+constexpr uint64_t kFixtureSetPending = 1, kFixtureTakePending = 2;
+int64_t owned_open_fixture_control(void* state, uint32_t, uint64_t request, uint64_t arg) {
+    auto* pending = static_cast<uint8_t*>(state);
+    if (request == kFixtureSetPending && arg <= 1) {
+        if (__atomic_exchange_n(pending, uint8_t(arg), __ATOMIC_ACQ_REL) != arg) notify();
+        return 0;
+    }
+    if (request == kFixtureTakePending && !arg) {
+        const uint8_t value = __atomic_exchange_n(pending, uint8_t(0), __ATOMIC_ACQ_REL);
+        if (value) notify();
+        return value;
+    }
+    return kErrBadArgument;
+}
+uint32_t owned_open_fixture_poll(void* state, uint32_t) {
+    return __atomic_load_n(static_cast<uint8_t*>(state), __ATOMIC_ACQUIRE) ? kPollIn : 0;
+}
+const PerOpenDeviceOps kOwnedOpenFixtureOps{owned_open_fixture_open, owned_open_fixture_close, owned_open_fixture_control};
 
 bool owned_per_open_check() {
     constexpr char probe[] = "/dev/.neko-owned-open-check";
     constexpr char sibling[] = "/dev/.neko-owned-open-sibling";
     static uint8_t owner, other_owner;
     uint32_t id = 0, rejected = 0;
-    File *anonymous = nullptr, *a = nullptr, *b = nullptr, *alias = nullptr, *bad = nullptr, *plain = nullptr;
+    File *anonymous = nullptr, *private_poll = nullptr, *a = nullptr, *b = nullptr, *alias = nullptr,
+         *bad = nullptr, *plain = nullptr;
+    FileWatch watch{};
     bool sibling_created = false;
     const auto live = [] { return __atomic_load_n(&owned_open_fixture_live, __ATOMIC_ACQUIRE); };
     uint32_t before = live();
@@ -1838,9 +1891,31 @@ bool owned_per_open_check() {
         if (open_per_open_object(&kOwnedOpenFixtureOps, nullptr, kWrite, bad) != kErrAccess || bad || live() != before ||
             open_per_open_object(&kOwnedOpenFixtureOps, nullptr, kRead, anonymous) != 0 || live() != before + 1)
             return false;
-        if (create_owned_per_open_device("/tmp/.neko-owned-open-check", &kOwnedOpenFixtureOps, nullptr,
+        // The old control-only type does not report default byte-stream
+        // readiness, even when its own control state changes. The new
+        // anonymous API binds a genuine per-File readiness callback.
+        if (supports_poll_events(anonymous) || poll(anonymous, kPollIn | kPollOut) ||
+            control(anonymous, kFixtureSetPending, 1) != 0 || poll(anonymous, kPollIn | kPollOut) ||
+            control(anonymous, kFixtureTakePending, 0) != 1 ||
+            open_per_open_poll_object(&kOwnedOpenFixtureOps, nullptr, nullptr, kRead, bad) != kErrBadArgument || bad ||
+            open_per_open_poll_object(&kOwnedOpenFixtureOps, owned_open_fixture_poll, nullptr, kWrite, bad) != kErrAccess || bad ||
+            open_per_open_poll_object(&kOwnedOpenFixtureOps, owned_open_fixture_poll, nullptr, kRead, private_poll) != 0 ||
+            live() != before + 2 || !supports_poll_events(private_poll) || poll(private_poll, kPollIn | kPollOut))
+            return false;
+        uint64_t observed = poll_revision();
+        if (control(private_poll, kFixtureSetPending, 1) != 0 || wait_poll_change(observed, 0) != 1 ||
+            poll(private_poll, kPollIn | kPollOut) != kPollIn || poll(anonymous, kPollIn | kPollOut) != 0 ||
+            control(private_poll, kFixtureTakePending, 0) != 1 || poll(private_poll, kPollIn | kPollOut))
+            return false;
+        close(private_poll); private_poll = nullptr;
+        if (live() != before + 1 ||
+            create_owned_per_open_device("/tmp/.neko-owned-open-check", &kOwnedOpenFixtureOps, nullptr,
                                         &owner, rejected) != kErrAccess || rejected ||
-            create_owned_per_open_device(probe, &kOwnedOpenFixtureOps, nullptr, &owner, id) != 0 || !id)
+            create_owned_per_open_poll_device(probe, &kOwnedOpenFixtureOps, nullptr, nullptr, &owner, rejected) != kErrBadArgument || rejected ||
+            create_owned_per_open_poll_device("/tmp/.neko-owned-open-check", &kOwnedOpenFixtureOps, owned_open_fixture_poll,
+                                             nullptr, &owner, rejected) != kErrAccess || rejected ||
+            create_owned_per_open_poll_device(probe, &kOwnedOpenFixtureOps, owned_open_fixture_poll,
+                                             nullptr, &owner, id) != 0 || !id)
             return false;
         if (create_owned_per_open_device(probe, &kOwnedOpenFixtureOps, nullptr, &other_owner, rejected) != kErrExists || rejected ||
             check_owned_per_open(anonymous, probe, &kOwnedOpenFixtureOps, &owner, id) != kErrBadFd ||
@@ -1856,8 +1931,25 @@ bool owned_per_open_check() {
         if (!sa || !sb || sa == sb || !alias || per_open_context(alias, &kOwnedOpenFixtureOps) != sa ||
             check_owned_per_open(a, probe, &kOwnedOpenFixtureOps, &owner, id) != 0 ||
             remove_owned(probe, &owner, id) != kErrBusy) return false;
+        // A watch adds no persistent File ref. The held alias and
+        // temporary checked watch reference see exactly the same state;
+        // the independent open of this same node remains unready.
+        if (!supports_poll_events(a) || !supports_poll_events(b) ||
+            poll(a, kPollIn | kPollOut) || poll(b, kPollIn | kPollOut) ||
+            watch_attach(a, watch) != 0) return false;
+        observed = poll_revision();
+        if (control(a, kFixtureSetPending, 1) != 0 || wait_poll_change(observed, 0) != 1 ||
+            poll(alias, kPollIn | kPollOut) != kPollIn ||
+            poll(alias, kPollOut) || poll(b, kPollIn | kPollOut)) return false;
         close(a); a = nullptr;
-        if (live() != before + 3 || remove_owned(probe, &owner, id) != kErrBusy) return false;
+        File* watched = watch_acquire(watch);
+        bool watch_ok = watched == alias && poll(watched, kPollIn) == kPollIn;
+        close(watched);
+        if (!watch_ok || live() != before + 3 || remove_owned(probe, &owner, id) != kErrBusy) return false;
+        observed = poll_revision();
+        if (control(alias, kFixtureTakePending, 0) != 1 || wait_poll_change(observed, 0) != 1 ||
+            poll(alias, kPollIn | kPollOut) || control(alias, kFixtureTakePending, 0) != 0)
+            return false;
         close(b); b = nullptr;
         if (live() != before + 2 || remove_owned(probe, &owner, id) != kErrBusy) return false;
 
@@ -1871,18 +1963,21 @@ bool owned_per_open_check() {
         if (remove(sibling) != 0) return false;
         sibling_created = false;
         close(alias); alias = nullptr;
-        if (live() != before + 1 || remove_owned(probe, &owner, id) != 0) return false;
+        if (live() != before + 1 || watch_attached(watch) || remove_owned(probe, &owner, id) != 0) return false;
         uint32_t stale = id; id = 0;
         Stat st{};
         if (stat(probe, st) != kErrNotFound || remove_owned(probe, &owner, stale) != kErrNotFound) return false;
         close(anonymous); anonymous = nullptr;
         return live() == before;
     }();
-    close(plain); close(a); close(b); close(alias); close(bad); close(anonymous);
+    close(plain); close(a); close(b); close(alias); close(bad); close(anonymous); close(private_poll);
+    watch_detach(watch);
     bool clean = true;
     if (sibling_created) clean &= remove(sibling) == 0;
     if (id) clean &= remove_owned(probe, &owner, id) == 0;
-    return ok && clean && live() == before;
+    const bool passed = ok && clean && live() == before;
+    if (passed) term::write("[vfs] typed per-open poll state, notification, weak watch and last-close verified; no implicit readiness\n");
+    return passed;
 }
 
 } // namespace

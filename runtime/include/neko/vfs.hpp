@@ -89,6 +89,13 @@ struct PerOpenDeviceOps {
     void (*close)(void* file_context, uint32_t flags);
     int64_t (*control)(void* file_context, uint32_t flags, uint64_t request, uint64_t arg);
 };
+// Optional readiness is registered separately, keeping the existing
+// PerOpenDeviceOps layout/ABI intact. Called on the actual held File's
+// context without VFS or process locks; must be nonblocking. Readiness
+// may represent state consumed via control(), not necessarily a byte
+// stream. A provider changing readiness calls notify(). Per-open devices
+// lacking a callback report no readiness and cannot be subscribed to.
+using PerOpenPoll = uint32_t (*)(void* file_context, uint32_t flags);
 
 // poll() readiness bits (the same values as in neko/user.hpp).
 constexpr uint32_t kPollIn = 1;   // read would not block (data, a connection, or the end)
@@ -143,6 +150,10 @@ File* open_object(const char* name, const DeviceOps* ops, void* context, uint32_
 // callbacks and File allocation/rollback as a named device, without any
 // path or externally reachable node. Caller must close before its ops die.
 int64_t open_per_open_object(const PerOpenDeviceOps* ops, void* node_context, uint32_t flags, File*& out);
+// Same private allocation/rollback contract with an immutable non-null
+// typed readiness callback. No user publication or additional rights.
+int64_t open_per_open_poll_object(const PerOpenDeviceOps* ops, PerOpenPoll poll, void* node_context,
+                                  uint32_t flags, File*& out);
 void* object_context(File* f, const DeviceOps* ops);  // its context when f is such an object, else nullptr
 
 // A user mapping has its own checked File reference plus a mapping lease.
@@ -228,6 +239,10 @@ int64_t create_owned_device(const char* path, const DeviceOps* ops, void* contex
 // Exact remove_owned refuses while any open/in-flight node reference exists.
 int64_t create_owned_per_open_device(const char* path, const PerOpenDeviceOps* ops, void* node_context,
                                      const void* owner, uint32_t& generation);
+// Same exact owned publication and last-reference removal rules, with a
+// non-null separate per-open readiness callback bound before publication.
+int64_t create_owned_per_open_poll_device(const char* path, const PerOpenDeviceOps* ops, PerOpenPoll poll,
+                                          void* node_context, const void* owner, uint32_t& generation);
 // Observational exact canonical identity on a caller-held File, not a
 // permission/credential check. No File/owner is retained by this check.
 int64_t check_owned_per_open(File* f, const char* path, const PerOpenDeviceOps* ops,
