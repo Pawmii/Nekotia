@@ -474,11 +474,13 @@ vendor-каталогов, затем реальные вызовы GLVND: `EGL_
 [libglvnd v1.6.0](https://github.com/NVIDIA/libglvnd/blob/v1.6.0/src/EGL/libegl.c)
 без vendor, не произвольная ошибка и не обещание поддержки любой
 EGL-реализации. Не вызываются необъявленные device extensions, контекст
-OpenGL не создаётся. В BIOS и UEFI обязательны строка
-`eglprobe: OSS loader-only passed: ...` и `[eglloader] guest exit 0`, а также
-полный штатный selftest. Клиент собран, аппаратный GL не проверен; запуск
-этого отдельного интеграционного профиля выполняет проверка QEMU, не владелец
-RTX.
+OpenGL не создаётся. В проверенном срезе `c9921b0` **оба** QEMU-прогона
+(BIOS и UEFI) достигли main, сообщили точное значение
+`1.5 libglvnd; empty extensions; no vendor display (EGL_BAD_PARAMETER), error reset`
+и `[eglloader] guest exit 0`. Оба полных selftest: **240 passed, 0 failed**.
+Это фактическая работа открытого EGL loader без vendor; не создание контекста
+OpenGL, не загрузка закрытого EGL драйвера, не GPU-рендер или повод повторно
+загружать USB на RTX.
 
 Предоставляемые файлы лежат в `build/nvidia-gl-userspace-input/root/`, их
 независимая доверенная опись — `build/nvidia-gl-userspace-trust.json`. Формат тот
