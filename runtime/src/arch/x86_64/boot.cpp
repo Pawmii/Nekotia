@@ -352,6 +352,10 @@ uint64_t g_kernel_stack_top = 0;
     neko::input::init();                 // /dev/input
     neko::splash::step("Drivers: disks, USB, network, display", 32);
     neko::drivers::init();  // needs interrupts (completion IRQs) and the VFS (/dev nodes)
+#if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
+    if (boot_token("test") && boot_token("owned-mmio-test"))
+        neko::device_mmio::run_fixture_profile();
+#endif
     uint64_t reclaimed = reclaim_bootloader_memory();
     neko::term::write("[neko] reclaimed ");
     neko::term::write_size(reclaimed);
