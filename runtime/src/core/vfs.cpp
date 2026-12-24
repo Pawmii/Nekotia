@@ -29,6 +29,7 @@ struct Node {
     uint64_t size;
     uint64_t capacity;
     const DeviceOps* ops;
+    const PerOpenDeviceOps* per_open_ops;  // non-null only for additive per-open control devices
     void* context;
     uint64_t created_ms;
     uint64_t modified_ms;
@@ -44,6 +45,7 @@ struct File {
     uint64_t offset;
     uint32_t flags;
     uint32_t refs;
+    void* per_open_context;
 };
 
 namespace {
@@ -666,7 +668,12 @@ int64_t open(const char* path, uint32_t flags, File*& out) {
     }
     int64_t e = 0;
     bool device_opened = false;
-    if (n->type == Type::Device && n->ops->open) {  // may refuse (an exclusive device that is taken)
+    void* opened_context = nullptr;
+    const auto* per_open = n->type == Type::Device ? n->per_open_ops : nullptr;
+    if (per_open) {
+        e = per_open->open(n->context, flags, opened_context);
+        if (e > 0 || (e == 0 && !opened_context)) e = kErrIo;
+    } else if (n->type == Type::Device && n->ops->open) {  // may refuse (an exclusive device that is taken)
         e = n->ops->open(n->context, flags);
         device_opened = e == 0;
     }
@@ -683,7 +690,9 @@ int64_t open(const char* path, uint32_t flags, File*& out) {
         Locked guard;
         out = new_file(n, flags);
         if (!out) e = kErrNoMemory;
+        else out->per_open_context = opened_context;
     }
+    if (e < 0 && per_open && opened_context) per_open->close(opened_context, flags);
     if (e < 0 && device_opened && n->ops->close) n->ops->close(n->context, flags);
     node_release(n);
     return e;
@@ -809,7 +818,10 @@ File* dup(File* f) {
 void close(File* f) {
     if (!f || __atomic_sub_fetch(&f->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
     Node* n = f->node;
-    if (n->type == Type::Device && n->ops->close) n->ops->close(n->context, f->flags);
+    if (n->type == Type::Device) {
+        if (n->per_open_ops) n->per_open_ops->close(f->per_open_context, f->flags);
+        else if (n->ops->close) n->ops->close(n->context, f->flags);
+    }
     {
         Locked guard;
         release(f->node);
@@ -879,8 +891,34 @@ File* open_object(const char* name, const DeviceOps* ops, void* context, uint32_
 }
 
 void* object_context(File* f, const DeviceOps* ops) {
-    if (!f || f->node->type != Type::Device || f->node->ops != ops) return nullptr;
+    if (!f || f->node->type != Type::Device || f->node->ops != ops || f->node->per_open_ops) return nullptr;
     return f->node->context;
+}
+
+void* per_open_context(File* f, const PerOpenDeviceOps* ops) {
+    if (!f || !ops || f->node->type != Type::Device || f->node->per_open_ops != ops)
+        return nullptr;
+    return f->per_open_context;
+}
+
+int64_t acquire_current_per_open(int64_t fd, const PerOpenDeviceOps* ops, uint32_t required,
+                                 File*& f, void*& context) {
+    f = nullptr;
+    context = nullptr;
+    if (!ops || (required & ~(kRead | kWrite))) return kErrBadArgument;
+    auto* p = proc::current();
+    if (!p || fd < 0 || uint64_t(fd) >= proc::kMaxFiles) return kErrBadFd;
+    // As in proc::sys::take(), the slot owns a reference for as long as this
+    // lock protects it. Pin it before dropping the lock or looking at a
+    // context beyond the fd table transaction.
+    sync::ScopedLock guard(p->lock);
+    File* candidate = p->files[fd];
+    void* state = per_open_context(candidate, ops);
+    if (!state) return kErrBadFd;
+    if ((candidate->flags & required) != required) return kErrAccess;
+    f = dup(candidate);
+    context = state;
+    return 0;
 }
 
 // ---------------------------------------------------------------- poll
@@ -972,12 +1010,18 @@ int64_t poll_wait(File* const* files, const uint32_t* wanted, uint32_t* ready, u
 
 int64_t map(File* f, uint64_t offset, uint64_t& phys, bool& write_combining) {
     write_combining = false;
-    if (!f || f->node->type != Type::Device || !f->node->ops->map) return kErrNotSupported;
+    if (!f || f->node->type != Type::Device || f->node->per_open_ops || !f->node->ops->map)
+        return kErrNotSupported;
     return f->node->ops->map(f->node->context, offset, phys, write_combining);
 }
 
 int64_t control(File* f, uint64_t request, uint64_t arg) {
-    if (!f || f->node->type != Type::Device || !f->node->ops->control) return kErrNotSupported;
+    if (!f || f->node->type != Type::Device) return kErrNotSupported;
+    if (auto* per_open = f->node->per_open_ops) {
+        if (!per_open->control || !f->per_open_context) return kErrNotSupported;
+        return per_open->control(f->per_open_context, f->flags, request, arg);
+    }
+    if (!f->node->ops->control) return kErrNotSupported;
     return f->node->ops->control(f->node->context, f->flags, request, arg);
 }
 
@@ -1134,6 +1178,22 @@ int64_t create_device(const char* path, const DeviceOps* ops, void* context) {
     if (e < 0) return e;
     if (child(dir, name, uint32_t(str::length(name)))) return kErrExists;
     return make_device_locked(dir, name, ops, context) ? 0 : kErrNoMemory;
+}
+
+int64_t create_per_open_device(const char* path, const PerOpenDeviceOps* ops, void* node_context) {
+    if (!ops || !ops->open || !ops->close) return kErrBadArgument;
+    Locked guard;
+    Node* dir;
+    char name[kMaxName + 1];
+    int64_t e = walk_parent(path, dir, name);
+    if (e < 0) return e;
+    if (child(dir, name, uint32_t(str::length(name)))) return kErrExists;
+    // The fallback table is deliberately empty. No node-control path or
+    // physical mapping is reachable for the per-open device.
+    Node* n = make_device_locked(dir, name, &kNoOps, node_context);
+    if (!n) return kErrNoMemory;
+    n->per_open_ops = ops;
+    return 0;
 }
 
 namespace {

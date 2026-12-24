@@ -75,6 +75,21 @@ struct DeviceOps {
     int64_t (*control)(void* context, uint32_t flags, uint64_t request, uint64_t arg);
 };
 
+// Additive per-open control device. Unlike DeviceOps, each successful open
+// transfers one initialized, non-null context to a distinct File. The
+// open callback is outside the VFS lock; on error it must clean its partial
+// allocations. A transferred non-null context must be safe for close even
+// if subsequent File allocation fails. close is nonblocking; it runs after
+// the last reference, including dup/in-flight ioctls and inherited fd refs.
+// These devices have no byte-stream or mapping operations yet: the process
+// mapping transaction must be hardened before introducing per-open mmap.
+// Do not change legacy DeviceOps's layout or node-context semantics.
+struct PerOpenDeviceOps {
+    int64_t (*open)(void* node_context, uint32_t flags, void*& file_context);
+    void (*close)(void* file_context, uint32_t flags);
+    int64_t (*control)(void* file_context, uint32_t flags, uint64_t request, uint64_t arg);
+};
+
 // poll() readiness bits (the same values as in neko/user.hpp).
 constexpr uint32_t kPollIn = 1;   // read would not block (data, a connection, or the end)
 constexpr uint32_t kPollOut = 2;  // write would not block
@@ -139,6 +154,16 @@ inline int64_t remove(const uint8_t* path) { return remove(reinterpret_cast<cons
 int64_t rename(const char* from, const char* to);  // also moves between directories
 inline int64_t rename(const uint8_t* from, const uint8_t* to) { return rename(reinterpret_cast<const char*>(from), reinterpret_cast<const char*>(to)); }
 int64_t create_device(const char* path, const DeviceOps* ops, void* context);
+int64_t create_per_open_device(const char* path, const PerOpenDeviceOps* ops, void* node_context);
+// The caller must already hold a File reference. Match the exact registered
+// ops pointer, not a path or any user-provided context pointer.
+void* per_open_context(File* f, const PerOpenDeviceOps* ops);
+// Acquire one owned File reference from the current process's fd table, with
+// exact per-open type and required access flags checked under its lock.
+// On success, context is valid until the caller releases f via close(); on
+// error both outputs are null. Never accepts a kernel/file pointer as fd.
+int64_t acquire_current_per_open(int64_t fd, const PerOpenDeviceOps* ops, uint32_t required_flags,
+                                 File*& f, void*& context);
 // A generated file (/proc): every read calls `generate` to write the whole text (≤ 64 KiB) and returns
 // the part at the file offset. Generators run without the VFS lock and may take other locks.
 using Generator = int64_t (*)(uint8_t* buffer, uint64_t capacity);
