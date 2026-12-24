@@ -581,6 +581,8 @@ int main(int argc, char **argv) {
         CHECK(ioctl(fd,0xd04b,1UL)==-1 && errno==EINVAL);
         CHECK(ioctl(fd,0xd04d,0UL)==1); // actual independent startup owners drained/restarted; no full RM
         CHECK(ioctl(fd,0xd04d,1UL)==-1 && errno==EINVAL);
+        CHECK(ioctl(fd,0xd04e,0UL)==1); // actual startup allocation-failure rollback/retry, no OBJSYS
+        CHECK(ioctl(fd,0xd04e,1UL)==-1 && errno==EINVAL);
     }
     CHECK(ioctl(fd,0xd03f,0UL)==1); // honest optional-service absence: no enterprise/FD/peer grants
     CHECK(ioctl(fd,0xd03f,1UL)==-1 && errno==EINVAL);
