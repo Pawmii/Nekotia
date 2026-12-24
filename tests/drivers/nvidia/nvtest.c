@@ -24,7 +24,8 @@ struct version { unsigned cmd, reply; char string[64]; };
 // Manual invocations on real hardware still check the PCI query bounds.
 int main(int argc, char **argv) {
     int intel_dmar = argc == 2 && !strcmp(argv[1], "--intel-dmar");
-    int no_gpu = intel_dmar || (argc == 2 && !strcmp(argv[1], "--no-gpu"));
+    int headless = argc==2 && !strcmp(argv[1],"--headless-reservation");
+    int no_gpu = headless || intel_dmar || (argc == 2 && !strcmp(argv[1], "--no-gpu"));
     int expected_fw = EXPECT_FW_MASK;
 #ifndef NEKO_NV_FW_REJECTION
 #define NEKO_NV_FW_REJECTION 0
@@ -140,6 +141,15 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, 0xd020, (unsigned long)count) == -1 && errno == EINVAL);
     CHECK(ioctl(fd, 0xd02d, (unsigned long)count) == -1 && errno == EINVAL);
     CHECK(ioctl(fd, 0xd02d, ~0UL) == 1); // pure conversion fixture: never a live adapter/owner
+    // Reservation is software lifetime only. Never force a real GPU or a
+    // fixture with active DMA, display or interrupt source into preattach.
+    CHECK(ioctl(fd,0xd039,(unsigned long)count)==-1 && errno==EINVAL);
+    if (no_gpu) {
+        unsigned long reservation = headless ? 1UL : 0UL;
+        CHECK(ioctl(fd,0xd038,2UL)==-1 && errno==EINVAL);
+        CHECK(ioctl(fd,0xd038,reservation)==1);
+        printf("nvtest: verified PCI reservation profile %lu (no DMA or IRQ grant)\n",reservation);
+    }
     unsigned long topology = intel_dmar ? 1UL : no_gpu ? 2UL : 0UL;
     CHECK(ioctl(fd, 0xd030, topology) == 1);
     CHECK(ioctl(fd, 0xd030, 3UL) == -1 && errno == EINVAL);

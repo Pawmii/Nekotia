@@ -1365,6 +1365,7 @@ public static unsafe class SelfTest
             Check(RunAndWait("nvtest", !Kernel.IntegrationTests ? "" :
                   Vfs.Exists("/etc/nvidia-fw-reject-gsp-test") ? "--reject-gsp" :
                   Vfs.Exists("/etc/nvidia-fw-reject-ucodes-test") ? "--reject-ucodes" :
+                  Vfs.Exists("/etc/nvidia-headless-reservation-test") ? "--headless-reservation" :
                   Vfs.Exists("/etc/nvidia-intel-dmar-test") ? "--intel-dmar" : "--no-gpu") == 0,
                   "NVIDIA: Linux ioctl, PCI bounds, firmware, NVPort and DMA buffer lifetime");
     }

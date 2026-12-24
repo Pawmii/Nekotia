@@ -270,6 +270,35 @@ test-nvidia-intel-iommu:
 	$(MAKE) BUILD=build/nvidia-intel-iommu NVIDIA=1 NVIDIA_FW_DIR= NV_DMAR_SMOKE=1 build/nvidia-intel-iommu/drivers/nvidia.sys check-nvidia test
 	@for mode in bios uefi; do grep -aFq 'nvtest: verified DMA topology profile 1' "build/nvidia-intel-iommu/test-$$mode.log" || exit 1; done
 
+# Distinct stock-QEMU run without a display device: actual, passive PCI fixture only.
+.PHONY: test-nvidia-headless-reservation
+test-nvidia-headless-reservation:
+	$(MAKE) BUILD=build/nvidia-headless-reservation NVIDIA=1 NVIDIA_FW_DIR= NV_HEADLESS_SMOKE=1 build/nvidia-headless-reservation/drivers/nvidia.sys check-nvidia test
+	@for mode in bios uefi; do log=build/nvidia-headless-reservation/test-$$mode.log; \
+	    grep -aFq 'nvtest: verified PCI reservation profile 1 (no DMA or IRQ grant)' "$$log" && \
+	    grep -aFq "nvtest: firmware boot type $$(if [ $$mode = bios ]; then echo 0; else echo 2; fi)" "$$log" || exit 1; done
+
+ifeq ($(NV_HEADLESS_SMOKE),1)
+ifneq ($(NVIDIA):$(BUILD),1:build/nvidia-headless-reservation)
+$(error NV_HEADLESS_SMOKE requires isolated test-nvidia-headless-reservation build)
+endif
+ifeq ($(strip $(OVMF)),)
+$(error test-nvidia-headless-reservation requires both BIOS and UEFI)
+endif
+ifneq ($(strip $(NV_FW_REJECTION) $(NVIDIA_FW_DIR)),)
+$(error headless reservation test must not load firmware)
+endif
+ifneq ($(filter 1,$(NV_PRIVATE_STACK) $(NV_DMAR_SMOKE) $(NV_LOADER_SMOKE)),)
+$(error headless reservation test cannot be combined with other profiles)
+endif
+ifeq ($(filter test,$(MAKECMDGOALS)),)
+$(error headless reservation profile is test-only)
+endif
+ifneq ($(filter-out test check-nvidia $(BUILD)/drivers/nvidia.sys,$(MAKECMDGOALS)),)
+$(error headless reservation profile cannot create a normal ISO)
+endif
+endif
+
 # Optional rejection regressions. Never change the ordinary NVIDIA image or its expected mask.
 .PHONY: test-nvidia-fw-rejection test-nvidia-reject-gsp test-nvidia-reject-ucodes
 test-nvidia-fw-rejection:
@@ -353,6 +382,7 @@ $(BUILD)/initrd.tar: $(DRIVER_FILES) $(DRIVER_LICENSES) $(NV_FIRMWARE) $(USER_BI
 	$(if $(PORT_NETSURF_RES),mkdir -p $(BUILD)/initrd_root/usr/share && cp -r $(PORT_NETSURF_RES) $(BUILD)/initrd_root/usr/share/netsurf)
 	$(if $(filter 1,$(NV_DMAR_SMOKE)),mkdir -p $(BUILD)/initrd_root/etc && printf 'Intel DMAR integration fixture only\n' > $(BUILD)/initrd_root/etc/nvidia-intel-dmar-test)
 	$(if $(NV_REJECT_LABEL),mkdir -p $(BUILD)/initrd_root/etc && printf 'NVIDIA rejection fixture only\n' > $(BUILD)/initrd_root/etc/nvidia-fw-reject-$(NV_REJECT_LABEL)-test)
+	$(if $(filter 1,$(NV_HEADLESS_SMOKE)),mkdir -p $(BUILD)/initrd_root/etc && printf 'Headless PCI fixture only\n' > $(BUILD)/initrd_root/etc/nvidia-headless-reservation-test)
 	tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf $@ -C $(BUILD)/initrd_root .
 	$(if $(filter 1,$(NV_PRIVATE_STACK)),tar --concatenate --file=$@ build/nvidia-userspace-overlay.tar)
 	$(if $(filter 1,$(NV_LOADER_SMOKE)),tar --concatenate --file=$@ build/vkprobe-oss/guest-overlay.tar)
@@ -441,7 +471,7 @@ TEST_FLAGS ?= -M q35 -cpu qemu64,+smep,+smap -m $(TEST_MEMORY) -smp 4 -display n
               -audiodev none,id=snd0 -device ich9-intel-hda -device hda-output,audiodev=snd0 \
               -device isa-debug-exit,iobase=0xf4,iosize=0x04
 # A BAR with no driver to race or display to corrupt. Never attaches on a normal boot.
-TEST_NV_BAR_FIXTURE = $(if $(filter 1,$(NVIDIA)),-device pci-testdev) $(if $(filter 1,$(NV_DMAR_SMOKE)),-device intel-iommu)
+TEST_NV_BAR_FIXTURE = $(if $(filter 1,$(NVIDIA)),-device pci-testdev) $(if $(filter 1,$(NV_DMAR_SMOKE)),-device intel-iommu) $(if $(filter 1,$(NV_HEADLESS_SMOKE)),-vga none)
 TEST_TIMEOUT ?= 60
 # TEST_NIC=rtl8139 exercises the Realtek C+ DMA rings.
 TEST_NIC ?= virtio-net-pci
