@@ -34,6 +34,7 @@
 #include "trace_os.h"
 #include "cache_os.h"
 #include "device_facts_os.h"
+#include "temp_file_os.h"
 
 using namespace neko;
 
@@ -60,6 +61,9 @@ enum class PublishedStage : uint32_t { NotPublished = 0, ProbeControlOnly = 1 };
 PublishedStage published_stage = PublishedStage::NotPublished;
 
 bool stop_prerequisites() {
+    // Before control publication only: stop temporary-file admission and
+    // insist that the actual native owners have drained every handle.
+    if (!neko_nv_temp_files_stop()) return false;
     bool ok = neko_nv_caps_stop();
     ok &= neko_nv_hal_stop();
     ok &= neko_nv_log_stop();
@@ -98,12 +102,21 @@ bool start_prerequisites() {
         return false;
     }
     term::write("[nvidia] upstream RM system read-only capability metadata registered; no capability FD or native credential grant\n");
+    if (!neko_nv_temp_files_start()) {
+        neko_nv_caps_stop();
+        neko_nv_hal_stop();
+        neko_nv_log_stop();
+        neko_nv_registry_stop();
+        neko_nv_thread_state_stop();
+        return false;
+    }
     return true;
 }
 
 bool check_prerequisites() {
     if (!neko_nv_thread_state_check() || !neko_nv_registry_check() || !neko_nv_log_check() || !neko_nv_hal_check() ||
-        !neko_nv_nvlink_check() || !neko_nv_process_kernel_check() || !neko_nv_caps_check())
+        !neko_nv_nvlink_check() || !neko_nv_process_kernel_check() || !neko_nv_caps_check() ||
+        !neko_nv_temp_files_restart_check() || !neko_nv_temp_files_check())
         return false;
     term::write("[nvidia] upstream NVLink empty init/unload passed (no fabric enabled)\n");
     return true;
@@ -370,6 +383,10 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             int result = neko_nv_device_facts_check_adapter(adapters[arg].state);
             return result < 0 ? proc::kErrIo : result;
         }
+        case 0xd049:
+            if (arg) return proc::kErrBadArgument;
+            if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
+            return neko_nv_temp_files_check() ? 1 : proc::kErrIo;
         default: return proc::kErrNotSupported;
     }
 }
