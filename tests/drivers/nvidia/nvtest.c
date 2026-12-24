@@ -21,6 +21,88 @@ _Static_assert(sizeof(struct process_info)==56,"process snapshot ABI");
 struct version { unsigned cmd, reply; char string[64]; };
 #define CHECK_VERSION _IOWR('F', 210, struct version)
 #define CHECK(expr) do { if (!(expr)) { printf("nvtest line %d: %s (errno %d)\n", __LINE__, #expr, errno); return 1; } } while (0)
+#ifndef NEKO_NV_FW_REJECTION
+#define NEKO_NV_FW_REJECTION 0
+#endif
+
+#if NEKO_NV_FW_REJECTION == 0
+static const char *reservation_name(int result) {
+    static const char *names[]={"none","software-held","invalid","busy","active-display","unknown-display",
+        "active-DMA","active-IRQ","invalid-config","resource-conflict","exhausted","stale"};
+    return result>=0 && (size_t)result<sizeof(names)/sizeof(names[0]) ? names[result] : "unavailable";
+}
+static void identity_line(void) {
+    // NEKOSYS1 public stage1 build tag: magic + seven uint32_t fields, then 32-byte SHA-256.
+    // This labels the actual guest module, not a host git revision or private signing key.
+    uint8_t header[68];
+    char tag[17]="unavailable";
+    int image=open("/lib/drivers/nvidia.drv",O_RDONLY);
+    if (image>=0) {
+        size_t n=0;
+        while (n<sizeof(header)) {
+            ssize_t got=read(image,header+n,sizeof(header)-n);
+            if (got<=0) break;
+            n+=(size_t)got;
+        }
+        close(image);
+        if (n==sizeof(header) && !memcmp(header,"NEKOSYS1",8)) {
+            static const char hex[]="0123456789abcdef";
+            for (unsigned i=0;i<8;++i) {
+                tag[2*i]=hex[header[36+i]>>4];tag[2*i+1]=hex[header[36+i]&15];
+            }
+            tag[16]=0;
+        }
+    }
+    struct version v={.cmd='2'};
+    int ctl=open("/dev/nvidiactl",O_RDONLY);
+    int known=ctl>=0 && ioctl(ctl,CHECK_VERSION,&v)==0 && v.reply==1 && memchr(v.string,0,sizeof(v.string));
+    if (ctl>=0) close(ctl);
+    printf("nvhw: RM %s tag-prefix %s\n",known?v.string:"unavailable",tag);
+}
+static int hardware_report(void) {
+    identity_line();
+    int fd=open("/dev/drivers/nvidia",O_RDONLY);
+    if (fd<0) { puts("nvhw: blocked: NVIDIA control unavailable");return 1; }
+    int phase=ioctl(fd,0xd040,0UL);
+    int phase_error=phase<0?errno:0;
+    printf("nvhw: lifecycle=%s(%d err%d)\n",phase==1?"probe/control-only":phase==0?"cold":"unavailable",phase,phase_error);
+    int count=ioctl(fd,0xd001,0UL), target=-1, matches=0, unread=0;
+    if (count<0 || count>256) { puts("nvhw: blocked: PCI inventory unavailable");close(fd);return 1; }
+    for (int i=0;i<count;++i) {
+        int id=ioctl(fd,0xd002,(unsigned long)i);
+        if (id<0) ++unread;
+        if ((uint32_t)id==UINT32_C(0x10de2504)) { target=i;++matches; }
+    }
+    printf("nvhw: PCI candidates=%d RTX3060=%d unread=%d\n",count,matches,unread);
+    if (matches!=1 || unread) {
+        puts("nvhw: blocked: target missing, ambiguous or unresolved PCI identity");
+        close(fd);return 1;
+    }
+    int chip=ioctl(fd,0xd020,(unsigned long)target);
+    int fw=ioctl(fd,0xd021,0UL);
+    int state=ioctl(fd,0xd02d,(unsigned long)target);
+    int state_error=state<0?errno:0;
+    int res=ioctl(fd,0xd039,(unsigned long)target);
+    int res_error=res<0?errno:0;
+    if (chip>=0) printf("nvhw: 10de:2504 BOOT42=0x%x fw-files=%d\n",(unsigned)chip,fw);
+    else printf("nvhw: 10de:2504 BOOT42=unavailable fw-files=%d\n",fw);
+    printf("nvhw: adapter=%d(err%d) reserve=%s(%d err%d)\n",state,state_error,reservation_name(res),res,res_error);
+    struct stat st;
+    char node[32];
+    snprintf(node,sizeof(node),"/dev/nvidia%d",target);
+    int node_exists=stat(node,&st)==0;
+    const char *blocked=chip!=0x176?"GA106 BOOT42 not confirmed":fw!=3?"both firmware files not verified":
+        state!=1?"native adapter state not validated":res<0?"reservation report unavailable":
+        res!=1?"software preattach reservation denied":phase==1?"full RM/GSP not started":
+        !node_exists?"GPU endpoint not published":"full RM/GSP readiness not established by this report";
+    printf("nvhw: endpoint=%s; blocked: %s\n",node_exists?"present (identity unverified)":"absent",blocked);
+    puts(phase==1?"nvhw: full RM/GSP not started; IRQ/VRAM/render unverified":
+                  "nvhw: actual NVIDIA IRQ/GSP/VRAM/render unverified");
+    close(fd);
+    // Report completion is success even when a stage is correctly reported blocked.
+    return 0;
+}
+#endif
 
 // Actual pinned system-capability metadata, not capability grants or a
 // synthetic /dev/nvidia-caps endpoint. Only integration profiles attempt namespace mutations.
@@ -97,13 +179,13 @@ static int capability_metadata_checks(int control, int mutate) {
 // Only the integration ISO with the stock QEMU machine promises no NVIDIA adapter.
 // Manual invocations on real hardware still check the PCI query bounds.
 int main(int argc, char **argv) {
+#if NEKO_NV_FW_REJECTION == 0
+    if (argc==2 && !strcmp(argv[1],"--hardware-report")) return hardware_report();
+#endif
     int intel_dmar = argc == 2 && !strcmp(argv[1], "--intel-dmar");
     int headless = argc==2 && !strcmp(argv[1],"--headless-reservation");
     int no_gpu = headless || intel_dmar || (argc == 2 && !strcmp(argv[1], "--no-gpu"));
     int expected_fw = EXPECT_FW_MASK;
-#ifndef NEKO_NV_FW_REJECTION
-#define NEKO_NV_FW_REJECTION 0
-#endif
 #if NEKO_NV_FW_REJECTION == 1 || NEKO_NV_FW_REJECTION == 2
     _Static_assert(EXPECT_FW_MASK==3, "rejection profile must contain both input firmware files");
     const char *label = NEKO_NV_FW_REJECTION==1 ? "gsp" : "ucodes";
