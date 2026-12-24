@@ -799,6 +799,10 @@ int main(int argc, char **argv) {
         // prepublication failure/restart checks only, no user RM client.
         CHECK(ioctl(fd,0xd058,0UL)==1);
         CHECK(ioctl(fd,0xd058,1UL)==-1 && errno==EINVAL);
+        // Completed prepublication coarse passive worker fixture. No actual
+        // vendor RM timer, IRQ source, device or ongoing service is exposed.
+        CHECK(ioctl(fd,0xd059,0UL)==1);
+        CHECK(ioctl(fd,0xd059,1UL)==-1 && errno==EINVAL);
         printf("nvtest: native PCI upstream route status %d (%s; read-only, no DMA grant)\n",
                route,route==2?"actual PCIe ancestor route":route==1?"actual flat host route":"unavailable");
         printf("nvtest: native below-4GiB CPU RAM status %d (usable high RAM %s; no DMA grant)\n",
