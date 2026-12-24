@@ -219,6 +219,15 @@ int64_t path_at(int64_t dirfd, uint64_t user, char* out) {
     return 0;
 }
 
+#if defined(NEKO_VKPROBE_VM_TRACE)
+// Isolated guest-loader image only: never built into the release kernel. No kernel addresses
+// or user buffer contents; the marker and name select this single first-party fixture.
+bool trace_vkloader() {
+    vfs::Stat st;
+    return self() && str::equals(self()->name, "vkprobe") && vfs::stat("/etc/vkprobe-loader-test", st) == 0;
+}
+#endif
+
 int64_t do_open(int64_t dirfd, uint64_t path, uint64_t flags) {
     char p[vfs::kMaxPath];
     if (int64_t e = path_at(dirfd, path, p)) return ret(e);
@@ -241,6 +250,12 @@ int64_t do_open(int64_t dirfd, uint64_t path, uint64_t flags) {
     int64_t fd = sys::install(f, 0);
     if (fd < 0) return ret(fd);
     self()->fd_flags[fd] = uint8_t(((flags & 0x800) ? kNonBlock : 0) | ((flags & 0x80000) ? kCloexec : 0));
+#if defined(NEKO_VKPROBE_VM_TRACE)
+    if (trace_vkloader()) {
+        serial::write("[vkvm] open "); serial::write(p);
+        serial::write(" fd="); serial::write_dec(fd); serial::write("\n");
+    }
+#endif
     return fd;
 }
 
@@ -1954,6 +1969,19 @@ uint64_t dispatch(SyscallFrame* f) {
         case 332: r = -ENOSYS; break;  // statx: musl falls back to fstatat
         case 334: r = -ENOSYS; break;  // rseq
     }
+#if defined(NEKO_VKPROBE_VM_TRACE)
+    if ((number == 9 || number == 10 || number == 11 || number == 158) && trace_vkloader()) {
+        serial::write("[vkvm] "); serial::write_dec(number);
+        serial::write(" a="); serial::write_hex(a); serial::write(" b="); serial::write_hex(b);
+        if (number == 9 || number == 10) { serial::write(" prot="); serial::write_hex(c); }
+        if (number == 9) {
+            serial::write(" flags="); serial::write_hex(d); serial::write(" fd="); serial::write_dec(int64_t(e));
+            serial::write(" off="); serial::write_hex(g);
+        }
+        serial::write(" ret="); if (r < 0) serial::write_dec(r); else serial::write_hex(uint64_t(r));
+        serial::write("\n");
+    }
+#endif
     f->rax = uint64_t(r);
     check_killed();
     if (r == -EINTR) {

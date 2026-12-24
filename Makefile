@@ -273,6 +273,7 @@ endif
 ifeq ($(strip $(OVMF)),)
 $(error test-vulkan-loader requires OVMF and both BIOS/UEFI results)
 endif
+$(BUILD)/kernel/runtime/src/core/linux.cpp.o: private KERNEL_FLAGS += -DNEKO_VKPROBE_VM_TRACE
 .PHONY: vulkan-oss-overlay
 vulkan-oss-overlay:
 	bash tests/drivers/nvidia/vkprobe-oss.sh --guest-overlay
