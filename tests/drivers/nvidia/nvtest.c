@@ -10,7 +10,11 @@ struct version { unsigned cmd, reply; char string[64]; };
 #define CHECK_VERSION _IOWR('F', 210, struct version)
 #define CHECK(expr) do { if (!(expr)) { printf("nvtest line %d: %s (errno %d)\n", __LINE__, #expr, errno); return 1; } } while (0)
 
-int main(void) {
+// Only the integration ISO with the stock QEMU machine promises no NVIDIA adapter.
+// Manual invocations on real hardware still check the PCI query bounds.
+int main(int argc, char **argv) {
+    int no_gpu = argc == 2 && !strcmp(argv[1], "--no-gpu");
+    CHECK(argc == 1 || no_gpu);
     int fd = open("/dev/nvidiactl", O_RDWR);
     CHECK(fd >= 0);
     struct version v = {.cmd = '2'};
@@ -27,17 +31,29 @@ int main(void) {
     CHECK(ioctl(fd, CHECK_VERSION, &v) == -1 && errno == EINVAL);
     CHECK(v.reply == 1 && !strcmp(v.string, "620.73.04"));
     CHECK(ioctl(fd, CHECK_VERSION, NULL) == -1 && errno == EFAULT);
-    CHECK(ioctl(fd, _IOWR('F', 210, int), &v) == -1);
-    CHECK(ioctl(fd, _IOWR('F', 200, struct version), &v) == -1);
+    CHECK(ioctl(fd, _IOWR('F', 210, int), &v) == -1 && errno == EOPNOTSUPP);
+    CHECK(ioctl(fd, _IOWR('F', 200, struct version), &v) == -1 && errno == EOPNOTSUPP);
     CHECK(close(fd) == 0);
     fd = open("/dev/drivers/nvidia", O_RDONLY);
     CHECK(fd >= 0);
-    CHECK(ioctl(fd, 0xd021, 0) == EXPECT_FW_MASK);
+    int count = ioctl(fd, 0xd001, 0UL);
+    CHECK(count >= 0);
+    if (no_gpu) {
+        CHECK(count == 0);
+        CHECK(open("/dev/nvidia0", O_RDWR) == -1 && errno == ENOENT);
+    }
+    // The first index after the table must never return a made-up GPU or chip ID.
+    CHECK(ioctl(fd, 0xd002, (unsigned long)count) == -1 && errno == EINVAL);
+    CHECK(ioctl(fd, 0xd020, (unsigned long)count) == -1 && errno == EINVAL);
+    CHECK(ioctl(fd, 0xd021, 0UL) == EXPECT_FW_MASK);
+    CHECK(ioctl(fd, 0xd024, 0UL) == 1);
+    CHECK(ioctl(fd, 0xd026, 0UL) == !!(EXPECT_FW_MASK & 1));
     for (int i = 0; i < 16; ++i) {
         CHECK(ioctl(fd, 0xd022, 0) == 1);
         CHECK(ioctl(fd, 0xd023, 0) == 1);
+        CHECK(ioctl(fd, 0xd025, 0UL) == 1);
     }
     CHECK(close(fd) == 0);
-    puts("nvtest: version negotiation, NVPort, CPU and DMA mappings passed");
+    puts("nvtest: version negotiation, PCI, firmware staging, NVPort, host-page mappings and RM TLS passed");
     return 0;
 }
