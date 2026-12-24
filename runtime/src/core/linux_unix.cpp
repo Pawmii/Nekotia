@@ -62,12 +62,25 @@ void wake(End* e) {
     vfs::notify();
 }
 
-// Waits (g_lock released) until `e` changes; false when the caller is being killed or a signal came.
+void free_end(End* e);
+
+// Hold the actual End while releasing the global lock to sleep. A peer
+// or named listener may close during a wait even though the caller holds
+// its own File. If this was the last End reference, drop it outside g_lock
+// and return false; callers must then not reuse the old endpoint pointer.
 bool wait(End* e) {
+    if (!e->refs || e->refs == UINT32_MAX || e->waiting == UINT32_MAX) return false;
+    ++e->refs;
     ++e->waiting;
     g_lock.unlock();
     bool ok = e->changed.wait_interruptible();
     g_lock.lock();
+    if (--e->refs == 0) {
+        g_lock.unlock();
+        free_end(e);
+        g_lock.lock();
+        return false;
+    }
     return ok;
 }
 
@@ -221,7 +234,8 @@ int64_t send(End* e, const uint8_t* data, uint64_t length, bool block, Passed* f
                     (!files || !files->count || p->passed_count < kMaxPassed);
         if (!fits) {
             if (!block) return done ? int64_t(done) : kErrBusy;
-            if (!wait(p)) return done ? int64_t(done) : kErrInterrupted;
+            if (!wait(p)) return done ? int64_t(done) :
+                (!e->peer || e->peer_gone ? kErrBrokenPipe : kErrInterrupted);
             continue;
         }
         if (first && files && files->count) {
@@ -361,6 +375,12 @@ int64_t connect(uint64_t fd, const char* name, uint32_t length, bool block) {
         if (!wait(listener)) {
             free_end(server);
             return kErrInterrupted;
+        }
+        // The wait keeps listener alive while unlocked; after relock it
+        // may have closed (and the name may now identify a different End).
+        if (listener->closed || !listener->listening) {
+            free_end(server);
+            return kErrNotFound;
         }
     }
     e->peer = server, server->peer = e;
