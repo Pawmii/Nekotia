@@ -102,6 +102,51 @@ static int hardware_report(void) {
     // Report completion is success even when a stage is correctly reported blocked.
     return 0;
 }
+// Run the separate read-only report as a real Linux exec in a stock no-GPU
+// integration guest. A missing target is the expected blocked outcome.
+static int hardware_report_guest_check(void) {
+    int report_pipe[2];
+    CHECK(pipe(report_pipe)==0);
+    pid_t child=fork();
+    CHECK(child>=0);
+    if (!child) {
+        close(report_pipe[0]);
+        if (dup2(report_pipe[1],STDOUT_FILENO)<0) _exit(126);
+        close(report_pipe[1]);
+        char *const args[]={"nvtest","--hardware-report",NULL};
+        execv("/bin/nvtest",args);
+        _exit(127);
+    }
+    CHECK(close(report_pipe[1])==0);
+    char output[1024];
+    size_t used=0;
+    while (used<sizeof(output)-1) {
+        ssize_t got=read(report_pipe[0],output+used,sizeof(output)-1-used);
+        CHECK(got>=0);
+        if (!got) break;
+        used+=(size_t)got;
+    }
+    CHECK(used<sizeof(output)-1 && close(report_pipe[0])==0);
+    output[used]=0;
+    int status;
+    CHECK(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==1);
+    CHECK(strstr(output,"nvhw: RM 620.73.04 tag-prefix ") &&
+          strstr(output,"nvhw: lifecycle=probe/control-only(1 err0)") &&
+          strstr(output,"nvhw: PCI candidates=0 RTX3060=0 unread=0") &&
+          strstr(output,"nvhw: blocked: target missing, ambiguous or unresolved PCI identity"));
+    // Separately read the public shipped header and verify the exact printed prefix.
+    uint8_t header[68];
+    int image=open("/lib/drivers/nvidia.drv",O_RDONLY);
+    CHECK(image>=0 && read(image,header,sizeof(header))==(ssize_t)sizeof(header) &&
+          close(image)==0 && !memcmp(header,"NEKOSYS1",8));
+    char needle[48]="tag-prefix ";
+    for (unsigned i=0;i<8;++i)
+        CHECK(snprintf(needle+11+2*i,sizeof(needle)-11-2*i,"%02x",(unsigned)header[36+i])==2);
+    CHECK(strstr(output,needle));
+    fputs(output,stdout);
+    puts("nvtest: actual hardware-report child verified blocked no-GPU stage");
+    return 0;
+}
 #endif
 
 // Actual pinned system-capability metadata, not capability grants or a
@@ -369,6 +414,9 @@ int main(int argc, char **argv) {
         CHECK(ioctl(fd, 0xd025, 0UL) == 1);
     }
     CHECK(close(fd) == 0);
+#if NEKO_NV_FW_REJECTION == 0
+    if (no_gpu) CHECK(hardware_report_guest_check()==0);
+#endif
     puts("nvtest: version negotiation, PCI, firmware staging, NVPort, host-page mappings and RM TLS passed");
     return 0;
 }
