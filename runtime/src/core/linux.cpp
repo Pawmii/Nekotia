@@ -891,7 +891,8 @@ bool unix_name(uint64_t addr, uint64_t length, char* name, uint32_t& n) {
 }
 
 int64_t unix_address_out(uint64_t addr, uint64_t length_ptr, const char* name, uint32_t n) {
-    if (!addr || !length_ptr) return 0;
+    if (!addr) return 0;
+    if (!length_ptr) return -EFAULT;
     uint32_t capacity;
     if (!get(length_ptr, capacity)) return -EFAULT;
     uint8_t a[2 + unix::kMaxName + 1] = {1, 0};
@@ -906,95 +907,144 @@ struct CmsgHeader {
     int32_t level, type;
 };
 
-// sendmsg/recvmsg on an AF_UNIX socket: data from/to every iovec, files in SCM_RIGHTS.
+// sendmsg/recvmsg on an AF_UNIX socket: one bounded snapshot of each
+// user input, real File refs, and one unpublished receiver reservation.
+// The native subset reports control omission with MSG_CTRUNC, including
+// MSG_PEEK (which never grants a descriptor and does not consume the queue).
 int64_t unix_message(uint64_t fd, uint64_t msg, uint64_t flags, bool sending) {
-    struct {
+    struct Header {
         uint64_t name;
         uint32_t name_length, pad0;
         uint64_t iov, iov_count, control, control_length;
         int32_t flags, pad1;
-    } m;
+    } m{};
+    static_assert(sizeof(Header) == 56 && sizeof(CmsgHeader) == 16);
     if (!get(msg, m)) return -EFAULT;
     if (m.iov_count > 1024) return -EINVAL;
-    bool block = !nonblocking(fd) && !(flags & 0x40);  // MSG_DONTWAIT
     constexpr uint64_t kMax = 128 * 1024;
+    constexpr uint64_t kMaxSendControl = 1024; // <=32 separate aligned SCM_RIGHTS headers
+    constexpr uint64_t kMaxRecvControl = sizeof(CmsgHeader) + unix::kMaxFilesPerMessage * sizeof(int32_t);
+    constexpr int32_t kMsgCTrunc = 8;
+    struct Storage {
+        Iovec* iov = nullptr;
+        uint8_t* data = nullptr;
+        ~Storage() { heap::free(iov); heap::free(data); }
+    } storage;
+    if (m.iov_count) {
+        const uint64_t bytes = m.iov_count * sizeof(Iovec);
+        storage.iov = static_cast<Iovec*>(heap::alloc(bytes));
+        if (!storage.iov) return -ENOMEM;
+        if (!copy_from_user(storage.iov, reinterpret_cast<const void*>(m.iov), bytes)) return -EFAULT;
+    }
     uint64_t total = 0;
     for (uint64_t i = 0; i < m.iov_count; ++i) {
-        Iovec v;
-        if (!get(m.iov + i * sizeof(Iovec), v)) return -EFAULT;
-        total += v.length;
+        if (storage.iov[i].length > uint64_t(INT64_MAX) - total) return -EINVAL;
+        total += storage.iov[i].length;
     }
     if (total > kMax) total = kMax;
-    auto* buffer = static_cast<uint8_t*>(heap::alloc(total ? total : 1));
-    if (!buffer) return -ENOMEM;
-    int64_t r;
+    storage.data = static_cast<uint8_t*>(heap::alloc(total ? total : 1));
+    if (!storage.data) return -ENOMEM;
+    const bool block = !nonblocking(fd) && !(flags & 0x40); // MSG_DONTWAIT
     if (sending) {
         uint64_t at = 0;
         for (uint64_t i = 0; i < m.iov_count && at < total; ++i) {
-            Iovec v;
-            get(m.iov + i * sizeof(Iovec), v);
+            const Iovec& v = storage.iov[i];
             uint64_t n = v.length < total - at ? v.length : total - at;
-            if (n && !copy_from_user(buffer + at, reinterpret_cast<void*>(v.base), n)) {
-                heap::free(buffer);
-                return -EFAULT;
-            }
+            if (n && !copy_from_user(storage.data + at, reinterpret_cast<const void*>(v.base), n)) return -EFAULT;
             at += n;
         }
-        int32_t fds[unix::kMaxFilesPerMessage];
+        int32_t fds[unix::kMaxFilesPerMessage]{};
         uint32_t nfds = 0;
-        for (uint64_t off = 0; m.control && off + sizeof(CmsgHeader) <= m.control_length;) {
-            CmsgHeader h;
-            if (!get(m.control + off, h) || h.length < sizeof(CmsgHeader)) break;
-            if (h.level == 1 && h.type == 1) {  // SOL_SOCKET, SCM_RIGHTS
-                uint32_t count = uint32_t((h.length - sizeof(CmsgHeader)) / 4);
-                for (uint32_t k = 0; k < count && nfds < unix::kMaxFilesPerMessage; ++k)
-                    get(m.control + off + sizeof(CmsgHeader) + k * 4, fds[nfds++]);
+        if (m.control_length) {
+            if (!m.control) return -EFAULT;
+            if (m.control_length < sizeof(CmsgHeader) || m.control_length > kMaxSendControl) return -EINVAL;
+            uint8_t control[kMaxSendControl];
+            if (!copy_from_user(control, reinterpret_cast<const void*>(m.control), m.control_length)) return -EFAULT;
+            for (uint64_t off = 0; off < m.control_length;) {
+                uint64_t remain = m.control_length - off;
+                if (remain < sizeof(CmsgHeader)) return -EINVAL;
+                CmsgHeader h{};
+                mem::copy(&h, control + off, sizeof(h));
+                if (h.length < sizeof(h) || h.length > remain) return -EINVAL;
+                if (h.level != 1 || h.type != 1) return -EOPNOTSUPP; // only SOL_SOCKET/SCM_RIGHTS
+                uint64_t payload = h.length - sizeof(h);
+                if (!payload || (payload % sizeof(int32_t)) ||
+                    payload / sizeof(int32_t) > unix::kMaxFilesPerMessage - nfds) return -EINVAL;
+                mem::copy(fds + nfds, control + off + sizeof(h), payload);
+                nfds += uint32_t(payload / sizeof(int32_t));
+                // The last header may use CMSG_LEN rather than CMSG_SPACE;
+                // any short final alignment padding is not another header.
+                uint64_t step = (h.length + 7) & ~7ull;
+                off += step < remain ? step : remain;
             }
-            off += (h.length + 7) & ~7ull;
         }
-        r = unix::send_message(fd, buffer, total, fds, nfds, block);
-        if (r == kErrBrokenPipe && !(flags & 0x4000)) signal(self()->pid, kSigPipe);  // unless MSG_NOSIGNAL
-    } else {
-        uint32_t capacity = m.control && m.control_length > sizeof(CmsgHeader) ? uint32_t((m.control_length - sizeof(CmsgHeader)) / 4) : 0;
-        if (capacity > unix::kMaxFilesPerMessage) capacity = unix::kMaxFilesPerMessage;
-        FdRef received[unix::kMaxFilesPerMessage];
-        uint32_t nfds = 0;
-        uint32_t fd_flags = (flags & 0x40000000) ? 0x80000 : 0;  // MSG_CMSG_CLOEXEC
-        r = unix::receive_message(fd, buffer, total, received, nfds, capacity, fd_flags, block, flags & 2);
-        if (r >= 0) {
-            uint64_t at = 0;
-            for (uint64_t i = 0; i < m.iov_count && at < uint64_t(r); ++i) {
-                Iovec v;
-                get(m.iov + i * sizeof(Iovec), v);
-                uint64_t n = v.length < uint64_t(r) - at ? v.length : uint64_t(r) - at;
-                if (n && !copy_to_user(reinterpret_cast<void*>(v.base), buffer + at, n)) {
-                    r = -EFAULT;
-                    break;
-                }
-                at += n;
-            }
-            uint64_t control_used = 0;
-            if (r >= 0 && nfds && m.control) {
-                CmsgHeader h{sizeof(CmsgHeader) + nfds * 4, 1, 1};
-                int32_t fds[unix::kMaxFilesPerMessage];
-                for (uint32_t i = 0; i < nfds; ++i) fds[i] = int32_t(received[i].fd);
-                if (!put(m.control, h) ||
-                    !copy_to_user(reinterpret_cast<void*>(m.control + sizeof(CmsgHeader)), fds, nfds * 4))
-                    r = -EFAULT;
-                control_used = (h.length + 7) & ~7ull;
-            }
-            int32_t no_flags = 0;
-            if (r >= 0 && (!put(msg + 40, control_used) || !put(msg + 48, no_flags) ||
-                (m.name && !put(msg + 8, uint32_t(2))))) r = -EFAULT;
-        }
-        // Ordinary descriptors are published before final control copyout;
-        // a sibling's independently acquired alias is not revoked. Never
-        // use this path for authority issuance; rollback exact own slots only.
-        if (r < 0)
-            for (uint32_t i = 0; i < nfds; ++i) fd_close_exact(received[i]);
+        if (nfds && !total) return -EINVAL; // no orphaned rights-only queue record
+        int64_t r = unix::send_message(fd, storage.data, total, fds, nfds, block);
+        if (r == kErrBrokenPipe && !(flags & 0x4000)) signal(self()->pid, kSigPipe);
+        return r == kErrBusy ? -EAGAIN : ret(r);
     }
-    heap::free(buffer);
-    return r < 0 ? (r == kErrBusy ? -EAGAIN : ret(r)) : r;
+
+    uint32_t capacity = 0;
+    if (m.control && m.control_length >= sizeof(CmsgHeader) + sizeof(int32_t)) {
+        uint64_t slots = (m.control_length - sizeof(CmsgHeader)) / sizeof(int32_t);
+        capacity = slots > unix::kMaxFilesPerMessage ? unix::kMaxFilesPerMessage : uint32_t(slots);
+        // Header/name outputs happen after control bytes; don't permit them
+        // to overlap and overwrite a successfully returned descriptor number.
+        uint64_t control_bytes = (sizeof(CmsgHeader) + uint64_t(capacity) * 4 + 7) & ~7ull;
+        if (control_bytes > m.control_length) control_bytes = m.control_length;
+        auto valid_range = [](uint64_t a, uint64_t n) { return a < kUserEnd && n <= kUserEnd - a; };
+        const uint64_t name_bytes = m.name_length < 2 ? m.name_length : 2;
+        if (!valid_range(m.control, control_bytes) || !valid_range(msg, sizeof(Header)) ||
+            (m.name && !valid_range(m.name, name_bytes))) return -EFAULT;
+        auto disjoint = [](uint64_t a, uint64_t n, uint64_t b, uint64_t len) {
+            return !n || !len || a + n <= b || b + len <= a;
+        };
+        if (!disjoint(m.control, control_bytes, msg, sizeof(Header)) ||
+            (m.name && !disjoint(m.control, control_bytes, m.name, name_bytes))) return -EINVAL;
+    }
+    FdReservation received;
+    bool control_truncated = false;
+    uint32_t fd_flags = (flags & 0x40000000) ? 0x80000 : 0; // MSG_CMSG_CLOEXEC
+    int64_t r = unix::receive_message(fd, storage.data, total, &received, capacity, fd_flags,
+                                      block, flags & 2, control_truncated);
+    if (r < 0) return r == kErrBusy ? -EAGAIN : ret(r);
+    if (uint64_t(r) > total) return -EIO;
+    uint64_t at = 0;
+    for (uint64_t i = 0; i < m.iov_count && at < uint64_t(r); ++i) {
+        const Iovec& v = storage.iov[i];
+        uint64_t n = v.length < uint64_t(r) - at ? v.length : uint64_t(r) - at;
+        if (n && !copy_to_user(reinterpret_cast<void*>(v.base), storage.data + at, n)) return -EFAULT;
+        at += n;
+    }
+    uint64_t control_used = 0;
+    const uint32_t nfds = received.size();
+    if (nfds) {
+        // Copy only initialized bytes including any reported alignment pad.
+        // CMSG_LEN without full padding is legal and never overreported.
+        alignas(8) uint8_t control[kMaxRecvControl + 7]{};
+        CmsgHeader h{sizeof(CmsgHeader) + uint64_t(nfds) * sizeof(int32_t), 1, 1};
+        mem::copy(control, &h, sizeof(h));
+        for (uint32_t i = 0; i < nfds; ++i) {
+            int32_t value = received.fd(i);
+            mem::copy(control + sizeof(h) + i * sizeof(value), &value, sizeof(value));
+        }
+        control_used = (h.length + 7) & ~7ull;
+        if (control_used > m.control_length) control_used = m.control_length;
+        if (control_used < h.length || !copy_to_user(reinterpret_cast<void*>(m.control), control, control_used)) return -EFAULT;
+    }
+    int32_t output_flags = control_truncated ? kMsgCTrunc : 0;
+    if (m.name) {
+        const uint16_t family = 1; // unnamed AF_UNIX endpoint
+        uint64_t n = m.name_length < sizeof(family) ? m.name_length : sizeof(family);
+        if ((n && !copy_to_user(reinterpret_cast<void*>(m.name), &family, n)) ||
+            !put(msg + offsetof(Header, name_length), uint32_t(sizeof(family)))) return -EFAULT;
+    }
+    if (!put(msg + offsetof(Header, control_length), control_used) ||
+        !put(msg + offsetof(Header, flags), output_flags)) return -EFAULT;
+    // All actual data/control/name/header outputs succeeded. Only now
+    // publish all reserved ordinary descriptors, with their final flags.
+    int64_t committed = received.commit();
+    return committed < 0 ? ret(committed) : r;
 }
 
 int64_t do_connect(uint64_t fd, uint64_t addr, uint64_t length) {
@@ -1052,13 +1102,13 @@ int64_t do_listen(uint64_t fd) {
 
 int64_t do_accept(uint64_t fd, uint64_t addr, uint64_t length_ptr, uint64_t flags) {
     if (unix::is_unix(fd)) {
-        FdRef accepted;
+        FdReservation accepted;
         int64_t r = unix::accept(fd, uint32_t(flags), !nonblocking(fd), accepted);
-        if (r >= 0) {
-            int64_t e = unix_address_out(addr, length_ptr, "", 0);
-            if (e < 0) { fd_close_exact(accepted); return e; }
-        }
-        return r == kErrBusy ? -EAGAIN : ret(r);
+        if (r < 0) return r == kErrBusy ? -EAGAIN : ret(r);
+        int64_t e = unix_address_out(addr, length_ptr, "", 0);
+        if (e < 0) return e;
+        e = accepted.commit();
+        return e < 0 ? ret(e) : r;
     }
     SocketView s(fd);
     if (!s || s->kind != kTcp) return -EINVAL;
@@ -1098,8 +1148,8 @@ int64_t unix_simple(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t flag
                                                                         : kErrBadAddress;
         if (r == kErrBrokenPipe && !(flags & 0x4000)) signal(self()->pid, kSigPipe);
     } else {
-        uint32_t nfds = 0;
-        r = unix::receive_message(fd, data, total, nullptr, nfds, 0, 0, block, flags & 2);
+        bool control_truncated = false;
+        r = unix::receive_message(fd, data, total, nullptr, 0, 0, block, flags & 2, control_truncated);
         if (r > 0 && !copy_to_user(reinterpret_cast<void*>(buffer), data, uint64_t(r))) r = kErrBadAddress;
     }
     heap::free(data);
@@ -1758,15 +1808,17 @@ uint64_t dispatch(SyscallFrame* f) {
                 r = -EOPNOTSUPP;
                 break;
             }
-            FdRef a_ref, b_ref;
-            r = ret(unix::pair(int(b & 0xF), uint32_t(b), a_ref, b_ref));
+            uint64_t kind = b & 0xF;
+            if ((kind != 1 && kind != 2 && kind != 5) || (b & ~(0xFull | 0x800ull | 0x80000ull)) || c) {
+                r = -EINVAL;
+                break;
+            }
+            FdReservation reserved;
+            r = ret(unix::pair(int(kind), uint32_t(b), reserved));
             if (r == 0) {
-                int32_t fds[2] = {int32_t(a_ref.fd), int32_t(b_ref.fd)};
-                if (!copy_to_user(reinterpret_cast<void*>(d), fds, sizeof(fds))) {
-                    fd_close_exact(a_ref);
-                    fd_close_exact(b_ref);
-                    r = -EFAULT;
-                }
+                int32_t fds[2] = {reserved.fd(0), reserved.fd(1)};
+                if (!copy_to_user(reinterpret_cast<void*>(d), fds, sizeof(fds))) r = -EFAULT;
+                else r = ret(reserved.commit());
             }
             break;
         }

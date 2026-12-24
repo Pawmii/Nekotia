@@ -80,8 +80,6 @@ constexpr uint8_t linux_fd_flags(uint32_t flags) {
 // separate checked reference to the actual published slot for exact rollback.
 int64_t install(vfs::File* f, uint32_t from, uint8_t flags = 0,
                 Process::LinuxSocket socket = {}, FdRef* capture = nullptr);
-int64_t install_pair(vfs::File* first, vfs::File* second, uint8_t flags,
-                     FdRef& first_ref, FdRef& second_ref);
 int64_t duplicate(uint64_t from_fd, uint32_t min_fd, uint8_t flags);
 int64_t duplicate_to(uint64_t from_fd, uint64_t target, uint8_t flags);
 bool fd_snapshot(const FdRef& ref, uint8_t* flags, uint32_t* dir, Process::LinuxSocket* socket);

@@ -1775,39 +1775,6 @@ int64_t install(vfs::File* f, uint32_t from, uint8_t flags,
     return e;
 }
 
-int64_t install_pair(vfs::File* first, vfs::File* second, uint8_t flags,
-                     FdRef& first_ref, FdRef& second_ref) {
-    Process* p = fd_current();
-    int64_t e = kErrBadArgument;
-    if (p && first && second && !first_ref.file && !second_ref.file && &first_ref != &second_ref) {
-        sync::ScopedLock guard(p->lock);
-        uint32_t a = kMaxFiles, b = kMaxFiles;
-        for (uint32_t i = 0; i < kMaxFiles; ++i) {
-            if (!slot_free(p, i)) continue;
-            if (a == kMaxFiles) a = i;
-            else { b = i; break; }
-        }
-        e = kErrTooManyFiles;
-        if (b != kMaxFiles) {
-            e = kErrLimit;
-            if (slot_can_publish(p, 2)) {
-                vfs::File* ah = vfs::try_dup(first);
-                vfs::File* bh = ah ? vfs::try_dup(second) : nullptr;
-                if (ah && bh) {
-                    publish_slot(p, a, first, flags);
-                    publish_slot(p, b, second, flags);
-                    record_ref_locked(p, a, ah, first_ref);
-                    record_ref_locked(p, b, bh, second_ref);
-                    return 0;
-                }
-                vfs::close(ah); // caller still owns first
-            }
-        }
-    }
-    vfs::close(first);
-    vfs::close(second);
-    return e;
-}
 
 int64_t duplicate(uint64_t from_fd, uint32_t min_fd, uint8_t flags) {
     Process* p = fd_current();

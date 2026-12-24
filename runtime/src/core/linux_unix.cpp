@@ -183,7 +183,8 @@ uint32_t readable(End* e, uint64_t want) {
 }
 
 // Reads into kernel memory; `files` (when not null) gets the files of the message the read starts at.
-int64_t receive(End* e, uint8_t* out, uint64_t length, bool block, Passed* files, bool peek) {
+int64_t receive(End* e, uint8_t* out, uint64_t length, bool block, Passed* files, bool peek,
+                bool* peek_passed = nullptr) {
     sync::ScopedLock guard(g_lock);
     for (;;) {
         if (used(e)) break;
@@ -195,12 +196,18 @@ int64_t receive(End* e, uint8_t* out, uint64_t length, bool block, Passed* files
     if (files) files->count = 0;
     if (e->passed_count) {
         Passed& p = e->passed[e->passed_head];
-        if (p.at == e->read_pos && !peek) {
-            if (files) *files = p;
-            else drop_passed(p);
-            p.count = 0;
-            e->passed_head = (e->passed_head + 1) % kMaxPassed;
-            --e->passed_count;
+        if (p.at == e->read_pos) {
+            if (peek) {
+                // This bounded native subset never installs FDs on peek;
+                // report omitted control while leaving the real queue intact.
+                if (peek_passed) *peek_passed = p.count != 0;
+            } else {
+                if (files) *files = p;
+                else drop_passed(p);
+                p.count = 0;
+                e->passed_head = (e->passed_head + 1) % kMaxPassed;
+                --e->passed_count;
+            }
         }
     }
     uint32_t record = e->type != 1 && e->record_count ? e->records[e->record_head] : 0;
@@ -292,7 +299,7 @@ int64_t create(int type, uint32_t flags) {
     return sys::install(f, 0, sys::linux_fd_flags(flags));
 }
 
-int64_t pair(int type, uint32_t flags, FdRef& a_ref, FdRef& b_ref) {
+int64_t pair(int type, uint32_t flags, FdReservation& reserved) {
     End* a = new_end(type);
     End* b = new_end(type);
     if (!a || !b) {
@@ -306,7 +313,9 @@ int64_t pair(int type, uint32_t flags, FdRef& a_ref, FdRef& b_ref) {
     if (!fb) { vfs::close(fa); free_end(b); return kErrNoMemory; }
     a->peer = b, b->peer = a;
     a->refs = b->refs = 2; // both actual File objects and mutual peer references
-    return sys::install_pair(fa, fb, sys::linux_fd_flags(flags), a_ref, b_ref);
+    vfs::File* files[] = {fa, fb};
+    int64_t r = reserved.reserve(files, 2, sys::linux_fd_flags(flags));
+    return r < 0 ? r : 0;
 }
 
 int64_t bind(uint64_t fd, const char* name, uint32_t length) {
@@ -400,7 +409,7 @@ int64_t connect(uint64_t fd, const char* name, uint32_t length, bool block) {
     return 0;
 }
 
-int64_t accept(uint64_t fd, uint32_t flags, bool block, FdRef& accepted) {
+int64_t accept(uint64_t fd, uint32_t flags, bool block, FdReservation& accepted) {
     FdRef held;
     End* l = end_of(fd, held);
     if (!l) return kErrBadFd;
@@ -424,7 +433,8 @@ int64_t accept(uint64_t fd, uint32_t flags, bool block, FdRef& accepted) {
         end_release(s);
         return kErrNoMemory;
     }
-    return sys::install(f, 0, sys::linux_fd_flags(flags), {}, &accepted);
+    int64_t r = accepted.reserve(&f, 1, sys::linux_fd_flags(flags));
+    return r < 0 ? r : accepted.fd(0);
 }
 
 int64_t shutdown(uint64_t fd, int how) {
@@ -446,37 +456,43 @@ int64_t send_message(uint64_t fd, const uint8_t* data, uint64_t length, const in
     FdRef held;
     End* e = end_of(fd, held);
     if (!e) return kErrBadFd;
+    if (nfds > kMaxFilesPerMessage || (nfds && (!length || !fds))) return kErrBadArgument;
     Passed files{};
-    for (uint32_t i = 0; i < nfds && i < kMaxFilesPerMessage; ++i) {
-        files.files[i] = sys::take(uint64_t(fds[i]));
-        if (!files.files[i]) {
-            drop_passed(files);
-            return kErrBadFd;
-        }
-        files.count = i + 1;
-    }
+    // Collect real checked references from one slot-table snapshot, never
+    // queue a numeric fd or partially initialized ancillary field.
+    if (!sys::take_many(fds, files.files, nfds)) return kErrBadFd;
+    files.count = nfds;
     int64_t r = send(e, data, length, block, &files);
     if (files.count) drop_passed(files);  // not sent (error): give the references back
     return r;
 }
 
-int64_t receive_message(uint64_t fd, uint8_t* data, uint64_t length, FdRef* received, uint32_t& nfds, uint32_t capacity,
-                        uint32_t fd_flags, bool block, bool peek) {
+int64_t receive_message(uint64_t fd, uint8_t* data, uint64_t length, FdReservation* reserved,
+                        uint32_t capacity, uint32_t fd_flags, bool block, bool peek, bool& control_truncated) {
+    control_truncated = false;
     FdRef held;
     End* e = end_of(fd, held);
     if (!e) return kErrBadFd;
+    if (capacity > kMaxFilesPerMessage || (reserved && reserved->size())) return kErrBadArgument;
+    if (!length) return 0; // zero receive must not dequeue attached Files
     Passed files{};
-    int64_t r = receive(e, data, length, block, &files, peek);
-    nfds = 0;
-    for (uint32_t i = 0; i < files.count; ++i) {
-        if (r < 0 || !received || nfds >= capacity) {  // no room or receive failure
-            vfs::close(files.files[i]);
-            continue;
-        }
-        int64_t n = sys::install(files.files[i], 0, sys::linux_fd_flags(fd_flags), {}, &received[nfds]);
-        if (n >= 0) ++nfds;
+    int64_t r = receive(e, data, length, block, &files, peek, &control_truncated);
+    if (r < 0) {
+        drop_passed(files);
+        return r;
     }
-    return r;
+    const uint32_t count = files.count;
+    const uint32_t offered = !peek && reserved ? (capacity < count ? capacity : count) : 0;
+    uint32_t retained = 0;
+    if (offered) {
+        // Consumes the prefix on every outcome. A short/full fd table may
+        // truncate ordinary SCM_RIGHTS but cannot silently publish extras.
+        int64_t n = reserved->reserve(files.files, offered, sys::linux_fd_flags(fd_flags), true);
+        if (n > 0) retained = uint32_t(n);
+    }
+    for (uint32_t i = offered; i < count; ++i) vfs::close(files.files[i]);
+    control_truncated |= retained < count;
+    return r; // final data + control + header copies precede caller's commit
 }
 
 bool peer_credentials(uint64_t fd, uint32_t& pid) {
