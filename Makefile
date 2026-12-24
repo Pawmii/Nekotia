@@ -449,6 +449,53 @@ $(error mixed-RAM fixture requires standard test devices and scratch disks)
 endif
 endif
 
+# Actual nested conventional PCI fixture behind a PCIe root port and an
+# independent unused sibling. The ordinary root pci-testdev remains unchanged.
+override NV_PCI_ROUTE_DEVICES := -device pcie-root-port,bus=pcie.0,addr=0x8,id=route-root,slot=8,chassis=8 \
+    -device pcie-pci-bridge,bus=route-root,addr=0x0,id=route-pci \
+    -device pci-testdev,bus=route-pci,addr=0x1 \
+    -device pcie-root-port,bus=pcie.0,addr=0x9,id=route-sibling,slot=9,chassis=9
+.PHONY: test-nvidia-pci-route
+test-nvidia-pci-route:
+	$(MAKE) BUILD=build/nvidia-pci-route NVIDIA=1 NVIDIA_FW_DIR= NV_PCI_ROUTE_SMOKE=1 TEST_MACHINE=q35 TEST_MEMORY=256M build/nvidia-pci-route/drivers/nvidia.sys check-nvidia test
+	@set -eu; for mode in bios uefi; do log=build/nvidia-pci-route/test-$$mode.log; \
+	    test "$$(grep -aFc 'nvtest: native PCI upstream route status 2 (actual PCIe ancestor route; read-only, no DMA grant)' "$$log")" = 1; \
+	    test "$$(grep -aFc 'nvtest: strict actual nested PCIe route and unrelated sibling denial verified' "$$log")" = 1; \
+	    test "$$(grep -aFc '[nvidia] actual PCIe ancestor route and read-only host/bridge provenance verified; foreign reads rejected' "$$log")" = 2; \
+	    if grep -aEq 'native PCI upstream route unavailable|actual flat PCI fixture host route verified' "$$log"; then exit 1; fi; done
+
+ifeq ($(BUILD),build/nvidia-pci-route)
+ifneq ($(NV_PCI_ROUTE_SMOKE),1)
+$(error isolated PCI route build requires NV_PCI_ROUTE_SMOKE=1)
+endif
+endif
+ifeq ($(NV_PCI_ROUTE_SMOKE),1)
+ifneq ($(NVIDIA):$(BUILD):$(TEST_MACHINE):$(TEST_MEMORY),1:build/nvidia-pci-route:q35:256M)
+$(error PCI route fixture requires its isolated standard Q35 NVIDIA integration test)
+endif
+ifeq ($(strip $(OVMF)),)
+$(error PCI route fixture requires both BIOS and UEFI)
+endif
+ifeq ($(filter test,$(MAKECMDGOALS)),)
+$(error PCI route fixture requires the complete integration test)
+endif
+ifneq ($(filter-out test check-nvidia $(BUILD)/drivers/nvidia.sys,$(MAKECMDGOALS)),)
+$(error PCI route fixture cannot build an ordinary ISO or unrelated target)
+endif
+ifneq ($(filter 1,$(NV_PRIVATE_STACK) $(NV_PRIVATE_GL_STACK) $(NV_PRIVATE_COMPOSE_STACK) $(NV_DMAR_SMOKE) $(NV_HEADLESS_SMOKE) $(NV_LOADER_SMOKE) $(NV_COMPOSE_IPC_SMOKE) $(NV_EGL_LOADER_SMOKE) $(NV_MMIO_SMOKE) $(NV_DMA_PREFLIGHT) $(NV_MIXED_RAM_SMOKE)),)
+$(error PCI route fixture cannot combine with other special/private stacks)
+endif
+ifneq ($(strip $(DEADLINE_PROFILE) $(NV_FW_REJECTION) $(NVIDIA_FW_DIR)),)
+$(error PCI route fixture cannot include other diagnostic profiles or GPU firmware)
+endif
+ifneq ($(words $(QEMU)),1)
+$(error PCI route fixture requires one QEMU executable, not extra device flags)
+endif
+ifneq ($(filter-out undefined,$(foreach v,TEST_FLAGS TEST_DISK_FLAGS TEST_NV_BAR_FIXTURE TEST_DEADLINE_FLAGS TEST_MMIO_FLAGS TEST_NIC TEST_DISK TEST_FAT TEST_SATA TEST_NVME TEST_USB,$(origin $(v)))),)
+$(error PCI route fixture requires only its own approved device chain and standard test devices)
+endif
+endif
+
 # Writable MMIO is enabled at compile time only for the tightly gated,
 # non-NVIDIA boot fixture. No real GPU, pass-through, or normal ISO target.
 .PHONY: test-owned-mmio
@@ -651,6 +698,7 @@ $(BUILD)/initrd.tar: $(DRIVER_FILES) $(DRIVER_LICENSES) $(NV_FIRMWARE) $(USER_BI
 	$(if $(NV_REJECT_LABEL),mkdir -p $(BUILD)/initrd_root/etc && printf 'NVIDIA rejection fixture only\n' > $(BUILD)/initrd_root/etc/nvidia-fw-reject-$(NV_REJECT_LABEL)-test)
 	$(if $(filter 1,$(NV_HEADLESS_SMOKE)),mkdir -p $(BUILD)/initrd_root/etc && printf 'Headless PCI fixture only\n' > $(BUILD)/initrd_root/etc/nvidia-headless-reservation-test)
 	$(if $(filter 1,$(NV_MIXED_RAM_SMOKE)),mkdir -p $(BUILD)/initrd_root/etc && printf 'Mixed native RAM fixture only\n' > $(BUILD)/initrd_root/etc/nvidia-mixed-ram-test)
+	$(if $(filter 1,$(NV_PCI_ROUTE_SMOKE)),mkdir -p $(BUILD)/initrd_root/etc && printf 'Nested PCI route fixture only\n' > $(BUILD)/initrd_root/etc/nvidia-pci-route-test)
 	tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf $@ -C $(BUILD)/initrd_root .
 	$(if $(filter 1,$(NV_PRIVATE_STACK)),tar --concatenate --file=$@ build/nvidia-userspace-overlay.tar)
 	$(if $(filter 1,$(NV_PRIVATE_GL_STACK)),tar --concatenate --file=$@ build/nvidia-gl-userspace-overlay.tar)
@@ -744,7 +792,7 @@ TEST_FLAGS ?= -M $(TEST_MACHINE) -cpu qemu64,+smep,+smap -m $(TEST_MEMORY) -smp 
               -audiodev none,id=snd0 -device ich9-intel-hda -device hda-output,audiodev=snd0 \
               -device isa-debug-exit,iobase=0xf4,iosize=0x04
 # A BAR with no driver to race or display to corrupt. Never attaches on a normal boot.
-TEST_NV_BAR_FIXTURE = $(if $(filter 1,$(NVIDIA)),-device pci-testdev) $(if $(filter 1,$(NV_DMAR_SMOKE)),-device intel-iommu) $(if $(filter 1,$(NV_HEADLESS_SMOKE)),-vga none)
+TEST_NV_BAR_FIXTURE = $(if $(filter 1,$(NVIDIA)),$(if $(filter 1,$(NV_PCI_ROUTE_SMOKE)),$(NV_PCI_ROUTE_DEVICES),-device pci-testdev)) $(if $(filter 1,$(NV_DMAR_SMOKE)),-device intel-iommu) $(if $(filter 1,$(NV_HEADLESS_SMOKE)),-vga none)
 TEST_DEADLINE_FLAGS = $(if $(DEADLINE_PROFILE),-accel tcg $(if $(filter deadline-test,$(DEADLINE_PROFILE)),-global hpet.msi=on,$(if $(filter deadline-no-fsb-test,$(DEADLINE_PROFILE)),-global hpet.msi=off)))
 TEST_MMIO_FLAGS = $(if $(filter 1,$(NV_MMIO_SMOKE)),-accel tcg -vga none -device pci-testdev)
 TEST_TIMEOUT ?= 60

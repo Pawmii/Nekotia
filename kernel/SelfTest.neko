@@ -1377,6 +1377,7 @@ public static unsafe class SelfTest
                   Vfs.Exists("/etc/nvidia-fw-reject-ucodes-test") ? "--reject-ucodes" :
                   Vfs.Exists("/etc/nvidia-headless-reservation-test") ? "--headless-reservation" :
                   Vfs.Exists("/etc/nvidia-mixed-ram-test") ? "--mixed-ram" :
+                  Vfs.Exists("/etc/nvidia-pci-route-test") ? "--pci-route" :
                   Vfs.Exists("/etc/nvidia-intel-dmar-test") ? "--intel-dmar" : "--no-gpu") == 0,
                   "NVIDIA: Linux ioctl, PCI bounds, firmware, NVPort and DMA buffer lifetime");
     }

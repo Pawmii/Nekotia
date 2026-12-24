@@ -605,7 +605,8 @@ int main(int argc, char **argv) {
     int intel_dmar = argc == 2 && !strcmp(argv[1], "--intel-dmar");
     int headless = argc==2 && !strcmp(argv[1],"--headless-reservation");
     int mixed_ram = argc==2 && !strcmp(argv[1],"--mixed-ram");
-    int no_gpu = mixed_ram || headless || intel_dmar || (argc == 2 && !strcmp(argv[1], "--no-gpu"));
+    int pci_route = argc==2 && !strcmp(argv[1],"--pci-route");
+    int no_gpu = pci_route || mixed_ram || headless || intel_dmar || (argc == 2 && !strcmp(argv[1], "--no-gpu"));
     int expected_fw = EXPECT_FW_MASK;
 #if NEKO_NV_FW_REJECTION == 1 || NEKO_NV_FW_REJECTION == 2
     _Static_assert(EXPECT_FW_MASK==3, "rejection profile must contain both input firmware files");
@@ -628,6 +629,13 @@ int main(int argc, char **argv) {
         static const char expected_marker[]="Mixed native RAM fixture only\n";
         char marker_buf[sizeof(expected_marker)];
         int marker=open("/etc/nvidia-mixed-ram-test",O_RDONLY);
+        CHECK(marker>=0 && read(marker,marker_buf,sizeof(marker_buf))==(ssize_t)(sizeof(expected_marker)-1) &&
+              !memcmp(marker_buf,expected_marker,sizeof(expected_marker)-1) && close(marker)==0);
+    }
+    if (pci_route) {
+        static const char expected_marker[]="Nested PCI route fixture only\n";
+        char marker_buf[sizeof(expected_marker)];
+        int marker=open("/etc/nvidia-pci-route-test",O_RDONLY);
         CHECK(marker>=0 && read(marker,marker_buf,sizeof(marker_buf))==(ssize_t)(sizeof(expected_marker)-1) &&
               !memcmp(marker_buf,expected_marker,sizeof(expected_marker)-1) && close(marker)==0);
     }
@@ -782,6 +790,10 @@ int main(int argc, char **argv) {
         // is reported explicitly, never as a successful mediated path.
         int route=ioctl(fd,0xd057,0UL);
         CHECK(route>=0 && route<=2);
+        if (pci_route) {
+            CHECK(route==2 && ioctl(fd,0xd057,1UL)==2);
+            puts("nvtest: strict actual nested PCIe route and unrelated sibling denial verified");
+        }
         CHECK(ioctl(fd,0xd057,2UL)==-1 && errno==EINVAL);
         printf("nvtest: native PCI upstream route status %d (%s; read-only, no DMA grant)\n",
                route,route==2?"actual PCIe ancestor route":route==1?"actual flat host route":"unavailable");
