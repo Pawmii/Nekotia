@@ -105,7 +105,7 @@ $(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o &: $(NV_ROOT)/.ready drivers/nvidia/rm.m
 	cp $(NV_RM)/_out/neko/probe.o $(MOD)/nvidia.rm.o
 	cp $(NV_RM)/_out/neko/neko-runtime.o $(MOD)/nvidia.port.o
 
-$(MOD)/nvidia.os.o: drivers/nvidia/os.cpp drivers/nvidia/port.h
+$(MOD)/nvidia.os.o: drivers/nvidia/os.cpp drivers/nvidia/port.h drivers/nvidia/rm_work_os.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
@@ -183,11 +183,24 @@ $(MOD)/nvidia.prelink $(MOD)/nvidia.drv: $(NV_DRIVER_OBJECTS)
 # signed release, and retain the failed combined-link diagnostics if any.
 NV_NATIVE_AUDIT := $(abspath $(BUILD)/audit/native)
 NV_NATIVE_VENDOR := $(NV_NATIVE_AUDIT)/vendor-objects
+# Full-RM queue transport deliberately excluded from NV_DRIVER_OBJECTS and
+# the shipped C aggregate. Only the real non-shippable raw closure consumes
+# these objects, with additional lifecycle roots in a distinct measurement.
+NV_RAW_ONLY_WORK := $(NV_NATIVE_VENDOR)/rm_work_os.o $(NV_NATIVE_AUDIT)/nvidia.rm_work_os.o
+NV_RAW_WORK_ROOTS := os_queue_work_item os_flush_work_queue os_is_queue_flush_ongoing \
+    neko_nv_rm_execute_deferred neko_nv_rm_work_activate_after_init \
+    neko_nv_rm_work_drain_before_shutdown neko_nv_rm_work_shutdown_complete \
+    neko_nv_rm_work_attach neko_nv_rm_work_detach
+
+$(NV_NATIVE_AUDIT)/nvidia.rm_work_os.o: drivers/nvidia/rm_work_os.cpp drivers/nvidia/rm_work_os.h drivers/nvidia/rm_work_os.hpp drivers/nvidia/port.h
+	@mkdir -p $(@D)
+	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
+
 # Original adapter C objects prior to the release links' section GC. Keep
 # these separate from vendor source units and from actual retained exports.
 NV_RAW_ADAPTERS := $(addprefix $(NV_RM)/_out/neko/,bridge.o osapi-native.o kernel-gsp-native.o nvlog-printf-native.o nvassert-early.o log_format.o log_sink.o port.o pages.o gsp.o rm_start.o rm_start_hal.o log_boot.o registry_boot.o pci.o mmio.o adapter_state.o nvlink_os.o process_os.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o spdm_os.o mbedtls-aes.o mbedtls-block_cipher.o mbedtls-gcm.o mbedtls-md.o mbedtls-sha256.o mbedtls-sha512.o mbedtls-hkdf.o mbedtls-constant_time.o mbedtls-platform_util.o)
 .PHONY: audit-native-rm
-audit-native-rm: $(MOD)/nvidia.sys $(MOD)/nvidia.prelink $(NV_ROOT)/.ready
+audit-native-rm: $(MOD)/nvidia.sys $(MOD)/nvidia.prelink $(NV_ROOT)/.ready $(NV_NATIVE_AUDIT)/nvidia.rm_work_os.o
 	@mkdir -p $(NV_NATIVE_VENDOR)
 	$(MAKE) -C $(NV_RM) -f Makefile -f $(NV_LOCAL)/audit_native.mk NV_BUILD_HOST=nekotia \
 		NEKO_NV=$(NV_LOCAL) NV_AUTO_DEPEND=0 OUTPUTDIR=$(NV_NATIVE_VENDOR) OUTPUTDIR_ABSOLUTE=$(NV_NATIVE_VENDOR) audit-native-startup
@@ -196,7 +209,9 @@ audit-native-rm: $(MOD)/nvidia.sys $(MOD)/nvidia.prelink $(NV_ROOT)/.ready
 		--vendor $(NV_NATIVE_VENDOR)/startup-native.audit.o --vendor-manifest $(NV_NATIVE_VENDOR)/vendor-native.objects \
 		--source-dir $(NV_LOCAL) --prelink $(MOD)/nvidia.prelink \
 		--final $(MOD)/nvidia.elf --kernel-ld $(MOD)/kernel.ld \
-		$(foreach obj,$(NV_RAW_ADAPTERS),--raw-provider $(obj)) $(NV_DRIVER_OBJECTS)
+		$(foreach obj,$(NV_RAW_ADAPTERS),--raw-provider $(obj)) \
+		$(foreach obj,$(NV_RAW_ONLY_WORK),--raw-only-provider $(obj)) \
+		$(foreach root,$(NV_RAW_WORK_ROOTS),--raw-extra-root $(root)) $(NV_DRIVER_OBJECTS)
 
 # Both artifacts are signed NEKOSYS1 modules. The boot catalog uses the Unix .drv name.
 $(MOD)/nvidia.sys: $(MOD)/nvidia.drv $(MOD)/NVIDIA.COPYING $(MOD)/MBEDTLS.LICENSE

@@ -1,14 +1,19 @@
 # Diagnostic only: build every pinned upstream unit with native x86-64
 # codegen (identical portability flags to rm.mk), in an isolated output dir.
-# No Nekotia adapter sources, Linux .ko, release image or signing target.
+# No Linux .ko, release image or signing target. The raw-only native work
+# adapter below is a separate input, never a vendor unit or shipping object.
 CFLAGS += -I. -fno-asynchronous-unwind-tables -fno-unwind-tables
 CFLAGS += -fcf-protection=none -mindirect-branch=thunk-inline
+
+$(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/rm_work_os.c))
+$(OUTPUTDIR)/rm_work_os.o: $(NEKO_NV)/rm_work_os.h $(NEKO_NV)/port.h $(NEKO_NV)/cc_platform.h $(NEKO_NV)/sys_platform.h $(NEKO_NV)/acpi_namespace_os.h
+
 
 # This isolated output directory is the native-codegen revision. If the
 # compilation flags change, use a new output directory revision; changes to
 # manifest/report generation alone must not invalidate all vendor units.
 .PHONY: audit-native-startup
-audit-native-startup: $(OUTPUTDIR)/startup-native.audit.o $(OUTPUTDIR)/vendor-native.objects
+audit-native-startup: $(OUTPUTDIR)/startup-native.audit.o $(OUTPUTDIR)/vendor-native.objects $(OUTPUTDIR)/rm_work_os.o
 
 $(OUTPUTDIR)/startup-native.audit.o: $(OBJS)
 	$(LD) -r --gc-sections -u rm_init_rm -u rm_shutdown_rm -o $@ $(OBJS)
