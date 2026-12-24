@@ -581,6 +581,14 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             const int result = neko_nv_mcfg_check();
             return result < 0 ? proc::kErrIo : result;
         }
+        case 0xd055: {
+            if (arg) return proc::kErrBadArgument;
+            if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
+            // Actual below-4GiB private CPU RAM and native high-RAM
+            // inventory result; no GPU/domain/DMA addresses are granted.
+            const int result = neko_nv_dma32_check();
+            return (result == 1 || result == 2) ? result : proc::kErrIo;
+        }
         case 0xd056:
             if (arg) return proc::kErrBadArgument;
             if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;

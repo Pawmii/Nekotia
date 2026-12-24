@@ -116,6 +116,7 @@ $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)
 		-u neko_nv_port_base_start -u neko_nv_port_base_stop -u neko_nv_port_base_check -u neko_nv_port_base_idle -u neko_nv_port_base_ref_check \
 		-u neko_nv_control_events_start -u neko_nv_control_events_stop -u neko_nv_control_events_check -u neko_nv_control_events_absent \
 		-u neko_nv_gsp_image_size -u nv_get_ctl_state -u neko_nv_pages_check -u nv_alloc_pages -u nv_free_pages \
+		-u neko_nv_dma32_check \
 		-u nv_dma_map_alloc -u nv_dma_unmap_alloc -u nv_alloc_kernel_mapping -u nv_free_kernel_mapping \
 		-u nv_inc_alloc_refcount -u nv_dec_alloc_refcount -u nv_get_num_phys_pages -u nv_get_phys_pages \
 		-u os_get_page -u os_put_page -u os_count_tail_pages -u os_get_page_refcount -u neko_nv_phys_refs_check \
