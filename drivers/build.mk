@@ -5,8 +5,10 @@ DRIVER_PUBLIC := $(DRIVER_KEYS)/public.pem
 MOD := $(BUILD)/drivers
 DRIVER_TOOL := python3 -I scripts/build-driver.py
 DRIVER_NAMES := $(shell sed -n 's/^DRIVER(\([a-z_]*\))$$/\1/p' drivers/catalog.def)
+include drivers/nvidia/build.mk
 DRIVER_FILES := $(addprefix $(MOD)/,$(addsuffix .drv,$(DRIVER_NAMES)))
-DRIVER_DEPS := drivers/catalog.def drivers/module.ld scripts/build-driver.py drivers/build.mk
+DRIVER_PRELINKS := $(DRIVER_FILES:.drv=.prelink)
+DRIVER_DEPS := drivers/catalog.def drivers/module.ld scripts/build-driver.py drivers/build.mk drivers/nvidia/build.mk
 MONO := runtime/third_party/monocypher/src
 KERNEL_OBJS += $(MOD)/monocypher.o $(MOD)/monocypher-ed25519.o
 KERNEL_LDFLAGS += -T $(MOD)/platform.ld
@@ -24,7 +26,7 @@ $(MOD)/public.hpp: $(DRIVER_PUBLIC) scripts/build-driver.py
 	@mkdir -p $(@D)
 	$(DRIVER_TOOL) public $< $@
 
-$(BUILD)/kernel/runtime/src/arch/x86_64/drivers.cpp.o: $(MOD)/public.hpp
+$(BUILD)/kernel/runtime/src/arch/x86_64/drivers.cpp.o: $(MOD)/public.hpp $(MOD)/layout.inc $(MOD)/catalog.inc
 $(BUILD)/kernel/runtime/src/arch/x86_64/drivers.cpp.o: private KERNEL_FLAGS += -I$(MOD) -I$(MONO) -Idrivers
 
 $(MOD)/monocypher.o: $(MONO)/monocypher.c
@@ -50,17 +52,29 @@ $(MOD)/%.pci.o: drivers/pci.cpp
 	$(CXX) $(KERNEL_FLAGS) -DDRV_$* -DDRIVER_PROBE=probe_$* -c $< -o $@
 
 PLATFORM_OBJS := $(MOD)/platform.o $(MOD)/platform.gen.o
-$(MOD)/platform.ld: $(PLATFORM_OBJS) $(DRIVER_DEPS)
-	$(DRIVER_TOOL) prepare $(LD) $@ $(PLATFORM_OBJS)
+$(MOD)/platform.ld: $(MOD)/platform.prelink $(DRIVER_DEPS)
+	$(DRIVER_TOOL) prepare $< $@
+
+$(MOD)/catalog.inc: $(DRIVER_DEPS)
+	@mkdir -p $(@D)
+	printf 'DRIVER(%s)\n' $(DRIVER_NAMES) > $@
+
+$(MOD)/layout.inc: $(MOD)/catalog.inc $(DRIVER_PRELINKS) $(DRIVER_DEPS)
+	$(DRIVER_TOOL) layout $@ $(DRIVER_PRELINKS)
 
 $(MOD)/kernel.ld: $(BUILD)/nekotia.elf $(DRIVER_DEPS)
 	$(DRIVER_TOOL) imports $< $@
 
-$(MOD)/platform.drv: $(PLATFORM_OBJS)
-$(MOD)/stopwatch.drv: $(MOD)/stopwatch.o
-PCI_NAMES := $(filter-out platform stopwatch,$(DRIVER_NAMES))
-$(addprefix $(MOD)/,$(addsuffix .drv,$(PCI_NAMES))): $(MOD)/%.drv: $(MOD)/%.pci.o $(MOD)/%.hw.o
-$(filter $(MOD)/virtio_%.drv,$(DRIVER_FILES)): $(MOD)/virtio.hw.o
+$(MOD)/platform.prelink $(MOD)/platform.drv: $(PLATFORM_OBJS)
+$(MOD)/stopwatch.prelink $(MOD)/stopwatch.drv: $(MOD)/stopwatch.o
+PCI_NAMES := $(filter-out platform stopwatch nvidia,$(DRIVER_NAMES))
+PCI_MODULES := $(addprefix $(MOD)/,$(PCI_NAMES))
+$(addsuffix .prelink,$(PCI_MODULES)): $(MOD)/%.prelink: $(MOD)/%.pci.o $(MOD)/%.hw.o
+$(addsuffix .drv,$(PCI_MODULES)): $(MOD)/%.drv: $(MOD)/%.pci.o $(MOD)/%.hw.o
+$(filter $(MOD)/virtio_%,$(DRIVER_PRELINKS) $(DRIVER_FILES)): $(MOD)/virtio.hw.o
 
-$(DRIVER_FILES): $(MOD)/kernel.ld $(DRIVER_PRIVATE) $(DRIVER_PUBLIC) $(DRIVER_DEPS)
+$(DRIVER_PRELINKS): $(DRIVER_DEPS)
+	$(DRIVER_TOOL) prelink $(LD) $@ $(filter %.o,$^)
+
+$(DRIVER_FILES): $(MOD)/layout.inc $(MOD)/kernel.ld $(DRIVER_PRIVATE) $(DRIVER_PUBLIC) $(DRIVER_DEPS)
 	$(DRIVER_TOOL) build $(LD) $@ $(BUILD)/nekotia.stage1.elf $(DRIVER_PRIVATE) $(DRIVER_PUBLIC) $(filter %.o,$^)

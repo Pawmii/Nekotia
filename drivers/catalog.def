@@ -1,4 +1,4 @@
-// Position = signed image slot. Slot zero is required before IRQ registration.
+// Position = signed image index. Index zero is required before IRQ registration.
 DRIVER(platform)
 DRIVER(ahci)
 DRIVER(nvme)

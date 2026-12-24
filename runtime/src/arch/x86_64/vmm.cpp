@@ -212,10 +212,45 @@ void load_on_this_cpu() {
     __asm__ volatile("mov %0, %%cr0" : : "r"(cr0 | (1ull << 16)) : "memory");
 }
 
+namespace {
+// Temporary kernel mappings may span many page tables. The PDPT is shared by
+// every address space, so keep it and reclaim only the empty PT and PD below it.
+// Detach before invalidating, and return frames only after the TLB shootdown.
+bool temporary(uint64_t virt) { return virt >= kFreeBase && virt < kStackBase; }
+
+void invalidate_mapping(uint64_t virt) {
+    uint64_t* retired[2];
+    int count = 0;
+    if (temporary(virt)) {
+        for (int level = 1; level <= 2; ++level) {
+            auto* parent = entry(virt, level, false);
+            if (!parent || !(*parent & kPresent)) continue;
+            if (*parent & kHuge) break;
+            auto* child = table(*parent);
+            size_t i = 0;
+            while (i < 512 && !(child[i] & kPresent)) ++i;
+            if (i != 512) break;
+            *parent = 0;
+            retired[count++] = child;
+        }
+    }
+    invalidate(virt);
+    smp::tlb_shootdown(virt);
+    for (int i = 0; i < count; ++i) {
+        pmm::free_page(retired[i]);
+        --g_table_pages;
+    }
+}
+} // namespace
+
 bool map(uint64_t virt, uint64_t phys, PageFlags flags) {
     sync::ScopedLock vm_guard(g_vm_lock);
-    uint64_t* pte = entry(virt & ~(kPage - 1), 0, true);
-    if (!pte || (*pte & kPresent)) return false;
+    uint64_t* pte = entry_in(root(), virt & ~(kPage - 1), 0, true, temporary(virt));
+    if (!pte) {
+        if (temporary(virt)) invalidate_mapping(virt); // unwind a partially allocated path
+        return false;
+    }
+    if (*pte & kPresent) return false;
     *pte = (phys & kAddress) | leaf_flags(flags, false);
     invalidate(virt);
     return true;
@@ -226,8 +261,7 @@ bool unmap(uint64_t virt) {
     uint64_t* pte = entry(virt, 0, false);
     if (!pte || !(*pte & kPresent)) return false;
     *pte = 0;
-    invalidate(virt);
-    smp::tlb_shootdown(virt);
+    invalidate_mapping(virt);
     return true;
 }
 
@@ -242,6 +276,7 @@ bool protect(uint64_t virt, PageFlags flags) {
 }
 
 uint64_t translate(uint64_t virt) {
+    sync::ScopedLock vm_guard(g_vm_lock); // serialize walks with page-table reclamation
     uint64_t* t = root();
     for (int l = 3; l >= 0; --l) {
         uint64_t e = t[(virt >> (12 + 9 * l)) & 0x1FF];

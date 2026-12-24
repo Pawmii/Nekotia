@@ -1,4 +1,4 @@
-// Authenticated, fixed-slot kernel modules from the initial RAM disk.
+// Authenticated kernel modules from the initial RAM disk.
 #include <neko/runtime.hpp>
 #include <optional/monocypher-ed25519.h>
 #include "public.hpp"
@@ -8,11 +8,15 @@ extern "C" const uint8_t __symbols_start[];
 namespace neko::drivers {
 namespace {
 using namespace proc;
-constexpr uint64_t kBase = 0xffffffffa0000000ull;
-constexpr uint32_t kSlot = 0x200000, kPage = pmm::kPageSize, kSignature = 64;
+constexpr uint32_t kPage = pmm::kPageSize, kSignature = 64;
+// Generated from the preliminary links, bound to signed images by the kernel hash.
+constexpr uint64_t kBases[] = {
+#include "layout.inc"
+};
+constexpr uint32_t image_size(size_t i) { return kBases[i + 1] - kBases[i] - kPage; }
 
 // scripts/build-driver.py writes this header followed by initialized bytes and
-// the Ed25519 signature over both. All offsets are relative to the slot base.
+// the Ed25519 signature over both. All offsets are relative to the module base.
 struct Header {
     char magic[8];
     uint32_t index, rx_end, ro_end, size, load, unload, ioctl;
@@ -30,11 +34,11 @@ struct Module {
 };
 Module modules[] = {
 #define DRIVER(name) {#name, "/lib/drivers/" #name ".drv", "/dev/drivers/" #name, 0, nullptr, nullptr},
-#include "catalog.def"
+#include "catalog.inc"
 #undef DRIVER
 };
 constexpr size_t kCount = sizeof(modules) / sizeof(*modules);
-static_assert(kCount <= 256);
+static_assert(sizeof(kBases) / sizeof(*kBases) == kCount + 1);
 sync::Mutex lock{};
 
 struct Image {
@@ -42,14 +46,14 @@ struct Image {
     size_t length = 0;
     ~Image() { if (data) heap::free(data); }
 
-    int64_t read(const Module& m) {
+    int64_t read(size_t index) {
         vfs::File* f = nullptr;
-        int64_t error = vfs::open(m.path, vfs::kRead, f);
+        int64_t error = vfs::open(modules[index].path, vfs::kRead, f);
         if (error < 0) return error;
         vfs::Stat st{};
         error = vfs::fstat(f, st);
         if (error == 0 && (st.type != vfs::Type::File || st.size <= sizeof(Header) + kSignature ||
-                           st.size > sizeof(Header) + kSlot + kSignature))
+                           st.size > sizeof(Header) + image_size(index) + kSignature))
             error = kErrBadExecutable;
         if (error == 0) {
             data = static_cast<uint8_t*>(heap::alloc(st.size));
@@ -72,15 +76,13 @@ struct Image {
         const size_t bytes = signed_size - sizeof(h);
         if (mem::compare(h.magic, "NEKOSYS1", 8) || h.index != index ||
             mem::compare(h.kernel, __symbols_start, sizeof(h.kernel)) ||
-            !h.rx_end || h.rx_end > h.ro_end || h.ro_end > h.size || h.size > kSlot ||
+            !h.rx_end || h.rx_end > h.ro_end || h.ro_end > h.size || h.size != image_size(index) ||
             ((h.rx_end | h.ro_end | h.size) % kPage) || bytes > h.size ||
             h.load >= h.rx_end || h.unload >= h.rx_end || h.ioctl >= h.rx_end ||
             h.load >= bytes || h.unload >= bytes || h.ioctl >= bytes) return kErrBadExecutable;
         return 0;
     }
 };
-
-uint64_t address(size_t i) { return kBase + i * kSlot; }
 
 void release(uint64_t base, uint32_t size) {
     for (uint32_t offset = 0; offset < size; offset += kPage) {
@@ -97,12 +99,12 @@ int64_t load(size_t i) {
     auto& m = modules[i];
     if (m.size) return kErrExists;
     Image image;
-    auto r = image.read(m);
+    auto r = image.read(i);
     if (r < 0) return r;
     Header h{};
     r = image.verify(i, h);
     if (r < 0) return r;
-    uint64_t base = address(i);
+    uint64_t base = kBases[i];
     using F = vmm::PageFlags;
     if (!vmm::map_fresh(base, h.size, F::Write)) return kErrNoMemory;
     mem::copy(reinterpret_cast<void*>(base), image.data + sizeof(h), image.length - sizeof(h) - kSignature);
@@ -130,7 +132,7 @@ int64_t unload(size_t i) {
     if (r < 0) return r;
     m.ioctl = nullptr;
     m.unload = nullptr;
-    release(address(i), m.size);
+    release(kBases[i], m.size);
     m.size = 0;
     return 0;
 }
@@ -203,6 +205,8 @@ bool selftest() {
     for (size_t i = 0; i < kCount; ++i) {
         auto& m = modules[i];
         if (!m.ioctl || m.ioctl(0xd000, 0) != 1) return false;
+        if (vmm::translate(kBases[i] + m.size - kPage) == ~uint64_t(0) ||
+            vmm::translate(kBases[i] + m.size) != ~uint64_t(0)) return false;
         display::Info info{};
         if (str::equals(m.name, "bochs") && display::info(0, info) && str::equals(info.driver, "bochs")) {
             vfs::File* fb = nullptr;
@@ -215,13 +219,13 @@ bool selftest() {
         if (!str::equals(m.name, "stopwatch")) continue;
         Image img;
         Header h{};
-        if (img.read(m) || img.verify(i, h) || img.verify(0, h) != kErrBadExecutable) return false;
+        if (img.read(i) || img.verify(i, h) || img.verify(0, h) != kErrBadExecutable) return false;
         img.data[sizeof(h)] ^= 1;
         if (img.verify(i, h) != kErrAccess) return false;
         img.data[sizeof(h)] ^= 1;
         img.data[img.length - 1] ^= 1;
         if (img.verify(i, h) != kErrAccess) return false;
-        if (unload(0) != kErrBusy || unload(i) || vmm::translate(address(i)) != ~uint64_t(0) ||
+        if (unload(0) != kErrBusy || unload(i) || vmm::translate(kBases[i]) != ~uint64_t(0) ||
             unload(i) != kErrNotFound || load(i) || load(i) != kErrExists || m.ioctl(0xd011, 0) ||
             m.ioctl(0xd010, 0) < 0 || m.ioctl(0xffff, 0) != kErrNotSupported) return false;
     }

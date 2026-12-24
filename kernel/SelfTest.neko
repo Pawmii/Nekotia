@@ -82,7 +82,7 @@ public static unsafe class SelfTest
         PriorityInheritance();
         PciBus();
         if (Kernel.IntegrationTests && !Kernel.Info->Hosted)
-            Check(DriverManager.SelfTest(), "signed drivers: tampering, wrong slot, unload, reload and ioctl");
+            Check(DriverManager.SelfTest(), "signed drivers: tampering, wrong index, guard pages, unload, reload and ioctl");
         FileSystem();
         Disks();
         SoundOutput();
@@ -493,12 +493,23 @@ public static unsafe class SelfTest
         ulong virt = VirtualMemory.FreeBase + 7 * Pages.Size;
         ulong* frame = (ulong*)Pages.Alloc();
         ulong phys = Pages.VirtToPhys(frame);
+        ulong tables = VmStats.Get().TablePages;
         bool mapped = VirtualMemory.Map(virt, phys, PageFlags.Write);
         *(ulong*)virt = 0xC0FFEE;
         Check(mapped && VirtualMemory.Translate(virt) == phys && *frame == 0xC0FFEE, "paging: map a frame at a second address");
         Check(!VirtualMemory.Map(virt, phys, PageFlags.Write), "paging: refuses to map over an existing page");
+        ulong adjacent = virt + Pages.Size;
+        ulong other = virt + 0x200000;
+        bool aliases = VirtualMemory.Map(adjacent, phys, PageFlags.Write) &&
+                       VirtualMemory.Map(other, phys, PageFlags.Write);
         VirtualMemory.Unmap(virt);
         Check(VirtualMemory.Translate(virt) == VirtualMemory.Unmapped, "paging: unmap");
+        bool sibling = VirtualMemory.Translate(adjacent) == phys;
+        VirtualMemory.Unmap(adjacent);
+        bool neighbor = VirtualMemory.Translate(other) == phys;
+        VirtualMemory.Unmap(other);
+        Check(aliases && sibling && neighbor && VmStats.Get().TablePages == tables,
+              "paging: release empty temporary tables and keep adjacent mappings");
         Pages.Free(frame);
         Check(VirtualMemory.IsStackGuard(VirtualMemory.StackBase), "paging: kernel stack has a guard page");
     }
@@ -1350,6 +1361,12 @@ public static unsafe class SelfTest
         if (Vfs.Exists("/bin/linuxtest"))   // built when the musl toolchain is there (make ports)
             Check(RunAndWait("linuxtest", "-q") == 0,
                   "linux: a static musl program passes its checks (files, brk/mmap, threads + TLS, poll, pipes, time)");
+        if (Vfs.Exists("/lib/drivers/nvidia.drv"))
+        {
+            Check(Vfs.Exists("/dev/nvidiactl"), "NVIDIA: control device published");
+            if (Vfs.Exists("/bin/nvtest"))
+                Check(RunAndWait("nvtest", "") == 0, "NVIDIA: Linux ioctl, firmware, NVPort and DMA buffer lifetime");
+        }
         Check(RunAndWait("usertest", "texit") == 9, "user: exit() in a second thread ends the whole process");
         Check(RunAndWait("usertest", "tfault") == Process.KilledBase + 14, "user: a fault in a second thread ends the whole process");
         Check(KillAfter("spin", 20) == Process.ExitKilled, "user: kill ends a program spinning in ring 3");
@@ -1379,9 +1396,11 @@ public static unsafe class SelfTest
             }
             Check(open == 0, "user: the programs' sockets are closed when they exit");
         }
-        if (Pages.FreeCount() != free || Heap.UsedBytes() != heap)
-            Serial.WriteLine($"leak: pages {(long)free - (long)Pages.FreeCount()}, heap {(long)Heap.UsedBytes() - (long)heap}");
-        Check(Pages.FreeCount() + Thread.CachedStackPages() == free && Heap.UsedBytes() == heap, "user: address spaces and process records are freed completely");
+        ulong remaining = Pages.FreeCount() + Thread.CachedStackPages();
+        ulong used = Heap.UsedBytes();
+        if (remaining != free || used != heap)
+            Serial.WriteLine($"leak: pages {(long)free - (long)remaining}, heap {(long)used - (long)heap}");
+        Check(remaining == free && used == heap, "user: address spaces and process records are freed completely");
     }
 
     static bool Churn()

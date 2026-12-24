@@ -1,0 +1,31 @@
+#pragma once
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Driver lifetime. No nv_state_t crosses into the C++ runtime.
+int neko_nv_port_start(void);
+void neko_nv_port_stop(void);
+int neko_nv_port_check(void);
+uint32_t neko_nv_gsp_image_size(const void *data, uint32_t size);
+
+// Services used by the NVPort OS interface.
+void *neko_nv_alloc(uint64_t size);
+void neko_nv_free(void *memory);
+uint64_t neko_nv_time_ns(void);
+uint64_t neko_nv_thread(void);
+int neko_nv_can_sleep(void);
+void *neko_nv_create_spin(void);
+uint64_t neko_nv_lock_spin(void *lock);
+void neko_nv_unlock_spin(void *lock);
+void *neko_nv_create_mutex(void);
+int neko_nv_lock_mutex(void *mutex, int wait);
+void neko_nv_unlock_mutex(void *mutex);
+void *neko_nv_create_sem(uint32_t count);
+int neko_nv_wait_sem(void *sem, int wait);
+void neko_nv_signal_sem(void *sem);
+
+#ifdef __cplusplus
+}
+#endif

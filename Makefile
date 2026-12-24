@@ -12,9 +12,12 @@
 #   make initrd     build/initrd.tar: /bin (the programs) + everything under initrd/
 #   make check      nekoc diagnostics only
 #   make test-nekoc nekoc's own tests (tests/nekoc)
+#   make nvidia     build the experimental NVIDIA probe and bootable ISO separately
+#   make test-nvidia   run RM host checks and QEMU self tests
 #   make doctor     check that the toolchain is installed
 
-BUILD      ?= build
+NV_BUILD   := build/nvidia$(if $(NVIDIA_FW_DIR),-fw)
+BUILD      ?= $(if $(filter 1,$(NVIDIA)),$(NV_BUILD),build)
 # nekoc output and the nekoc binary are shared by all build flavours (see nekotia.json "output")
 GEN        := build/gen
 NEKOC_DIR  := build/tools/nekoc
@@ -199,7 +202,7 @@ $(foreach p,$(USER_PROGRAMS),$(eval $(call user-program,$(p))))
 
 NEKO_CC       := build/sysroot/bin/neko-cc
 LINUX_TESTS   := $(patsubst tests/linux/%.c,%,$(wildcard tests/linux/*.c))
-LINUX_BINS    := $(if $(wildcard $(NEKO_CC)),$(patsubst %,$(BUILD)/linux/%,$(LINUX_TESTS)) $(BUILD)/linux/dyntest,)
+LINUX_BINS    := $(if $(wildcard $(NEKO_CC)),$(patsubst %,$(BUILD)/linux/%,$(LINUX_TESTS)) $(BUILD)/linux/dyntest $(NV_TEST),)
 # Dynamic linking: the loader (musl's libc.so) and the test library go to /lib.
 LINUX_LIBS    := $(if $(wildcard build/sysroot/lib/libc.so),$(BUILD)/linux/lib/ld-musl-x86_64.so.1 $(BUILD)/linux/lib/libnekodyn.so,)
 
@@ -242,12 +245,14 @@ INITRD_FILES := $(shell find initrd -type f 2>/dev/null)
 
 initrd: $(BUILD)/initrd.tar
 
-$(BUILD)/initrd.tar: $(DRIVER_FILES) $(USER_BINS) $(LINUX_BINS) $(LINUX_LIBS) $(PORT_BINS) $(PORT_CERTS) $(INITRD_FILES) $(FONT)
+$(BUILD)/initrd.tar: $(DRIVER_FILES) $(DRIVER_LICENSES) $(NV_FIRMWARE) $(USER_BINS) $(LINUX_BINS) $(LINUX_LIBS) $(PORT_BINS) $(PORT_CERTS) $(INITRD_FILES) $(FONT)
 	rm -rf $(BUILD)/initrd_root
 	mkdir -p $(BUILD)/initrd_root/bin
 	$(if $(INITRD_FILES),cp -r initrd/. $(BUILD)/initrd_root/)
 	mkdir -p $(BUILD)/initrd_root/lib/drivers
 	cp $(DRIVER_FILES) $(BUILD)/initrd_root/lib/drivers/
+	$(if $(NV_FIRMWARE),mkdir -p $(BUILD)/initrd_root/lib/firmware/nvidia/$(NV_VERSION) && cp $(NV_FIRMWARE) $(BUILD)/initrd_root/lib/firmware/nvidia/$(NV_VERSION)/)
+	$(if $(DRIVER_LICENSES),mkdir -p $(BUILD)/initrd_root/usr/share/licenses && cp $(DRIVER_LICENSES) $(BUILD)/initrd_root/usr/share/licenses/)
 	mkdir -p $(BUILD)/initrd_root/usr/share/fonts && cp $(FONT) $(BUILD)/initrd_root/usr/share/fonts/
 	$(if $(USER_BINS),cp $(USER_BINS) $(BUILD)/initrd_root/bin/)
 	$(if $(LINUX_BINS),cp $(LINUX_BINS) $(BUILD)/initrd_root/bin/)
@@ -336,7 +341,8 @@ $(DISK):
 	@mkdir -p $(dir $@)
 	truncate -s $(DISK_SIZE) $@
 
-TEST_FLAGS ?= -M q35 -cpu qemu64,+smep,+smap -m 256M -smp 4 -display none -serial stdio -no-reboot \
+TEST_MEMORY ?= 256M
+TEST_FLAGS ?= -M q35 -cpu qemu64,+smep,+smap -m $(TEST_MEMORY) -smp 4 -display none -serial stdio -no-reboot \
               -audiodev none,id=snd0 -device ich9-intel-hda -device hda-output,audiodev=snd0 \
               -device isa-debug-exit,iobase=0xf4,iosize=0x04
 TEST_TIMEOUT ?= 60
@@ -406,4 +412,4 @@ vscode-ext:
 clean:
 	rm -rf $(BUILD)
 
--include $(shell find $(BUILD) -path $(BUILD)/ports -prune -o -path $(BUILD)/sysroot -prune -o -name '*.d' -type f -print 2>/dev/null)
+-include $(shell find $(BUILD) -path build/nvidia-src -prune -o -path $(BUILD)/ports -prune -o -path $(BUILD)/sysroot -prune -o -name '*.d' -type f -print 2>/dev/null)

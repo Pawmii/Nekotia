@@ -14,6 +14,5 @@ SECTIONS {
     __image_end = .;
     .init_array : { *(.init_array*) *(.fini_array*) *(.ctors*) *(.dtors*) }
     ASSERT(SIZEOF(.init_array) == 0, "modules must initialize explicitly in driver_load")
-    ASSERT(__image_end - DRIVER_BASE <= 0x200000, "driver exceeds slot")
     /DISCARD/ : { *(.eh_frame*) *(.note*) *(.comment) }
 }

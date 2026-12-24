@@ -1,0 +1,101 @@
+// Native transport for the portable RM code. No hardware DMA, display takeover or register writes.
+#include "../module.hpp"
+#include "bridge.h"
+#include "port.h"
+#include "pages.h"
+
+using namespace neko;
+
+extern "C" uint32_t neko_nv_pid() { return proc::current_pid(); }
+extern "C" void neko_nv_process_name(char* dest, uint32_t size) {
+    auto* p = proc::current();
+    str::copy(dest, p ? reinterpret_cast<const char*>(p->name) : "kernel", size);
+}
+extern "C" void neko_nv_log_number(uint32_t value) { term::write_dec(value); }
+extern "C" void neko_nv_log(const char* message) { term::write(message); }
+
+namespace {
+struct Adapter {
+    uint32_t index;
+    NvChip chip;
+};
+Adapter adapters[pci::kMaxDevices];
+uint32_t count, verified_firmware;
+
+int64_t control(void*, uint32_t, uint64_t request, uint64_t arg) {
+    if (request != NEKO_NV_VERSION_IOCTL) return proc::kErrNotSupported;
+    NvVersion params{};
+    auto* user = reinterpret_cast<void*>(arg);
+    if (!proc::copy_from_user(&params, user, sizeof(params))) return proc::kErrBadAddress;
+    bool match = neko_nv_version_check(&params);
+    // NVIDIA returns the server version to the caller even on a mismatch.
+    if (!proc::copy_to_user(user, &params, sizeof(params))) return proc::kErrBadAddress;
+    return match ? 0 : proc::kErrBadArgument;
+}
+const vfs::DeviceOps ops{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, control};
+
+void probe(Adapter& adapter, const pci::Device& d) {
+    term::write("[nvidia] PCI 10de:");
+    term::write_hex(d.device_id);
+    // Only read an already enabled, memory-backed BAR0 on the initial GA106 target.
+    uint32_t offset = neko_nv_boot_offset();
+    if (d.device_id != 0x2504 || !(pci::read16(adapter.index, 4) & 2) ||
+        !d.bar_address[0] || (d.bar_flags[0] & pci::kBarIo) || d.bar_size[0] < pmm::kPageSize ||
+        offset > pmm::kPageSize - sizeof(uint32_t)) {
+        term::write(" (PCI only)\n");
+        return;
+    }
+    auto* regs = static_cast<volatile uint32_t*>(vmm::map_mmio(d.bar_address[0], pmm::kPageSize));
+    if (!regs || !neko_nv_chip(regs[offset / sizeof(uint32_t)], &adapter.chip)) {
+        term::write(" (unrecognized BOOT42)\n");
+        return;
+    }
+    term::write(" chip ");
+    term::write_hex(adapter.chip.id);
+    term::write("\n");
+}
+} // namespace
+
+int64_t driver_load() {
+    term::write("[nvidia] Open RM ");
+    term::write(neko_nv_version());
+    term::write(" (probe only)\n");
+    if (!neko_nv_port_start()) return proc::kErrNoMemory;
+    term::write("[nvidia] NVPort and RM control event lock initialized\n");
+    for (uint32_t i = 0; i < pci::count(); ++i) {
+        const auto* d = pci::get(i);
+        if (!neko_nv_match(d->class_code, d->subclass, d->vendor_id, d->device_id,
+                           d->subsystem_vendor, d->subsystem_id)) continue;
+        auto& adapter = adapters[count++];
+        adapter.index = i;
+        probe(adapter, *d);
+    }
+    // Preflight the two files independently of device presence. This also runs
+    // in QEMU. The RM must revalidate each newly opened snapshot on real use.
+    verified_firmware = neko_nv_verify_ga10x();
+    // Clients can negotiate the ABI even when no GPU is installed.
+    auto result = vfs::create_device("/dev/nvidiactl", &ops, nullptr);
+    if (result < 0) neko_nv_port_stop();
+    return result;
+}
+
+int64_t driver_unload() {
+    return proc::kErrBusy; // /dev/nvidiactl holds pointers into this module.
+}
+
+int64_t driver_ioctl(uint64_t request, uint64_t arg) {
+    switch (request) {
+        case drivers::kVersion: return drivers::kAbi;
+        case drivers::kMatches: return count;
+        case drivers::kPciId:
+            if (arg >= count) return proc::kErrBadArgument;
+            return 0x10de0000u | pci::get(adapters[arg].index)->device_id;
+        case 0xd020:
+            if (arg >= count) return proc::kErrBadArgument;
+            return adapters[arg].chip.id ? int64_t(adapters[arg].chip.id) : proc::kErrNotSupported;
+        case 0xd021: return verified_firmware;
+        case 0xd022: return neko_nv_port_check() ? 1 : proc::kErrIo;
+        case 0xd023: return neko_nv_pages_check() ? 1 : proc::kErrIo;
+        default: return proc::kErrNotSupported;
+    }
+}

@@ -1,0 +1,98 @@
+# Keep the experimental driver and its kernel in a separate build tree.
+.PHONY: nvidia test-nvidia
+nvidia test-nvidia:
+	$(MAKE) NVIDIA=1 BUILD=$(NV_BUILD) $(NV_BUILD)/drivers/nvidia.sys $(if $(filter nvidia,$@),iso,check-nvidia test)
+
+.PHONY: nvidia-audit
+nvidia-audit:
+	$(MAKE) NVIDIA=1 BUILD=$(NV_BUILD) audit-rm
+
+ifeq ($(NVIDIA),1)
+DRIVER_NAMES += nvidia
+KERNEL_LDFLAGS += -u crypto_sha512
+ifneq ($(NVIDIA_FW_DIR),)
+NV_FIRMWARE := $(addprefix $(NVIDIA_FW_DIR)/,gsp_ga10x.bin ucodes_ga10x.bin)
+TEST_MEMORY := 512M
+endif
+NV_TEST := $(BUILD)/linux/nvtest
+$(NV_TEST): tests/drivers/nvidia/nvtest.c drivers/nvidia/build.mk
+	@mkdir -p $(@D)
+	$(NEKO_CC) -O2 -Wall -DEXPECT_FW_MASK=$(if $(NV_FIRMWARE),3,0) $< -o $@
+
+.PHONY: check-nvidia
+check-nvidia: $(MOD)/nvidia.rm.o $(MOD)/nvidia.sys
+	$(CC) -no-pie -Idrivers/nvidia tests/drivers/nvidia/chip.c $< -o $(MOD)/chip-test
+	$(MOD)/chip-test
+	cmp $(MOD)/nvidia.drv $(MOD)/nvidia.sys
+
+NV_VERSION := 620.73.04
+NV_SHA256 := 1397e8eff72bbaff1c2edd7a07fb7454912f2bb5629c2b047add3b7ed43bbac9
+NV_CACHE := build/nvidia-src
+NV_ROOT := $(NV_CACHE)/open-gpu-kernel-modules-$(NV_VERSION)
+NV_RM := $(NV_ROOT)/src/nvidia
+NV_ARCHIVE := $(NV_CACHE)/$(NV_VERSION).tar.gz
+NV_LOCAL := $(abspath drivers/nvidia)
+DRIVER_LICENSES += $(MOD)/NVIDIA.COPYING
+
+$(NV_ARCHIVE):
+	@mkdir -p $(@D)
+	curl -fLSs --retry 3 https://codeload.github.com/NVIDIA/open-gpu-kernel-modules/tar.gz/refs/tags/$(NV_VERSION) -o $@.tmp
+	echo '$(NV_SHA256)  $@.tmp' | sha256sum -c -
+	mv $@.tmp $@
+
+$(NV_ROOT)/.ready: $(NV_ARCHIVE) drivers/nvidia/build.mk
+	echo '$(NV_SHA256)  $<' | sha256sum -c -
+	tar -xzf $< -C $(NV_CACHE)
+	touch $@
+
+# Reference builds only. No Linux .ko is built or loaded into Nekotia.
+.PHONY: audit-rm
+audit-rm: $(NV_ROOT)/.ready $(MOD)/nvidia.port.o
+	@mkdir -p $(BUILD)/audit
+	$(MAKE) -C $(NV_RM) -f Makefile -f $(NV_LOCAL)/audit.mk NV_BUILD_HOST=nekotia OUTPUTDIR=_out/reference all audit-startup
+	$(MAKE) -C $(NV_RM)-modeset NV_BUILD_HOST=nekotia OUTPUTDIR=_out/reference all
+	@set -e; for obj in $(NV_RM)/_out/reference/startup.o $(NV_RM)/_out/reference/nv-kernel.o $(NV_RM)-modeset/_out/reference/nv-modeset-kernel.o; do \
+		llvm-size "$$obj"; out=$(BUILD)/audit/$$(basename "$$obj").imports; \
+		llvm-nm -u -j "$$obj" > "$$out"; LC_ALL=C sort -u -o "$$out" "$$out"; wc -l "$$out"; \
+	done
+	@set -e; export LC_ALL=C; out=$(BUILD)/audit; \
+		llvm-nm -g -j --defined-only $(addprefix $(NV_RM)/_out/neko/,port.o pages.o bridge.o) > "$$out/adapter.symbols"; \
+		sort -u -o "$$out/adapter.symbols" "$$out/adapter.symbols"; \
+		comm -23 "$$out/startup.o.imports" "$$out/adapter.symbols" > "$$out/startup.remaining"; \
+		wc -l "$$out/startup.remaining"
+
+$(MOD)/NVIDIA.COPYING: $(NV_ROOT)/.ready
+	@mkdir -p $(@D)
+	cp $(NV_ROOT)/COPYING $@
+
+$(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o &: $(NV_ROOT)/.ready drivers/nvidia/rm.mk \
+        drivers/nvidia/bridge.c drivers/nvidia/bridge.h drivers/nvidia/port.c drivers/nvidia/port.h \
+        drivers/nvidia/gsp.c drivers/nvidia/pages.c drivers/nvidia/pages.h
+	@mkdir -p $(@D)
+	$(MAKE) -C $(NV_RM) -f Makefile -f $(NV_LOCAL)/rm.mk NV_BUILD_HOST=nekotia \
+		NEKO_NV=$(NV_LOCAL) OUTPUTDIR=_out/neko _out/neko/probe.o _out/neko/neko-runtime.o
+	cp $(NV_RM)/_out/neko/probe.o $(MOD)/nvidia.rm.o
+	cp $(NV_RM)/_out/neko/neko-runtime.o $(MOD)/nvidia.port.o
+
+$(MOD)/nvidia.os.o: drivers/nvidia/os.cpp drivers/nvidia/port.h
+	@mkdir -p $(@D)
+	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
+
+$(MOD)/nvidia.pages.o: drivers/nvidia/pages.cpp drivers/nvidia/pages.h
+	@mkdir -p $(@D)
+	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
+
+$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/bridge.h
+	@mkdir -p $(@D)
+	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
+
+$(MOD)/nvidia.fw.o: drivers/nvidia/firmware.cpp drivers/nvidia/bridge.h drivers/nvidia/port.h
+	@mkdir -p $(@D)
+	$(CXX) $(KERNEL_FLAGS) -I$(MONO) -c $< -o $@
+
+$(MOD)/nvidia.prelink $(MOD)/nvidia.drv: $(MOD)/nvidia.o $(MOD)/nvidia.fw.o $(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o $(MOD)/nvidia.os.o $(MOD)/nvidia.pages.o
+
+# Both artifacts are signed NEKOSYS1 modules. The boot catalog uses the Unix .drv name.
+$(MOD)/nvidia.sys: $(MOD)/nvidia.drv $(MOD)/NVIDIA.COPYING
+	cp $< $@
+endif

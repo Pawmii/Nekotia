@@ -429,7 +429,8 @@ int64_t do_pread(uint64_t fd, uint64_t buffer, uint64_t length, int64_t offset, 
 }
 
 // ---- terminal ioctls on /dev/console; device requests (display, audio) passed through.
-int64_t do_ioctl(uint64_t fd, uint64_t request, uint64_t arg) {
+// Linux takes an unsigned int command. musl may sign-extend _IOWR values into RSI.
+int64_t do_ioctl(uint64_t fd, uint32_t request, uint64_t arg) {
     vfs::File* f = take(fd);
     if (!f) return -EBADF;
     bool console = is_console(f);
