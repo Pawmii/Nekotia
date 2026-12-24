@@ -404,7 +404,7 @@ test-nvidia-intel-iommu:
 
 # Real mixed low/high PMM inventory. Keep the standard test device list,
 # only change Q35's actual memory placement in this isolated integration image.
-NV_MIXED_RAM_MACHINE := q35,max-ram-below-4g=512M
+override NV_MIXED_RAM_MACHINE := q35,max-ram-below-4g=512M
 .PHONY: test-nvidia-mixed-ram
 test-nvidia-mixed-ram:
 	$(MAKE) BUILD=build/nvidia-mixed-ram NVIDIA=1 NVIDIA_FW_DIR= NV_MIXED_RAM_SMOKE=1 TEST_MACHINE='$(NV_MIXED_RAM_MACHINE)' TEST_MEMORY=1024M build/nvidia-mixed-ram/drivers/nvidia.sys check-nvidia test
@@ -412,7 +412,7 @@ test-nvidia-mixed-ram:
 	    test "$$(grep -aFc 'nvtest: native below-4GiB CPU RAM status 2 (usable high RAM present; no DMA grant)' "$$log")" = 1; \
 	    test "$$(grep -aFc '[nvidia] native below-4GiB CPU RAM whole-compound and scatter verified; usable high RAM present; no DMA grant' "$$log")" = 1; \
 	    test "$$(grep -aFc '[nvidia] real PMM free RAM at/above 4GiB present after low-RAM check' "$$log")" = 1; \
-	    ! grep -aFq 'usable high RAM absent; no DMA grant' "$$log"; done
+	    if grep -aEq 'usable high RAM absent; no DMA grant|real PMM free RAM at/above 4GiB absent after low-RAM check' "$$log"; then exit 1; fi; done
 
 ifeq ($(BUILD),build/nvidia-mixed-ram)
 ifneq ($(NV_MIXED_RAM_SMOKE),1)
