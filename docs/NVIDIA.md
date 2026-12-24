@@ -808,6 +808,23 @@ timeout **124**. UEFI явно сообщил `BdsDxe: No bootable option or dev
 загрузка с DMA-устройства не использовалась. Это не завершённая веха и
 не запрос аппаратного прогона RTX.
 
+**Отдельный PIO PXE boot-proof, не DMA preflight.** Эксперимент
+`f49dde2` заменил неподдерживаемый ISA IDE boot только для проверки
+входа в ядро: штатный QEMU NE2000 PIO и локальный ограниченный TFTP
+с проверенными boot-файлами, без внешней сети, host NIC или pass-through.
+BIOS действительно загрузил ядро Limine, проверил и загрузил подписанный
+`platform.drv`, затем инвентаризация обнаружила четвёртую PCI-функцию
+и строго отказала: `unexpected/incomplete PCI inventory count 4`,
+`REFUSED: unknown requester topology/resource`, QEMU status **3**.
+Это только доказательство boot-пути и правильного отказа, а не успешная
+проверка VT-d/EDU. Первый UEFI запуск не смог загрузить раздельный
+образ OVMF (status 1); повтор с полным штатным OVMF дал
+`BdsDxe: No bootable option or device was found.` и timeout **124**.
+Логи сохранены отдельно в `build/nvidia-experiments/pxe-boot-proof-bd05804/`.
+Критерий допуска не расширялся ради дополнительного NIC, права DMA не
+выданы. Оба эксперимента остаются вне штатной рабочей сборки; новой
+аппаратной вехи или запроса перезагрузки RTX здесь нет.
+
 **Отдельный тест Intel IOMMU.** `make test-nvidia-intel-iommu` использует q35,
 `-device intel-iommu`, PCI testdev и отдельное дерево `build/nvidia-intel-iommu/`,
 без прошивок NVIDIA. В обоих логах BIOS/UEFI требуется `nvtest: verified DMA topology profile 1`.
