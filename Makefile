@@ -340,6 +340,51 @@ $(error headless reservation profile cannot create a normal ISO)
 endif
 endif
 
+# Isolated HPET deadline service diagnostics; ordinary test/ISO never programs it.
+deadline_comma := ,
+.PHONY: test-hpet-deadline test-deadline-positive test-deadline-no-fsb test-deadline-absent
+test-hpet-deadline:
+	$(MAKE) test-deadline-positive
+	$(MAKE) test-deadline-no-fsb
+	$(MAKE) test-deadline-absent
+
+test-deadline-positive test-deadline-no-fsb test-deadline-absent:
+	@test -n "$(OVMF)" || { echo "HPET deadline profiles require BIOS + UEFI" >&2; exit 1; }
+	$(MAKE) BUILD=$(patsubst test-%,build/%,$@) NVIDIA=0 NVIDIA_FW_DIR= \
+	    DEADLINE_PROFILE=$(if $(filter test-deadline-positive,$@),deadline-test,$(if $(filter test-deadline-no-fsb,$@),deadline-no-fsb-test,deadline-absent-test)) \
+	    TEST_MACHINE=$(if $(filter test-deadline-absent,$@),q35$(deadline_comma)hpet=off,q35) test
+	@for mode in bios uefi; do log="$(patsubst test-%,build/%,$@)/test-$$mode.log"; \
+	    grep -aFq '$(if $(filter test-deadline-positive,$@),deadline-test,$(if $(filter test-deadline-no-fsb,$@),deadline-no-fsb-test,deadline-absent-test)): PASS' "$$log" && \
+	    grep -aFq 'deadline: HPET probe result=$(if $(filter test-deadline-positive,$@),0,$(if $(filter test-deadline-no-fsb,$@),2,1))' "$$log" || exit 1; \
+	    $(if $(filter test-deadline-positive,$@),grep -aEq 'deadline-test: measured period fs=.* callbacks=4' "$$log" || exit 1;,true;) done
+
+ifneq ($(strip $(DEADLINE_PROFILE)),)
+ifeq ($(DEADLINE_PROFILE),deadline-test)
+ifneq ($(BUILD):$(TEST_MACHINE),build/deadline-positive:q35)
+$(error invalid positive HPET profile)
+endif
+else ifeq ($(DEADLINE_PROFILE),deadline-no-fsb-test)
+ifneq ($(BUILD):$(TEST_MACHINE),build/deadline-no-fsb:q35)
+$(error invalid no-FSB HPET profile)
+endif
+else ifeq ($(DEADLINE_PROFILE),deadline-absent-test)
+ifneq ($(BUILD):$(TEST_MACHINE),build/deadline-absent:q35$(deadline_comma)hpet=off)
+$(error invalid absent HPET profile)
+endif
+else
+$(error invalid DEADLINE_PROFILE)
+endif
+ifneq ($(NVIDIA):$(MAKECMDGOALS),0:test)
+$(error HPET deadline profile is a dedicated non-NVIDIA test ISO only)
+endif
+ifeq ($(strip $(OVMF)),)
+$(error HPET deadline profile requires BIOS + UEFI)
+endif
+ifneq ($(filter 1,$(NV_PRIVATE_STACK) $(NV_PRIVATE_GL_STACK) $(NV_DMAR_SMOKE) $(NV_HEADLESS_SMOKE) $(NV_LOADER_SMOKE)),)
+$(error HPET deadline profile cannot mix with another special boot profile)
+endif
+endif
+
 # Optional rejection regressions. Never change the ordinary NVIDIA image or its expected mask.
 .PHONY: test-nvidia-fw-rejection test-nvidia-reject-gsp test-nvidia-reject-ucodes
 test-nvidia-fw-rejection:
@@ -483,7 +528,7 @@ $(BUILD)/nekotia.iso: $(BUILD)/nekotia.elf $(BUILD)/limine.conf $(BUILD)/initrd.
 # Same kernel, but the command line says `test`: the kernel runs its self tests and leaves QEMU
 # through the isa-debug-exit device (exit status 1 = all passed, 3 = failures).
 $(BUILD)/nekotia-test.iso: $(BUILD)/nekotia.elf $(BUILD)/limine.conf $(BUILD)/initrd.tar
-	sed 's/^\( *cmdline:\).*/\1 test/' $(BUILD)/limine.conf > $(BUILD)/limine-test.conf
+	sed 's/^\( *cmdline:\).*/\1 test$(if $(DEADLINE_PROFILE), $(DEADLINE_PROFILE))/' $(BUILD)/limine.conf > $(BUILD)/limine-test.conf
 	$(call make-iso,$(BUILD)/limine-test.conf,$@,$(BUILD)/iso_root_test)
 
 # Disks: `make run` attaches build/disk.img (created once, kept between runs) as /dev/vda;
@@ -510,11 +555,13 @@ $(DISK):
 	truncate -s $(DISK_SIZE) $@
 
 TEST_MEMORY ?= 256M
-TEST_FLAGS ?= -M q35 -cpu qemu64,+smep,+smap -m $(TEST_MEMORY) -smp 4 -display none -serial stdio -no-reboot \
+TEST_MACHINE ?= q35
+TEST_FLAGS ?= -M $(TEST_MACHINE) -cpu qemu64,+smep,+smap -m $(TEST_MEMORY) -smp 4 -display none -serial stdio -no-reboot \
               -audiodev none,id=snd0 -device ich9-intel-hda -device hda-output,audiodev=snd0 \
               -device isa-debug-exit,iobase=0xf4,iosize=0x04
 # A BAR with no driver to race or display to corrupt. Never attaches on a normal boot.
 TEST_NV_BAR_FIXTURE = $(if $(filter 1,$(NVIDIA)),-device pci-testdev) $(if $(filter 1,$(NV_DMAR_SMOKE)),-device intel-iommu) $(if $(filter 1,$(NV_HEADLESS_SMOKE)),-vga none)
+TEST_DEADLINE_FLAGS = $(if $(DEADLINE_PROFILE),-accel tcg $(if $(filter deadline-test,$(DEADLINE_PROFILE)),-global hpet.msi=on,$(if $(filter deadline-no-fsb-test,$(DEADLINE_PROFILE)),-global hpet.msi=off)))
 TEST_TIMEOUT ?= 60
 # TEST_NIC=rtl8139 exercises the Realtek C+ DMA rings.
 TEST_NIC ?= virtio-net-pci
@@ -534,10 +581,10 @@ TEST_DISK_FLAGS = -drive file=$(TEST_DISK),if=none,id=disk0,format=raw -device v
 
 test: $(BUILD)/nekotia-test.iso
 	@rm -f $(TEST_DISK) $(TEST_FAT); truncate -s 8M $(TEST_DISK); truncate -s 64M $(TEST_FAT); rm -f $(TEST_SATA) $(TEST_NVME); truncate -s 8M $(TEST_SATA); truncate -s 8M $(TEST_NVME); rm -f $(TEST_USB); truncate -s 8M $(TEST_USB); scripts/make-ext-images.sh $(BUILD) >/dev/null
-	@echo "== QEMU (BIOS)"; timeout $(TEST_TIMEOUT) $(QEMU) $(TEST_FLAGS) $(TEST_NV_BAR_FIXTURE) $(TEST_DISK_FLAGS) -cdrom $< > $(BUILD)/test-bios.log 2>&1; \
+	@echo "== QEMU (BIOS)"; timeout $(TEST_TIMEOUT) $(QEMU) $(TEST_FLAGS) $(TEST_NV_BAR_FIXTURE) $(TEST_DEADLINE_FLAGS) $(TEST_DISK_FLAGS) -cdrom $< > $(BUILD)/test-bios.log 2>&1; \
 	  status=$$?; sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' $(BUILD)/test-bios.log | grep -aE '^(  (ok|FAIL)|selftest)'; \
 	  if [ $$status -ne 1 ]; then echo "test (BIOS): FAILED (status $$status, log: $(BUILD)/test-bios.log)"; exit 1; fi
-	@if [ -n "$(OVMF)" ]; then echo "== QEMU (UEFI)"; timeout $(TEST_TIMEOUT) $(QEMU) $(TEST_FLAGS) $(TEST_NV_BAR_FIXTURE) $(TEST_DISK_FLAGS) -bios $(OVMF) -cdrom $< > $(BUILD)/test-uefi.log 2>&1; \
+	@if [ -n "$(OVMF)" ]; then echo "== QEMU (UEFI)"; timeout $(TEST_TIMEOUT) $(QEMU) $(TEST_FLAGS) $(TEST_NV_BAR_FIXTURE) $(TEST_DEADLINE_FLAGS) $(TEST_DISK_FLAGS) -bios $(OVMF) -cdrom $< > $(BUILD)/test-uefi.log 2>&1; \
 	  status=$$?; sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' $(BUILD)/test-uefi.log | grep -aE '^selftest'; \
 	  if [ $$status -ne 1 ]; then echo "test (UEFI): FAILED (status $$status, log: $(BUILD)/test-uefi.log)"; exit 1; fi; fi
 	@echo "== FAT32 image written by the kernel (scripts/fatcheck.py)"; python3 -I scripts/fatcheck.py $(TEST_FAT) | tail -4 && \
