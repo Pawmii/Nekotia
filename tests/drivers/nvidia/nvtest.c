@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 struct version { unsigned cmd, reply; char string[64]; };
@@ -16,8 +18,13 @@ struct version { unsigned cmd, reply; char string[64]; };
 int main(int argc, char **argv) {
     int no_gpu = argc == 2 && !strcmp(argv[1], "--no-gpu");
     CHECK(argc == 1 || no_gpu);
+    int control = open("/dev/drivers/nvidia", O_RDONLY);
+    CHECK(control >= 0);
     int fd = open("/dev/nvidiactl", O_RDWR);
     CHECK(fd >= 0);
+    int independent = open("/dev/nvidiactl", O_RDONLY);
+    CHECK(independent >= 0 && ioctl(control, 0xd02f, (unsigned long)fd) == 0 &&
+          ioctl(control, 0xd02f, (unsigned long)independent) == 0);
     struct version v = {.cmd = '2'};
     CHECK(ioctl(fd, CHECK_VERSION, &v) == 0);
     CHECK(v.reply == 1 && !strcmp(v.string, "620.73.04"));
@@ -34,9 +41,36 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, CHECK_VERSION, NULL) == -1 && errno == EFAULT);
     CHECK(ioctl(fd, _IOWR('F', 210, int), &v) == -1 && errno == EOPNOTSUPP);
     CHECK(ioctl(fd, _IOWR('F', 200, struct version), &v) == -1 && errno == EOPNOTSUPP);
-    CHECK(close(fd) == 0);
-    fd = open("/dev/drivers/nvidia", O_RDONLY);
-    CHECK(fd >= 0);
+    // Three successful negotiations above. Bad/malformed/copy-failed requests don't increment.
+    CHECK(ioctl(control, 0xd02f, (unsigned long)fd) == 3);
+    CHECK(ioctl(control, 0xd02f, (unsigned long)independent) == 0);
+    int alias = dup(fd);
+    CHECK(alias >= 0 && ioctl(control, 0xd02f, (unsigned long)alias) == 3);
+    CHECK(close(fd) == 0 &&
+          ioctl(control, 0xd02f, (unsigned long)fd) == -1 && errno == EBADF);
+    CHECK(mmap(NULL,4096,PROT_READ,MAP_SHARED,alias,0) == MAP_FAILED && errno == EOPNOTSUPP);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        struct version query = {.cmd = '2'};
+        _exit(ioctl(alias, CHECK_VERSION, &query) == 0 &&
+              ioctl(control, 0xd02f, (unsigned long)alias) == 4 ? 0 : 1);
+    }
+    int child_status;
+    CHECK(waitpid(child,&child_status,0) == child && WIFEXITED(child_status) && !WEXITSTATUS(child_status));
+    CHECK(ioctl(control, 0xd02f, (unsigned long)alias) == 4);
+    CHECK(ioctl(control, 0xd02f, (unsigned long)independent) == 0);
+    v.cmd = '2';
+    CHECK(ioctl(independent, CHECK_VERSION, &v) == 0);
+    CHECK(ioctl(control, 0xd02f, (unsigned long)independent) == 1);
+    CHECK(close(alias) == 0 && close(independent) == 0);
+    int fresh = open("/dev/nvidiactl", O_RDONLY);
+    CHECK(fresh >= 0 && ioctl(control, 0xd02f, (unsigned long)fresh) == 0 && close(fresh) == 0);
+    CHECK(ioctl(control, 0xd02f, (unsigned long)control) == -1 && errno == EBADF);
+    int write_only = open("/dev/nvidiactl", O_WRONLY);
+    CHECK(write_only >= 0 && ioctl(control, 0xd02f, (unsigned long)write_only) == -1 &&
+          errno == EBADF && close(write_only) == 0);
+    fd = control;
     int count = ioctl(fd, 0xd001, 0UL);
     CHECK(count >= 0);
     if (no_gpu) {
