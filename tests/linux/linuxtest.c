@@ -30,6 +30,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -1128,8 +1129,12 @@ static void owned_scm_transactions(void) {
             if (phase==2) { memcpy(page,&m,sizeof(m));out=(struct msghdr*)page; }
             if (mprotect(page,SH_PAGE,PROT_READ)<0) { check(0,"SCM protect fixture page");break; }
             slot=next_owned_slot(fds[0]);
+            // Pinned musl recvmsg copies its temporary msghdr back to the
+            // caller after the syscall. Test the native protected-header
+            // EFAULT directly, not a subsequent libc userspace write.
             ok=slot>=0 && send_owned_rights(sv[0],fds,1,'X',0)==1 &&
-                recvmsg(sv[1],out,MSG_CMSG_CLOEXEC)==-1 && errno==EFAULT &&
+                (phase==2 ? syscall(SYS_recvmsg,sv[1],out,MSG_CMSG_CLOEXEC) :
+                            recvmsg(sv[1],out,MSG_CMSG_CLOEXEC))==-1 && errno==EFAULT &&
                 page[128]==0x5a && no_descriptor_leak(fds[0],slot);
             io.iov_base=&byte;
             m=receive_header(&io,NULL,0);

@@ -9,6 +9,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -481,7 +482,9 @@ static int reservation_checks(int control) {
     CHECK(ioctl(control,0xd050,1UL)==1 && reservation_invisible(a) && reservation_invisible(b));
     int ordinary=open("/dev/null",O_RDONLY|O_CLOEXEC);
     CHECK(ordinary>=0 && ordinary!=a && ordinary!=b && normal_null_fd(ordinary,FD_CLOEXEC));
-    CHECK(dup2(ordinary,a)==-1 && errno==EBUSY && normal_null_fd(ordinary,FD_CLOEXEC));
+    // Pinned musl dup2 retries native EBUSY indefinitely. Here we require
+    // the single native result while the same test owns a pending slot.
+    CHECK(syscall(SYS_dup2,ordinary,a)==-1 && errno==EBUSY && normal_null_fd(ordinary,FD_CLOEXEC));
     CHECK(close(ordinary)==0);
 
     pid_t child=fork();
