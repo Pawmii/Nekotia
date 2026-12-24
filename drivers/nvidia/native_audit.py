@@ -240,6 +240,9 @@ COMPILED_REPLACEMENTS = {
                        ("threadStateGlobalAlloc", "threadStateGlobalFree", "neko_nv_thread_native_idle")),
     "os_stubs.o": ("os-stubs-native.o", "os_stubs.c",
                    ("osInitGetAcpiTable", "osGetAcpiTable")),
+    "g_gpu_mgr_nvoc.o": ("g-gpumgr-native.o", "g_gpu_mgr_nvoc.c",
+                         ("__nvoc_objCreate_OBJGPUMGR", "__nvoc_objCreateDynamic_OBJGPUMGR",
+                          "__nvoc_ctor_OBJGPUMGR", "__nvoc_dtor_OBJGPUMGR")),
     "g_platform_nvoc.o": ("g-platform-native.o", "g_platform_nvoc.c",
                           ("__nvoc_objCreate_OBJPFM", "__nvoc_objCreateDynamic_OBJPFM",
                            "__nvoc_ctor_OBJPFM", "__nvoc_dtor_OBJPFM")),
@@ -504,6 +507,76 @@ def sys_child_provenance(manifest, source_dir, raw_by_name):
             raise RuntimeError(f"unverified actual NVOC child source derivative: {name}")
         result[name] = {**row, "pinned_evidence_inputs": data["evidence_inputs"]}
     return result
+
+
+# The actual original GPU manager constructor/destructor and genuine
+# architecture class/HAL dependencies are NOT replaced. Only this exact
+# generated object allocator has the scoped private refusal seam.
+GPUMGR_CHILD_SOURCE = "generated/g_gpu_mgr_nvoc.c"
+GPUMGR_CHILD_SHA = "00fc2d6386f0b38dd50f5929b1cb08993cb5c96eba2fa5e476e57f9a65543d7b"
+GPUMGR_CHILD_EVIDENCE = {
+    "generated/g_gpu_mgr_nvoc.h": "11fa9328eff2b898bb3baa151306ffe58100ab338b4c5ad01a0916b76081a885",
+    "src/kernel/gpu_mgr/gpu_mgr.c": "5622a88eebd6dc4ef5712360a7d806da600c56066163f72b896f367277fa32b6",
+    "src/kernel/core/system.c": "418f7bef6ca255f5a9e6a9e3cff2f011adfe6968b7f07d5ff5772c8ff5f41b29",
+    "generated/g_object_nvoc.c": "a2fda394bc0ca25a93c041b57492521c1d07dfb0adfd4a0198662866ce07ad9a",
+    "generated/g_object_nvoc.h": "8d962b70f3c988a27a0d5bf5ed7e0e38124f5ef87775602da063e8fecd749c8b",
+    "src/libraries/nvoc/src/runtime.c": "2ec8b55992388d74a8e11058f6d4aea8011f9905e21b9add850f3aa52c6109a1",
+    "src/libraries/containers/list.c": "3758b82c26dd95daa47be41a6bbe9ffb690b417d1599182b5fdc77fd6e298edc",
+    "generated/g_gpu_arch_nvoc.c": "d1456d86959fd4b173daac8deed0ca865ba0afa1ced5631adc485a910b6a147b",
+    "generated/g_gpu_arch_nvoc.h": "c6d63dedd4a3ef3dc92fbd877f03de94b69f40e3b18fa1cf215d396957046269",
+    "src/kernel/gpu/gpu_arch.c": "ff39bab3690dc8f2c388e1b8b255ea0a7f29975ae8a3810e26502ed290ccc5c3",
+    "generated/g_gpu_halspec_nvoc.c": "1cd26fd696d2ac7bf76ad61529063eaf1e68206e41260c62bcab8b64ac5fc975",
+    "generated/g_gpu_halspec_nvoc.h": "8a0ae8b0d2509a9fa31e90e51ece9294935271bc6a3adcc1fdf70b3521a92f0e",
+    "generated/g_chips2halspec_nvoc.c": "8e213d10ec5048c94801a579992db1ca2bf5da9add0099855c5544cde7d9f7f7",
+    "../common/sdk/nvidia/inc/ctrl/ctrlc56f.h": "d9ccc3bdb040d3a2eeaca1638c88e005d9d099cf14499a91779b66570b0129bf",
+    "src/kernel/gpu/arch/hopper/kern_gpu_arch_gh100.c": "aed864386374d611ed728b4aedfffe14cb6226942c7d2b2109f81640e448e23b",
+    "src/kernel/gpu/arch/turing/kern_gpu_arch_tu102.c": "0a88e0972442d478f8e8932f79a4bd92b4ac78865d92ce18d751e4fcf1d13b7b",
+    "src/kernel/gpu/arch/t23x/kern_gpu_arch_t234d.c": "34b1dfa35ce4c4abdb3112239d548cdf29d7f64896d1b3a55da00b0e5690b300",
+    "src/kernel/gpu/arch/blackwell/kern_gpu_arch_gb10b.c": "504dcb570997bf5c32078f21573a8edd820f7d99850bd3f1bce55feff5c0b8b9",
+}
+GPUMGR_ORIGINAL_UNITS = {
+    "gpu_mgr.o": ("gpu_mgr.c", {"gpumgrConstruct_IMPL", "gpumgrDestruct_IMPL", "gpumgrRegisterGpuId"}, ()),
+    "g_gpu_arch_nvoc.o": ("g_gpu_arch_nvoc.c", {"__nvoc_objCreateDynamic_GpuArch"}, ("GpuArch",)),
+    "g_gpu_halspec_nvoc.o": ("g_gpu_halspec_nvoc.c", {"__nvoc_ctor_GpuHalspecOwner"}, ("GpuHalspecOwner",)),
+    "g_chips2halspec_nvoc.o": ("g_chips2halspec_nvoc.c", {"__nvoc_init_halspec_ChipHal", "__nvoc_init_halspec_TegraChipHal"}, ()),
+    "gpu_arch.o": ("gpu_arch.c", {"gpuarchConstruct_IMPL"}, ()),
+    "kern_gpu_arch_gh100.o": ("kern_gpu_arch_gh100.c", {"gpuarchGetSystemPhysAddrWidth_GH100"}, ()),
+    "kern_gpu_arch_tu102.o": ("kern_gpu_arch_tu102.c", {"gpuarchGetSystemPhysAddrWidth_TU102"}, ()),
+    "kern_gpu_arch_t234d.o": ("kern_gpu_arch_t234d.c", {"gpuarchGetSystemPhysAddrWidth_T234D"}, ()),
+    "kern_gpu_arch_gb10b.o": ("kern_gpu_arch_gb10b.c", {"gpuarchGetSystemPhysAddrWidth_GB10B", "gpuarchGetDmaAddrWidth_GB10B", "gpuarchGetGpcFuseStatusOffset_GB10B"}, ()),
+}
+
+
+def gpumgr_child_provenance(manifest, source_dir, raw_by_name):
+    obj = raw_by_name.get("g-gpumgr-native.o")
+    helper = raw_by_name.get("gpumgr_child_boot.o")
+    if not obj and not helper:
+        if manifest:
+            raise RuntimeError("private GPU manager child manifest without provider")
+        return {}
+    if not obj or not helper or not manifest:
+        raise RuntimeError("actual private GPU manager generated derivative, fixture and provenance required")
+    data = json.loads(manifest.read_text())
+    rows = data.get("units", [])
+    if (data.get("vendor_version") != "620.73.04" or len(rows) != 1 or
+            data.get("generator_sha256") != hashlib.sha256(
+                (source_dir / "gpumgr_child_patch.py").read_bytes()).hexdigest() or
+            data.get("evidence_inputs") != GPUMGR_CHILD_EVIDENCE):
+        raise RuntimeError("unverified pinned actual GPU manager child generator/evidence")
+    row = rows[0]
+    generated = manifest.parent / "g_gpu_mgr_nvoc.c"
+    if (manifest.resolve().parent.parent != obj.resolve().parent or
+            helper.resolve().parent != obj.resolve().parent or
+            row.get("generated") != generated.name or row.get("original") != GPUMGR_CHILD_SOURCE or
+            row.get("original_sha256") != GPUMGR_CHILD_SHA or row.get("generated_sha256") != hashlib.sha256(
+                generated.read_bytes()).hexdigest() or not row.get("changes") or
+            "neko_nv_gpumgr_child_alloc_fault" not in nm(obj, undefined=True) or
+            not all(nm(obj).get(n) == "R" for n in sys_child_class_metadata("OBJGPUMGR")) or
+            not source_identity(helper, "gpumgr_child_boot.c") or
+            not all(nm(helper).get(n) == "T" for n in ("neko_nv_gpumgr_child_boot_check",
+                "neko_nv_gpumgr_child_boot_clean", "neko_nv_gpumgr_child_alloc_fault"))):
+        raise RuntimeError("unverified exact native generated GPU manager child fixture/derivative")
+    return {obj.name: {**row, "pinned_evidence_inputs": data["evidence_inputs"]}}
 
 
 # One exact system source lineage: the existing genuine g_pSys and original
@@ -856,7 +929,8 @@ def annotate_raw_link(raw_link, kernel):
 def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=None,
                gpu_lock_manifest=None, rmapi_cache_manifest=None, rmapi_lock_manifest=None,
                osinit_registry_manifest=None, server_boot_manifest=None, oplog_boot_manifest=None,
-               system_export_manifest=None, rm_locks_manifest=None, sys_child_manifest=None):
+               system_export_manifest=None, rm_locks_manifest=None, sys_child_manifest=None,
+               gpumgr_child_manifest=None):
     raw_by_name = {p.name: p for p in raw}
     raw_names = set(raw_by_name)
     provenance = native_init_provenance(native_init_manifest, source_dir, raw_by_name)
@@ -877,6 +951,20 @@ def select_raw(vendor_units, raw, providers, source_dir, native_init_manifest=No
     provenance.update(oplog_boot_provenance(oplog_boot_manifest, source_dir, raw_by_name))
     provenance.update(system_export_provenance(system_export_manifest, source_dir, raw_by_name))
     provenance.update(sys_child_provenance(sys_child_manifest, source_dir, raw_by_name))
+    provenance.update(gpumgr_child_provenance(gpumgr_child_manifest, source_dir, raw_by_name))
+    if "g-gpumgr-native.o" in raw_names:
+        originals = [p for p in vendor_units if p.name == "g_gpu_mgr_nvoc.o"]
+        if (len(originals) != 1 or not source_identity(originals[0], "g_gpu_mgr_nvoc.c") or
+                not all(nm(originals[0]).get(n) == "T" for n in COMPILED_REPLACEMENTS["g_gpu_mgr_nvoc.o"][2]) or
+                not all(nm(originals[0]).get(n) == "R" for n in sys_child_class_metadata("OBJGPUMGR")) or
+                "neko_nv_gpumgr_child_alloc_fault" in nm(originals[0], undefined=True)):
+            raise RuntimeError("expected exactly one actual original pinned generated GPU manager unit")
+        for name, (filename, exports, classes) in GPUMGR_ORIGINAL_UNITS.items():
+            originals = [p for p in vendor_units if p.name == name]
+            if (name in raw_names or len(originals) != 1 or not source_identity(originals[0], filename) or
+                    not all(nm(originals[0]).get(n) == "T" for n in exports) or
+                    not all(nm(originals[0]).get(n) == "R" for cls in classes for n in sys_child_class_metadata(cls))):
+                raise RuntimeError(f"actual original GPU manager/architecture provider missing or replaced: {name}")
     if "g-platform-native.o" in raw_names:
         for name, (_, original, _, cls) in SYS_CHILD_UNITS.items():
             originals = [p for p in vendor_units if p.name == name]
@@ -1105,6 +1193,7 @@ def main():
     ap.add_argument("--oplog-boot-manifest", type=Path)
     ap.add_argument("--system-export-manifest", type=Path)
     ap.add_argument("--sys-child-manifest", type=Path)
+    ap.add_argument("--gpumgr-child-manifest", type=Path)
     ap.add_argument("providers", type=Path, nargs="*")
     a = ap.parse_args()
     if a.self_test:
@@ -1237,6 +1326,33 @@ def main():
             "retained_private_lifecycle_symbols": retained,
             "raw_replacement_source": RM_LOCKS_SOURCE,
             "limitation": "actual mandatory outer wrapper receipt and inner empty GPU-lock registry lifecycle, duplicate and independent owner refusal; legacy macros do not evaluate SYS in pinned basic model, no actual GPU lock acquisition or OBJSYS"})
+    if any(p.name == "g-gpumgr-native.o" for p in a.raw_provider):
+        gpu_class_metadata = set().union(*(sys_child_class_metadata(c) for c in
+                                          ("Object", "OBJGPUMGR", "GpuArch", "GpuHalspecOwner")))
+        gpu_child_roots = {"neko_nv_gpumgr_child_boot_check", "neko_nv_gpumgr_child_boot_clean",
+                           "neko_nv_gpumgr_child_alloc_fault", "__nvoc_objCreateDynamic_OBJGPUMGR",
+                           "__nvoc_objCreateDynamic_GpuArch", "__nvoc_objCreate_Object", "__nvoc_dtor_OBJGPUMGR",
+                           "gpumgrConstruct_IMPL", "gpumgrDestruct_IMPL", "gpumgrDestroyPcieP2PCapsCache_IMPL",
+                           "gpuarchConstruct_IMPL", "nvAssertOkFailedNoLog"} | gpu_class_metadata
+        gpu_child_roots |= set().union(*(row[1] for key, row in GPUMGR_ORIGINAL_UNITS.items() if key.startswith("kern_gpu_arch_")))
+        retained = sorted(gpu_child_roots & set(prelink) & set(final))
+        if (set(retained) != gpu_child_roots or
+                not all(prelink.get(n) == "R" and final.get(n) == "R" for n in gpu_class_metadata)):
+            raise RuntimeError("actual signed private GPU manager child/real architecture metadata and assertions incomplete")
+        gpu_operations = {"gpumgrRegisterGpuId", "gpumgrUnregisterGpuId", "gpumgrAttachGpu", "gpumgrGetGpuArch_IMPL",
+                          "gpumgrAddSystemMIGInstanceTopo_IMPL", "gpumgrSetSystemMIGEnabled_IMPL",
+                          "gpumgrCacheCreateComputeInstance_IMPL", "gpumgrCacheCreateGpuInstance_IMPL",
+                          "gpumgrCacheSetMIGEnabled_IMPL", "gpumgrInitPcieP2PCapsCache_IMPL",
+                          "gpumgrStorePcieP2PCapsCache_IMPL", "gpumgrGetPcieP2PCapsFromCache_IMPL",
+                          "gpumgrRemovePcieP2PCapsFromCache_IMPL", "coreInitializeRm", "RmInitRm", "sysConstruct_IMPL"}
+        if gpu_operations & (set(prelink) | set(final)):
+            raise RuntimeError("actual GPU registration/cache entry/MIG/system operation retained in signed child fixture")
+        report["native_foundations"].append({
+            "facility": "pinned-private-NVOC-empty-GPU-manager-child",
+            "retained_private_lifecycle_symbols": retained,
+            "raw_replacement_source": GPUMGR_CHILD_SOURCE,
+            "original_gpu_manager_and_architecture_units": sorted(GPUMGR_ORIGINAL_UNITS),
+            "limitation": "actual generated empty child, unchanged vendor constructor/destructor and assertions, genuine GpuArch metadata required by original destructor; no GPU or architecture child created, registration, cache entries, MIG/P2P grants or OBJSYS"})
     if any(p.name == "g-platform-native.o" for p in a.raw_provider):
         child_metadata = set().union(*(sys_child_class_metadata(cls) for cls in ("Object", "OBJPFM", "CarveoutMgr")))
         child_roots = {"neko_nv_sys_child_boot_check", "neko_nv_sys_child_boot_clean",
@@ -1406,7 +1522,7 @@ def main():
             vendor_units, a.raw_provider + raw_only, providers, a.source_dir, a.native_init_manifest,
             a.gpu_lock_manifest, a.rmapi_cache_manifest, a.rmapi_lock_manifest,
             a.osinit_registry_manifest, a.server_boot_manifest, a.oplog_boot_manifest,
-            a.system_export_manifest, a.rm_locks_manifest, a.sys_child_manifest)
+            a.system_export_manifest, a.rm_locks_manifest, a.sys_child_manifest, a.gpumgr_child_manifest)
         report["raw_combined_link"] = link_attempt(a.ld, a.out, raw_inputs, "raw-combined")
         report["raw_combined_link"]["vendor_unit_count"] = len(vendor_units)
         report["raw_combined_link"]["input_object_count"] = len(raw_inputs)

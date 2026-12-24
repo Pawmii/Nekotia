@@ -51,6 +51,7 @@
 #include "oplog_boot.h"
 #include "sys_export_cache_boot.h"
 #include "sys_child_boot.h"
+#include "gpumgr_child_boot.h"
 #include "native_init_patch.h"
 
 using namespace neko;
@@ -329,6 +330,17 @@ bool check_base_resource_handoff() {
               neko_nv_control_events_absent();
     }
     if (ok) {
+        // Actual private empty GPU manager class under a real Object,
+        // with unchanged vendor constructor/destructor/RTTI. No GPU or
+        // architecture child, cache entry, grant or SYS is constructed.
+        ok = neko_nv_gpumgr_child_boot_check();
+        if (!neko_nv_gpumgr_child_boot_clean())
+            panic("nvidia: private GPU manager child fixture left unverified native owner");
+        ok &= neko_nv_port_base_check() && neko_nv_caps_root_check() &&
+              neko_nv_log_sink_check() && neko_nv_log_vendor_absent() &&
+              neko_nv_control_events_absent();
+    }
+    if (ok) {
         // Actual NvLog/TLS reference and DBG lock, before any global
         // thread-state database. Check actual nested reference and lock
         // identity, and distinct native sink + root ownership.
@@ -367,6 +379,8 @@ bool check_base_resource_handoff() {
         panic("nvidia: private system export-cache still live before base rollback");
     if (!neko_nv_sys_child_boot_clean())
         panic("nvidia: private NVOC child tree still live before base rollback");
+    if (!neko_nv_gpumgr_child_boot_clean())
+        panic("nvidia: private GPU manager child tree still live before base rollback");
     if (vendor && !neko_nv_log_vendor_stop()) return false;
     // This private owner has exactly one base reference left. A status
     // mismatch may be an ordinary fixture failure, but a real unresolved
@@ -582,6 +596,8 @@ int64_t driver_load() {
             panic("nvidia: private system export-cache still owned at failed module load");
         if (!neko_nv_sys_child_boot_clean())
             panic("nvidia: private NVOC child tree still owned at failed module load");
+        if (!neko_nv_gpumgr_child_boot_clean())
+            panic("nvidia: private GPU manager child tree still owned at failed module load");
         // The base's true zero-ref/child-owner predicate also covers early
         // failures (including unsuccessful vendor or TLS stop) that could
         // otherwise return with actual module-owned state still live.
