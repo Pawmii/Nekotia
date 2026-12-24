@@ -58,10 +58,10 @@ class OfflineTests(unittest.TestCase):
         # before it can be mistaken for a valid NVIDIA runtime or published as an image.
         tree = self.base/"root"; tree.mkdir()
         pins = {}
-        for name in (s.PROBE, s.INTERP, s.LOADER, s.ICD, s.LIBC):
+        for name in (s.PROBE, s.INTERP, s.LOADER, s.ICD, s.LIBC, s.NOTICE):
             p=tree/name[1:]; p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(data)
             pins[name]=hashlib.sha256(data).hexdigest()
-        self.assertEqual(len(s.inventory(json.dumps({"driver_version":s.RELEASE,"sha256":pins}))),5)
+        self.assertEqual(len(s.inventory(json.dumps({"driver_version":s.RELEASE,"sha256":pins}))),6)
         root=os.open(tree,os.O_RDONLY|os.O_DIRECTORY)
         try:
             with self.assertRaisesRegex(ValueError, "vkprobe requires"):
@@ -73,7 +73,7 @@ class OfflineTests(unittest.TestCase):
             os.close(root)
 
     def test_manifest_and_no_path_escapes(self):
-        body = {"driver_version":s.RELEASE,"sha256":{p:"0"*64 for p in (s.PROBE,s.ICD,s.INTERP,s.LIBC,s.LOADER)}}
+        body = {"driver_version":s.RELEASE,"sha256":{p:"0"*64 for p in (s.PROBE,s.ICD,s.INTERP,s.LIBC,s.LOADER,s.NOTICE)}}
         for bad in ("/lib64/../evil.so", "/lib64/branch/a.so", "/etc/shadow"):
             b = json.loads(json.dumps(body)); b["sha256"][bad] = "0"*64
             with self.assertRaises(ValueError): s.inventory(json.dumps(b))
@@ -82,9 +82,15 @@ class OfflineTests(unittest.TestCase):
         with self.assertRaises(ValueError): s.json_object('{"a":1,"a":2}')
         good = {"file_format_version":"1.0.0","ICD":{"library_path":"libGLX_nvidia.so.0","api_version":"1.3.0"}}
         self.assertEqual(s.icd_target(json.dumps(good)), "/lib64/libGLX_nvidia.so.0")
+        drv101 = {"file_format_version":"1.0.1","ICD":{"library_path":"libGLX_nvidia.so.0","api_version":"1.4.357"}}
+        self.assertEqual(s.icd_target(json.dumps(drv101)), "/lib64/libGLX_nvidia.so.0")
+        for field, val in (("library_arch","32"), ("is_portability_driver",True), ("undefined_search_path","../x")):
+            with self.assertRaises(ValueError):
+                s.icd_target(json.dumps(dict(drv101, ICD=dict(drv101["ICD"], **{field:val}))))
+        self.assertIsNone(s.NOTICES.fullmatch("/usr/share/licenses/nvidia-userspace/../x"))
         for d in ("/usr/lib", "/lib/x86_64-linux-gnu"):
             layout = {"driver_version":s.RELEASE,"library_directory":d,"sha256":{
-                p:"0"*64 for p in (s.PROBE,s.ICD,s.INTERP,d+"/libc.so.6",d+"/libvulkan.so.1")}}
+                p:"0"*64 for p in (s.PROBE,s.ICD,s.INTERP,s.NOTICE,d+"/libc.so.6",d+"/libvulkan.so.1")}}
             self.assertIn(d+"/libc.so.6",s.inventory(json.dumps(layout)))
             self.assertEqual(s.icd_target(json.dumps(good),d), d+"/libGLX_nvidia.so.0")
             self.assertEqual(s.provider("ld-linux-x86-64.so.2",d),s.INTERP)

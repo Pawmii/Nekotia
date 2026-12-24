@@ -247,7 +247,7 @@ INITRD_FILES := $(shell find initrd -type f 2>/dev/null)
 .PHONY: nvidia-userspace
 nvidia-userspace:
 	@test -d build/nvidia-userspace-input/root && test -f build/nvidia-userspace-trust.json || { echo "Provide authorized files in build/nvidia-userspace-input/root and independent build/nvidia-userspace-trust.json (docs/NVIDIA.md)"; exit 1; }
-	$(MAKE) NVIDIA=1 BUILD=build/nvidia-userspace NV_PRIVATE_STACK=1 build/nvidia-userspace/drivers/nvidia.sys iso
+	umask 077; $(MAKE) NVIDIA=1 BUILD=build/nvidia-userspace NV_PRIVATE_STACK=1 build/nvidia-userspace/drivers/nvidia.sys iso
 
 ifeq ($(NV_PRIVATE_STACK),1)
 ifneq ($(NVIDIA):$(BUILD),1:build/nvidia-userspace)

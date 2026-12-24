@@ -25,6 +25,8 @@ INTERP = "/lib64/ld-linux-x86-64.so.2"
 LOADER = "/lib64/libvulkan.so.1"
 LIBC = "/lib64/libc.so.6"
 ICD = "/usr/share/vulkan/icd.d/nvidia_icd.json"
+NOTICE = "/usr/share/licenses/nvidia-utils/LICENSE"
+NOTICES = re.compile(r"^/usr/share/licenses/nvidia-userspace/[A-Za-z0-9][A-Za-z0-9.+_-]{0,62}$")
 NAMES = {"libEGL_nvidia.so.0", "libGLX_nvidia.so.0"}
 LIBNAME = re.compile(r"^[A-Za-z0-9_+.-]+\.so(?:\.[A-Za-z0-9_+.-]+)*$")
 MAX_BLOB = 512 * 1024 * 1024
@@ -56,14 +58,14 @@ def inventory(raw):
     require(set(manifest) in ({"driver_version", "sha256"}, {"driver_version", "sha256", "library_directory"}) and manifest["driver_version"] == RELEASE,
             f"trusted manifest must pin driver_version {RELEASE} and sha256")
     files = manifest["sha256"]
-    require(isinstance(files, dict) and 5 <= len(files) <= 128, "expected 5..128 manifest entries")
+    require(isinstance(files, dict) and 6 <= len(files) <= 128, "expected 6..128 manifest entries")
     for name, pin in files.items():
-        require(isinstance(name, str) and (name in (PROBE, ICD, INTERP) or
+        require(isinstance(name, str) and (name in (PROBE, ICD, INTERP, NOTICE) or NOTICES.fullmatch(name) or
                 name.startswith(directory + "/") and LIBNAME.fullmatch(name[len(directory)+1:]) and
                 len(name[len(directory)+1:]) <= 63 and name.split("/")[-1] != INTERP.split("/")[-1]),
                 f"path outside the staging profile: {name!r}")
         require(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin), f"invalid SHA-256: {name}")
-    for path in (PROBE, INTERP, directory+"/libvulkan.so.1", directory+"/libc.so.6", ICD):
+    for path in (PROBE, INTERP, directory+"/libvulkan.so.1", directory+"/libc.so.6", ICD, NOTICE):
         require(path in files, f"missing required path: {path}")
     return files
 
@@ -148,7 +150,14 @@ def closure(records, directory="/lib64"):
 def icd_target(raw, directory="/lib64"):
     doc = json_object(raw)
     icd = doc.get("ICD")
-    require(doc.get("file_format_version") == "1.0.0" and isinstance(icd, dict), "unsupported ICD manifest")
+    fmt = doc.get("file_format_version")
+    require(set(doc) == {"file_format_version", "ICD"} and fmt in ("1.0.0", "1.0.1") and isinstance(icd, dict),
+            "unsupported ICD manifest")
+    fields = {"api_version", "library_path", "library_arch"}
+    if fmt == "1.0.1":
+        fields.add("is_portability_driver")
+    require(set(icd) <= fields and icd.get("library_arch", "64") == "64" and
+            icd.get("is_portability_driver", False) is False, "unsupported ICD architecture, portability mode or field")
     require(isinstance(icd.get("api_version"), str) and re.fullmatch(r"1\.[0-9]+\.[0-9]+", icd["api_version"]),
             "invalid Vulkan ICD api_version")
     path = icd.get("library_path")
@@ -158,7 +167,7 @@ def icd_target(raw, directory="/lib64"):
 def add_file(tar, path, data):
     info = tarfile.TarInfo("." + path)
     info.size = len(data)
-    info.mode = 0o444 if path == ICD else 0o555
+    info.mode = 0o444 if path in (ICD, NOTICE) or NOTICES.fullmatch(path) else 0o555
     tar.addfile(info, io.BytesIO(data))
 
 def pack(raw_manifest, root, out):
@@ -169,10 +178,12 @@ def pack(raw_manifest, root, out):
     records, target = {}, None
     with tarfile.open(fileobj=out, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for path, pin in sorted(pins.items()):
-            data = read_regular(root, path[1:], 65536 if path == ICD else MAX_BLOB)
+            data = read_regular(root, path[1:], 65536 if path == ICD else 1048576 if path == NOTICE or NOTICES.fullmatch(path) else MAX_BLOB)
             require(hashlib.sha256(data).hexdigest() == pin, f"SHA-256 mismatch: {path}")
             if path == ICD:
                 target = icd_target(data, directory)
+            elif path == NOTICE or NOTICES.fullmatch(path):
+                require(data.strip() and b"\0" not in data, f"empty or binary license: {path}")
             else:
                 elf = inspect_elf(data, path, path in (loader, libc) or path.split("/")[-1] in NAMES)
                 records[path] = elf
