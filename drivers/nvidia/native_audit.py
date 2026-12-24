@@ -420,6 +420,22 @@ def main():
         raise RuntimeError("kernel export table empty or unrecognized")
     report = describe(vendor_defined, imports, {p.name: nm(p) for p in providers}, prelink, final, kernel,
                       {p.name: nm(p) for p in a.raw_provider})
+    # Conditional native absence contracts are *not* functional method
+    # implementations. Record only actual retained exported symbols and the
+    # exact permitted configuration separately from raw missing counts.
+    acpi_contract = {"nv_acpi_is_battery_present", "nv_acpi_ddc_method", "nv_acpi_dod_method",
+                     "nv_acpi_dsm_method", "nv_acpi_mux_method", "nv_acpi_rom_method"}
+    retained_acpi = sorted(acpi_contract & set(prelink) & set(final))
+    report["conditional_native_profiles"] = [{
+        "profile": "native-no-acpi-namespace-service",
+        "retained_export_names": retained_acpi,
+        "required_profile_exports_complete": set(retained_acpi) == acpi_contract,
+        "namespace_method_service": "unsupported in native table-only OS; no AML evaluation",
+        "physical_rechargeable_slot": "unknown; availability Boolean is not physical absence",
+        "vendor_contract": "kernel-open/nvidia/nv-acpi.c no-NV_LINUX_ACPI_EVENTS_SUPPORTED branch; status functions return NV_ERR_NOT_SUPPORTED with output fields unchanged",
+        "private_vendor_static_config_preflight_retained": all(name in prelink and name in final for name in
+            ("neko_nv_acpi_static_config_check", "osInitSystemStaticConfig")),
+        "limitation": "retained symbol presence does not prove the no-service profile or successful runtime preflight; diagnostics require native measured service and known platform/CC facts"}]
     report.update(schema_version=1, roots=list(ROOTS),
                   vendor_artifact=a.vendor.name, module_provider_artifacts=[p.name for p in providers],
                   raw_pre_gc_provider_artifacts=[p.name for p in a.raw_provider],

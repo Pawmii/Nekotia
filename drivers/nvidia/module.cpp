@@ -27,6 +27,7 @@
 #include "sys_platform.h"
 #include "rng_os.h"
 #include "memory_stats_os.h"
+#include "acpi_namespace_os.h"
 
 using namespace neko;
 
@@ -150,11 +151,22 @@ int64_t driver_load() {
     term::write(neko_nv_version());
     term::write(" (probe and native startup prerequisites only)\n");
     // Before any future real sysConstruct/static-config consumer, require
-    // neko_nv_cc_platform_ready() and neko_nv_sys_platform_known(). Unknown
+    // neko_nv_acpi_static_config_ready() (native service, known platform
+    // facts and CC readiness). Unknown
     // facts or active CC leave only the existing software-only, read-only
     // probe/prerequisite path available; Boolean callbacks are not proof
     // of absence unless the latter gate independently establishes it.
     if (!neko_nv_cc_platform_start()) return proc::kErrIo;
+    const int static_config = neko_nv_acpi_static_config_check();
+    if (static_config < 0) return proc::kErrIo;
+    if (static_config)
+        term::write("[nvidia] upstream static-config calculated on private snapshot; no OBJSYS or power policy activated\n");
+    else
+        term::write("[nvidia] upstream static-config preflight blocked by required platform/CC facts\n");
+    if (neko_nv_acpi_namespace_report() == NEKO_NV_ACPI_NAMESPACE_UNAVAILABLE)
+        term::write("[nvidia] ACPI namespace service unavailable in native table-only profile; physical battery slot unknown\n");
+    else
+        term::write("[nvidia] ACPI namespace profile changed; no supported native method service\n");
     if (!neko_nv_port_start()) return proc::kErrNoMemory;
     term::write("[nvidia] NVPort and RM control event lock initialized\n");
     if (!start_prerequisites()) {
@@ -281,6 +293,15 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
         case 0xd03d:
             if (arg) return proc::kErrBadArgument;
             return neko_nv_memory_stats_check() ? 1 : proc::kErrIo;
+        case 0xd03e: {
+            if (arg == 0) return neko_nv_acpi_namespace_check() ? 1 : proc::kErrIo;
+            if (arg == 1) return neko_nv_acpi_namespace_report();
+            if (arg == 2) {
+                int result = neko_nv_acpi_static_config_check();
+                return result < 0 ? proc::kErrIo : result;
+            }
+            return proc::kErrBadArgument;
+        }
         default: return proc::kErrNotSupported;
     }
 }

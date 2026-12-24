@@ -3,9 +3,21 @@
 // Specification §8 and AMD IOMMU Specification #48882 §5.2 / ACPICA definitions.
 // No remapping unit registers are mapped, read, or programmed here.
 #include "arch.hpp"
+#include <neko/acpi_namespace.hpp>
 #include <neko/pci.hpp>
 #include <neko/dma_topology.hpp>
 #include <neko/system_facts.hpp>
+
+namespace neko::acpi_namespace {
+Report report() {
+    // The native ACPI implementation below discovers static SDTs; it has
+    // no AML namespace manager or operation/event handlers. This is an OS
+    // service capability, not an inference from table contents or their
+    // absence. A future real namespace engine must replace this profile and
+    // independently establish rechargeable-slot knowledge.
+    return {Service::Unavailable, RechargeableSlot::Unknown};
+}
+}
 
 namespace neko::arch {
 namespace {
