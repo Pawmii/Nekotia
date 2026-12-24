@@ -44,10 +44,10 @@ static int capability_metadata_checks(int control, int mutate) {
         CHECK(metadata>=0 && read(metadata,actual,sizeof(actual))==len &&
               !memcmp(actual,expected,(size_t)len) && read(metadata,actual,1)==0);
         CHECK(ioctl(control,0xd037,(unsigned long)metadata+1)==0); // identity only, no grant
-        CHECK(open(path,O_WRONLY)==-1);
-        CHECK(open(path,O_RDWR|O_TRUNC)==-1);
-        CHECK(write(metadata,"x",1)==-1);
         if (mutate) {
+            CHECK(open(path,O_WRONLY)==-1);
+            CHECK(open(path,O_RDWR|O_TRUNC)==-1);
+            CHECK(write(metadata,"x",1)==-1);
             CHECK(truncate(path,0)==-1 && ftruncate(metadata,0)==-1);
             // chmod is a Linux-layer no-op in this ABI. It must not create a
             // grant, relax protection, or alter the actual immutable payload.
