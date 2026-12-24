@@ -234,7 +234,7 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
         case 0xd034: return neko_nv_hal_check() ? 1 : proc::kErrIo;
         case 0xd035: return neko_nv_platform_check() ? 1 : proc::kErrIo;
         case 0xd038:
-            if (arg > 1) return proc::kErrBadArgument;
+            if (arg > 2) return proc::kErrBadArgument;
             return neko_nv_pci_reservation_check(static_cast<int>(arg)) ? 1 : proc::kErrIo;
         case 0xd039:
             if (arg >= count) return proc::kErrBadArgument;
