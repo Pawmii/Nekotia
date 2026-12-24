@@ -5,6 +5,7 @@
 #include "port.h"
 #include "pages.h"
 #include "rm_start.h"
+#include "rm_start_hal.h"
 #include "pci.h"
 #include "irq.h"
 #include "gsp_stage.h"
@@ -41,7 +42,8 @@ Adapter adapters[pci::kMaxDevices];
 uint32_t count, verified_firmware;
 
 bool stop_prerequisites() {
-    bool ok = neko_nv_log_stop();
+    bool ok = neko_nv_hal_stop();
+    ok &= neko_nv_log_stop();
     ok &= neko_nv_registry_stop();
     neko_nv_thread_state_stop();
     return ok;
@@ -61,11 +63,18 @@ bool start_prerequisites() {
     }
     neko_nv_log_apply_registry();
     term::write("[nvidia] upstream RM registry, NVLog and debug initialized (full RM not initialized)\n");
+    if (!neko_nv_hal_start()) {
+        neko_nv_log_stop();
+        neko_nv_registry_stop();
+        neko_nv_thread_state_stop();
+        return false;
+    }
+    term::write("[nvidia] upstream private NVOC GA106 HAL identification catalog allocated (no registered engine HAL)\n");
     return true;
 }
 
 bool check_prerequisites() {
-    if (!neko_nv_thread_state_check() || !neko_nv_registry_check() || !neko_nv_log_check() ||
+    if (!neko_nv_thread_state_check() || !neko_nv_registry_check() || !neko_nv_log_check() || !neko_nv_hal_check() ||
         !neko_nv_nvlink_check() || !neko_nv_process_kernel_check())
         return false;
     term::write("[nvidia] upstream NVLink empty init/unload passed (no fabric enabled)\n");
@@ -96,6 +105,11 @@ void probe(Adapter& adapter, const pci::Device& d) {
     }
     if (!neko_nv_chip(boot, &adapter.chip)) {
         term::write(" (unrecognized BOOT42)\n");
+        return;
+    }
+    if (adapter.chip.id == 0x176 && !neko_nv_hal_match_ga106(boot)) {
+        adapter.chip = {};
+        term::write(" (vendor GA106 HAL identification failed)\n");
         return;
     }
     term::write(" chip ");
@@ -209,6 +223,7 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
         case 0xd031: return neko_nv_ctl_pid_ref(static_cast<int32_t>(static_cast<uint32_t>(arg)),
                                                static_cast<uint32_t>(arg >> 32));
         case 0xd032: return neko_nv_process_info(arg);
+        case 0xd034: return neko_nv_hal_check() ? 1 : proc::kErrIo;
         default: return proc::kErrNotSupported;
     }
 }
