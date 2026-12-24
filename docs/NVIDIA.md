@@ -1057,6 +1057,22 @@ QEMU status **1**; точные логи сохранены в
 эмулированного загрузочного источника в отдельной лаборатории, не
 положительный VT-d preflight и не аппаратная веха RTX.
 
+**Измеренные read-only idle facts BIOS Keep IOMMU.** Отдельный
+эксперимент `203bc29` получил действительный ответ Limine Keep IOMMU
+revision 0, подписанный `platform.drv`, 4/4 CPU online и TFTP media
+**3562352/19281920 байт**. Вновь подтверждены terminal NIC STOP/ISR=0
+и quarantine, ровно четыре живых PCI requester с BME clear, ожидаемое
+описание DMAR/IOAPIC и маскированные релевантные IRQ. Два независимых
+наблюдения дали VT-d version/DMAR host-bits **16/39**, GSTS/FSTS **0/0**,
+EDU status/IRQ/DMA command **0/0/0**. Все четыре CPU apertures реально
+проверены UC supervisor RO NX с отказом RW и сняты с подтверждённым
+TLB retirement. Маркер `READABLE IDLE FACTS ONLY: preserved firmware interface, exact requester description and retired RO apertures; no DMA authority or owner`,
+QEMU status **1**; архив `build/nvidia-experiments/pxe-keep-iommu-203bc29/`.
+Это только наблюдение доступных текущих фактов, не доказательство истории
+прошивки, скрытого состояния или глобального drain. Владение, DMA-domain
+activation и права на DMA не выдавались; UEFI не проверен. Эксперимент
+не входит в рабочую сборку и не является аппаратной вехой RTX.
+
 **Отдельный тест Intel IOMMU.** `make test-nvidia-intel-iommu` использует q35,
 `-device intel-iommu`, PCI testdev и отдельное дерево `build/nvidia-intel-iommu/`,
 без прошивок NVIDIA. В обоих логах BIOS/UEFI требуется `nvtest: verified DMA topology profile 1`.
