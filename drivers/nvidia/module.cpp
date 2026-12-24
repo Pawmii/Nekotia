@@ -374,7 +374,7 @@ extern "C" int neko_nv_init_fixture_allowed() {
            neko_nv_log_vendor_absent() && neko_nv_control_events_absent();
 }
 
-int64_t driver_load() {
+static int64_t load_unpublished_probe() {
     term::write("[nvidia] Open RM ");
     term::write(neko_nv_version());
     term::write(" (probe and native startup prerequisites only)\n");
@@ -446,6 +446,24 @@ int64_t driver_load() {
     }
     if (result == 0) published_stage = PublishedStage::ProbeControlOnly;
     return result;
+}
+
+int64_t driver_load() {
+    const int64_t status = load_unpublished_probe();
+    // The kernel loader releases the module image immediately on a negative
+    // load result. Earlier failures may have stopped the reverse cleanup
+    // chain before reaching a still-live registry or GPU-lock registry.
+    // Check their actual ownership at the single retirement boundary,
+    // including paths that returned early from stop_prerequisites(). An
+    // ordinary clean failure still returns its original error. This is not
+    // a published unload path, and does not claim missing teardown succeeded.
+    if (status < 0) {
+        if (!neko_nv_registry_boot_clean())
+            panic("nvidia: global registry still owned at failed module load");
+        if (!neko_nv_gpu_lock_boot_clean())
+            panic("nvidia: global GPU-lock registry still owned at failed module load");
+    }
+    return status;
 }
 
 int64_t driver_unload() {
