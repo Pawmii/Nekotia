@@ -127,13 +127,12 @@ NvS32 NV_API_CALL os_imex_channel_get(NvU64 descriptor)
 
 int neko_nv_optional_platform_check(void)
 {
-    // Invoke the actual pinned RM wrappers after ordinary registry startup:
-    // osCgroupImplementation gates memacct before any real GPU is needed.
+    // Exercise native absence and pinned wrappers that have no RM object
+    // dependency. osCgroupImplementation/osClientGroupID consult the real
+    // RM registry/NBSI, so their high-level gate remains untested here.
     // No fake OBJGPU, client, cgroup, pool, privilege or file is created.
     NvBool untouched = NV_TRUE;
     if (os_cgroup_implementation() != OS_CGROUP_IMPL_NONE ||
-        osCgroupImplementation() != CGROUP_IMPL_NONE ||
-        osClientGroupID(0, NULL) != NULL ||
         os_cgroup_for_pid(-1, NULL, OS_CGROUP_IMPL_DMEM) != NULL ||
         os_cgroup_get_from_fd(0) != NULL ||
         osCgroupGetFromFd(-1) != NULL ||
