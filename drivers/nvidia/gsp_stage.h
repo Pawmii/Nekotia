@@ -1,4 +1,5 @@
 #pragma once
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -12,6 +13,8 @@ typedef struct NekoNvGspHostStage NekoNvGspHostStage;
 // -1: allocation, layout or copy failed. A successful stage owns its frames.
 int neko_nv_gsp_stage(NekoNvGspHostStage **out);
 void neko_nv_gsp_stage_release(NekoNvGspHostStage *stage);
+// Exact container section lengths, excluding any page padding.
+int neko_nv_gsp_stage_sizes(const NekoNvGspHostStage *stage, uint32_t *image, uint32_t *signature);
 // Same result convention, but release the staged data before returning.
 int neko_nv_gsp_stage_check(void);
 

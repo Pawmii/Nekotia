@@ -6,6 +6,7 @@
 #include "bridge.h"
 #include "pages.h"
 #include "gsp_stage.h"
+#include "bindata.h"
 #include <os/nv_memory_type.h>
 
 static int section(const void *data, NvU32 size, const char *name,
@@ -197,6 +198,39 @@ static int check_radix(const HostRadix *r, const HostAllocation *a,
     return 1;
 }
 
+// Both the GSP image and the external bindata are passed to the same
+// kgspCreateRadix3(..., NULL, data, size) path upstream. Share the host
+// implementation, including page ownership, copy, padding and table checks.
+static int stage_radix(HostRadix *layout, HostAllocation *a,
+                       const void *data, NvU64 size)
+{
+    if (!data || !radix_layout(layout, size) ||
+        !alloc_host(a, layout->total, NV_FALSE))
+        return 0;
+    NvU8 *payload = a->cpu + bytes_for(layout->first[3]);
+    NvU64 capacity = bytes_for(layout->count[3]);
+    if (payload == data || size > capacity || !portMemCopy(payload, capacity, data, size))
+        return 0;
+    portMemSet(payload + size, 0, capacity - size);
+    // Reject incomplete tables before a caller can mistake them for a stage.
+    if (fill_radix(layout, a, NULL, a->count) ||
+        fill_radix(layout, a, a->physical, a->count - 1) ||
+        !fill_radix(layout, a, a->physical, a->count))
+        return 0;
+    return check_radix(layout, a, a->physical) &&
+           !portMemCmp(payload, data, size) &&
+           zero_bytes(payload + size, capacity - size);
+}
+
+int neko_nv_gsp_stage_sizes(const NekoNvGspHostStage *s, uint32_t *image, uint32_t *signature)
+{
+    if (!s || !image || !signature) return 0;
+    // Constructor section checks bound both sizes by the 32-bit verified file size.
+    *image = (uint32_t)s->imageSize;
+    *signature = (uint32_t)s->signatureSize;
+    return 1;
+}
+
 int neko_nv_gsp_stage(NekoNvGspHostStage **out)
 {
     if (!out) return -1;
@@ -220,12 +254,11 @@ int neko_nv_gsp_stage(NekoNvGspHostStage **out)
     if (!data || !neko_nv_gsp_image_size(data, size) ||
         !section(data, size, GSP_IMAGE_SECTION_NAME, &image, &s->imageSize) ||
         !section(data, size, GSP_SIGNATURE_SECTION_NAME_PREFIX "ga10x", &signature,
-                 &s->signatureSize) ||
-        !radix_layout(&s->layout, s->imageSize))
+                 &s->signatureSize))
         goto done;
     NvU64 signaturePages = (s->signatureSize - 1) / NEKO_NV_PAGE_SIZE + 1;
     if (signaturePages > ~(NvU32)0 ||
-        !alloc_host(&s->image, s->layout.total, NV_FALSE) ||
+        !stage_radix(&s->layout, &s->image, image, s->imageSize) ||
         !alloc_host(&s->signature, (NvU32)signaturePages, NV_TRUE))
         goto done;
 
@@ -233,25 +266,12 @@ int neko_nv_gsp_stage(NekoNvGspHostStage **out)
     // aligned storage. Our 4 KiB contiguous frames satisfy this. Copying
     // these signature bytes is NOT verification of NVIDIA's GPU signature.
     if (s->signature.physical[0] & 255u) goto done;
-    NvU8 *payload = s->image.cpu + bytes_for(s->layout.first[3]);
-    NvU64 payloadCapacity = bytes_for(s->layout.count[3]);
     NvU64 signatureCapacity = bytes_for(s->signature.count);
-    if (s->imageSize > payloadCapacity || s->signatureSize > signatureCapacity ||
-        !portMemCopy(payload, payloadCapacity, image, s->imageSize) ||
+    if (s->signatureSize > signatureCapacity ||
         !portMemCopy(s->signature.cpu, signatureCapacity, signature, s->signatureSize))
         goto done;
-    portMemSet(payload + s->imageSize, 0, payloadCapacity - s->imageSize);
     portMemSet(s->signature.cpu + s->signatureSize, 0, signatureCapacity - s->signatureSize);
-    // Reject incomplete tables before a caller can mistake them for a stage.
-    if (fill_radix(&s->layout, &s->image, NULL, s->image.count) ||
-        fill_radix(&s->layout, &s->image, s->image.physical, s->image.count - 1) ||
-        !fill_radix(&s->layout, &s->image, s->image.physical, s->image.count))
-        goto done;
-
-    ok = check_radix(&s->layout, &s->image, s->image.physical) &&
-         !portMemCmp(payload, image, s->imageSize) &&
-         !portMemCmp(s->signature.cpu, signature, s->signatureSize) &&
-         zero_bytes(payload + s->imageSize, payloadCapacity - s->imageSize) &&
+    ok = !portMemCmp(s->signature.cpu, signature, s->signatureSize) &&
          zero_bytes(s->signature.cpu + s->signatureSize, signatureCapacity - s->signatureSize);
 done:
     nv_put_firmware(fw);
@@ -285,6 +305,105 @@ int neko_nv_gsp_stage_check(void)
     if (!check_radix_boundaries()) return -1;
     NekoNvGspHostStage *s = NULL;
     int status = neko_nv_gsp_stage(&s);
+    uint32_t image = 0, signature = 0;
+    if (status == 1 &&
+        (!neko_nv_gsp_stage_sizes(s, &image, &signature) ||
+         !image || !signature || image != s->imageSize || signature != s->signatureSize))
+        status = -1;
     neko_nv_gsp_stage_release(s);
+    return status;
+}
+
+// RmFetchGspRmImages obtains the separate ucodes file using the same family
+// selector. _kgspPrepareGspRmBinaryImage puts the ENTIRE pUcodesBin into a
+// radix3 region and records ucodesBinSize, without host-side interpretation.
+struct NekoNvBindataHostStage {
+    HostRadix layout;
+    HostAllocation data;
+    NvU32 size;
+};
+
+void neko_nv_bindata_stage_release(NekoNvBindataHostStage *s)
+{
+    if (!s) return;
+    release_host(&s->data);
+    portMemFree(s);
+}
+
+uint32_t neko_nv_bindata_stage_size(const NekoNvBindataHostStage *s)
+{
+    return s ? s->size : 0;
+}
+
+const void *neko_nv_bindata_stage_data(const NekoNvBindataHostStage *s)
+{
+    return s ? s->data.cpu + bytes_for(s->layout.first[3]) : NULL;
+}
+
+int neko_nv_bindata_stage(NekoNvBindataHostStage **out)
+{
+    if (!out) return -1;
+    *out = NULL;
+    const void *data = NULL;
+    NvU32 size = 0;
+    const void *fw = nv_get_firmware(NULL, NV_FIRMWARE_TYPE_UCODES,
+                                    NV_FIRMWARE_CHIP_FAMILY_GA10X, &data, &size);
+    if (!fw) return 0;
+    NekoNvBindataHostStage *s = portMemAllocNonPaged(sizeof(*s));
+    if (!s) {
+        nv_put_firmware(fw);
+        return -1;
+    }
+    portMemSet(s, 0, sizeof(*s));
+    s->size = size;
+    // The existing bridge already verified the signed module's pinned size
+    // and digest before returning this snapshot. Do not inspect individual
+    // firmware entries, interpret their authentication material or execute them.
+    int ok = stage_radix(&s->layout, &s->data, data, size);
+    // The byte-for-byte comparison in stage_radix was done while both
+    // resources were live. Also check their boundary bytes after releasing
+    // the independent loader snapshot, while the stage still owns its RAM.
+    NvU8 first = 0, last = 0;
+    if (ok) {
+        first = ((const NvU8 *)data)[0];
+        last = ((const NvU8 *)data)[size - 1];
+    }
+    nv_put_firmware(fw);
+    if (ok) {
+        const NvU8 *payload = neko_nv_bindata_stage_data(s);
+        ok = payload && payload[0] == first && payload[size - 1] == last;
+    }
+    if (!ok) {
+        neko_nv_bindata_stage_release(s);
+        return -1;
+    }
+    *out = s;
+    return 1;
+}
+
+int neko_nv_bindata_stage_check(void)
+{
+    if (!check_radix_boundaries() || neko_nv_bindata_stage_size(NULL) ||
+        neko_nv_bindata_stage_data(NULL))
+        return -1;
+    NekoNvBindataHostStage *s = NULL;
+    int status = neko_nv_bindata_stage(&s);
+    if (status == 1 && !s) return -1;
+    if (status == 1) {
+        // Original loader snapshot has been freed. The separate host page
+        // references still hold the full staged resource and its table pages.
+        NvU32 size = neko_nv_bindata_stage_size(s);
+        const NvU8 *payload = neko_nv_bindata_stage_data(s);
+        NvU64 capacity = bytes_for(s->layout.count[3]);
+        NvU32 ownedPages = 0;
+        if (!size || !payload || size > capacity || capacity - size >= NEKO_NV_PAGE_SIZE ||
+            !s->data.mapping ||
+            nv_get_num_phys_pages(s->data.owner, &ownedPages) != NV_OK ||
+            ownedPages != s->layout.total ||
+            !check_radix(&s->layout, &s->data, s->data.physical) ||
+            !zero_bytes(payload + size, capacity - size))
+            status = -1;
+    }
+    neko_nv_bindata_stage_release(s);
     return status;
 }
