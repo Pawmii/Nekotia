@@ -25,6 +25,10 @@ GL_STAGE = Path("build/nvidia-gl-userspace-input/root")
 GL_TRUST = Path("build/nvidia-gl-userspace-trust.json")
 GL_OVERLAY = "nvidia-gl-userspace-overlay.tar"
 GL_PROBE = "/bin/glprobe"
+COMP_STAGE = Path("build/nvidia-compose-userspace-input/root")
+COMP_TRUST = Path("build/nvidia-compose-userspace-trust.json")
+COMP_OVERLAY = "nvidia-compose-userspace-overlay.tar"
+COMP_PROBE = "/bin/vkcompose"
 EGL_JSON = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
 GL_DSOS = ("libEGL.so.1", "libOpenGL.so.0", "libGLdispatch.so.0",
            "libEGL_nvidia.so.0", "libnvidia-eglcore.so."+RELEASE)
@@ -59,7 +63,8 @@ def libdir(raw):
     require(directory in ("/lib64", "/usr/lib", "/lib/x86_64-linux-gnu"), "unsupported guest library directory")
     return directory
 
-def inventory(raw, with_gl=False):
+def inventory(raw, with_gl=False, with_comp=False):
+    require(not with_comp or with_gl, "compositor profile extends the separate EGL/Vulkan stack")
     manifest = json_object(raw)
     directory = libdir(raw)
     require(set(manifest) in ({"driver_version", "sha256"}, {"driver_version", "sha256", "library_directory"}) and manifest["driver_version"] == RELEASE,
@@ -67,7 +72,7 @@ def inventory(raw, with_gl=False):
     files = manifest["sha256"]
     require(isinstance(files, dict) and 6 <= len(files) <= 128, "expected 6..128 manifest entries")
     for name, pin in files.items():
-        require(isinstance(name, str) and (name in (PROBE, ICD, INTERP, NOTICE) or (with_gl and name in (GL_PROBE, EGL_JSON)) or NOTICES.fullmatch(name) or
+        require(isinstance(name, str) and (name in (PROBE, ICD, INTERP, NOTICE) or (with_gl and name in (GL_PROBE, EGL_JSON)) or (with_comp and name == COMP_PROBE) or NOTICES.fullmatch(name) or
                 name.startswith(directory + "/") and LIBNAME.fullmatch(name[len(directory)+1:]) and
                 len(name[len(directory)+1:]) <= 63 and name.split("/")[-1] != INTERP.split("/")[-1]),
                 f"path outside the staging profile: {name!r}")
@@ -77,6 +82,8 @@ def inventory(raw, with_gl=False):
     if with_gl:
         for path in (GL_PROBE, EGL_JSON, *(directory+"/"+dso for dso in GL_DSOS)):
             require(path in files, f"missing required EGL path: {path}")
+    if with_comp:
+        require(COMP_PROBE in files, "missing verified compositor client")
     return files
 
 def open_dir(parent, name):
@@ -216,8 +223,8 @@ def add_file(tar, path, data):
     info.mode = 0o444 if path in (ICD, EGL_JSON, NOTICE) or NOTICES.fullmatch(path) else 0o555
     tar.addfile(info, io.BytesIO(data))
 
-def pack(raw_manifest, root, out, with_gl=False):
-    pins = inventory(raw_manifest,with_gl)
+def pack(raw_manifest, root, out, with_gl=False, with_comp=False):
+    pins = inventory(raw_manifest,with_gl,with_comp)
     directory = libdir(raw_manifest)
     loader, libc = directory+"/libvulkan.so.1", directory+"/libc.so.6"
     require(set(tree(root)) == set(pins), "staged files differ from the trusted SHA-256 inventory")
@@ -245,6 +252,9 @@ def pack(raw_manifest, root, out, with_gl=False):
                 elif path == GL_PROBE:
                     require(interp == [INTERP] and {"libEGL.so.1","libOpenGL.so.0","libvulkan.so.1"} <= set(deps),
                             "glprobe requires glibc, EGL/OpenGL and Vulkan UUID identity loader")
+                elif path == COMP_PROBE:
+                    require(interp == [INTERP] and "libvulkan.so.1" in deps,
+                            "vkcompose requires glibc and Vulkan loader")
                 else:
                     require(kind == 3 and (not interp or interp == [INTERP]) and soname == [path.split("/")[-1]],
                             f"{path}: wrong ELF type, interpreter or SONAME (stage by SONAME)")
@@ -288,9 +298,13 @@ def pack(raw_manifest, root, out, with_gl=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="validate supplied files without publishing an overlay")
-    parser.add_argument("--with-gl", action="store_true", help="separate opt-in EGL + Vulkan private image")
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--with-gl", action="store_true", help="separate opt-in EGL + Vulkan private image")
+    profiles.add_argument("--with-compositor", action="store_true", help="separate optional offscreen compositor stack")
     args = parser.parse_args()
-    stage, trust, overlay = (GL_STAGE,GL_TRUST,GL_OVERLAY) if args.with_gl else (STAGE,TRUST,OVERLAY)
+    with_gl = args.with_gl or args.with_compositor
+    stage, trust, overlay = ((COMP_STAGE,COMP_TRUST,COMP_OVERLAY) if args.with_compositor else
+                             (GL_STAGE,GL_TRUST,GL_OVERLAY) if args.with_gl else (STAGE,TRUST,OVERLAY))
     anchor = os.open(PROJECT, os.O_DIRECTORY | os.O_RDONLY)
     try:
         with walk_fd(anchor, stage.parts) as root, walk_fd(anchor, ["build"]) as outdir:
@@ -298,7 +312,7 @@ def main():
             # Temporary and final file are private, in the same already-open project build directory.
             tmpdir = f"/proc/self/fd/{outdir}"
             with tempfile.NamedTemporaryFile(dir=tmpdir) as tmp:
-                pack(manifest, root, tmp,args.with_gl)
+                pack(manifest, root, tmp,with_gl,args.with_compositor)
                 tmp.flush()
                 if not args.check:
                     # Atomically replace by hardlink+rename; never follow a pre-existing output symlink.
@@ -309,7 +323,7 @@ def main():
                     finally:
                         try: os.unlink(link, dir_fd=outdir)
                         except FileNotFoundError: pass
-        print("verified user-pinned x86-64 Vulkan"+("/EGL/OpenGL" if args.with_gl else "")+" staging; not a GPU execution test")
+        print("verified user-pinned x86-64 Vulkan"+("/EGL/OpenGL" if with_gl else "")+("/compositor" if args.with_compositor else "")+" staging; not a GPU execution test")
     finally:
         os.close(anchor)
 
@@ -317,5 +331,6 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as e:
-        stage, trust = (GL_STAGE,GL_TRUST) if "--with-gl" in sys.argv else (STAGE,TRUST)
+        stage, trust = ((COMP_STAGE,COMP_TRUST) if "--with-compositor" in sys.argv else
+                        (GL_STAGE,GL_TRUST) if "--with-gl" in sys.argv else (STAGE,TRUST))
         sys.exit(f"nvidia-userspace: {e}; provide {stage} and independently trusted {trust}")

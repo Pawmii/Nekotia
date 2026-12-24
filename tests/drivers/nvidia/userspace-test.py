@@ -78,6 +78,11 @@ class OfflineTests(unittest.TestCase):
         manifest={"driver_version":s.RELEASE,"sha256":files}
         with self.assertRaises(ValueError): s.inventory(json.dumps(manifest))
         self.assertEqual(s.inventory(json.dumps(manifest),True),files)
+        files[s.COMP_PROBE]="0"*64
+        with self.assertRaises(ValueError): s.inventory(json.dumps(manifest),True)
+        self.assertEqual(s.inventory(json.dumps(manifest),True,True),files)
+        del files[s.COMP_PROBE]
+        with self.assertRaises(ValueError): s.inventory(json.dumps(manifest),True,True)
         del files[s.EGL_JSON]
         with self.assertRaises(ValueError): s.inventory(json.dumps(manifest),True)
         egl={"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0"}}

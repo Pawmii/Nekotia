@@ -304,6 +304,34 @@ nvidia-private-gl-overlay:
 $(BUILD)/initrd.tar: nvidia-private-gl-overlay
 endif
 
+# Separate optional private desktop sidecar profile (both earlier private images remain unchanged).
+.PHONY: nvidia-compose-userspace
+nvidia-compose-userspace:
+	@test -d build/nvidia-compose-userspace-input/root && test -f build/nvidia-compose-userspace-trust.json || { echo "Provide authorized Vulkan/EGL/compositor files and independent build/nvidia-compose-userspace-trust.json" >&2; exit 1; }
+	umask 077; $(MAKE) NVIDIA=1 BUILD=build/nvidia-compose-userspace NV_PRIVATE_COMPOSE_STACK=1 build/nvidia-compose-userspace/drivers/nvidia.sys iso
+
+ifeq ($(NV_PRIVATE_COMPOSE_STACK),1)
+ifneq ($(NVIDIA):$(BUILD),1:build/nvidia-compose-userspace)
+$(error NV_PRIVATE_COMPOSE_STACK requires isolated nvidia-compose-userspace build)
+endif
+ifneq ($(filter 1,$(NV_PRIVATE_STACK) $(NV_PRIVATE_GL_STACK) $(NV_DMAR_SMOKE) $(NV_HEADLESS_SMOKE) $(NV_LOADER_SMOKE) $(NV_COMPOSE_IPC_SMOKE)),)
+$(error compositor private stack cannot combine with another profile)
+endif
+ifneq ($(strip $(NV_FW_REJECTION) $(DEADLINE_PROFILE)),)
+$(error compositor private stack cannot include diagnostic boot profiles)
+endif
+ifeq ($(filter iso,$(MAKECMDGOALS)),)
+$(error compositor private stack builds ordinary ISO only)
+endif
+ifneq ($(filter-out iso $(BUILD)/drivers/nvidia.sys,$(MAKECMDGOALS)),)
+$(error compositor private stack cannot build test ISO)
+endif
+.PHONY: nvidia-private-compose-overlay
+nvidia-private-compose-overlay:
+	python3 -I scripts/nvidia-userspace.py --with-compositor
+$(BUILD)/initrd.tar: nvidia-private-compose-overlay
+endif
+
 # Native App/WindowServer -> inherited shm -> Linux helper, explicitly no GPU API.
 .PHONY: test-vkcompose-transport
 test-vkcompose-transport:
@@ -505,6 +533,7 @@ $(BUILD)/initrd.tar: $(DRIVER_FILES) $(DRIVER_LICENSES) $(NV_FIRMWARE) $(USER_BI
 	tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf $@ -C $(BUILD)/initrd_root .
 	$(if $(filter 1,$(NV_PRIVATE_STACK)),tar --concatenate --file=$@ build/nvidia-userspace-overlay.tar)
 	$(if $(filter 1,$(NV_PRIVATE_GL_STACK)),tar --concatenate --file=$@ build/nvidia-gl-userspace-overlay.tar)
+	$(if $(filter 1,$(NV_PRIVATE_COMPOSE_STACK)),tar --concatenate --file=$@ build/nvidia-compose-userspace-overlay.tar)
 	$(if $(filter 1,$(NV_LOADER_SMOKE)),tar --concatenate --file=$@ build/vkprobe-oss/guest-overlay.tar)
 	$(if $(filter 1,$(NV_COMPOSE_IPC_SMOKE)),tar --concatenate --file=$@ build/vkcompose-oss/guest-overlay.tar)
 	@echo "initrd: $@ ($$(du -h $@ | cut -f1), $$(tar -tf $@ | wc -l) entries)"
