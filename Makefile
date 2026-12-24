@@ -402,6 +402,53 @@ test-nvidia-intel-iommu:
 	$(MAKE) BUILD=build/nvidia-intel-iommu NVIDIA=1 NVIDIA_FW_DIR= NV_DMAR_SMOKE=1 build/nvidia-intel-iommu/drivers/nvidia.sys check-nvidia test
 	@for mode in bios uefi; do grep -aFq 'nvtest: verified DMA topology profile 1' "build/nvidia-intel-iommu/test-$$mode.log" || exit 1; done
 
+# Real mixed low/high PMM inventory. Keep the standard test device list,
+# only change Q35's actual memory placement in this isolated integration image.
+NV_MIXED_RAM_MACHINE := q35,max-ram-below-4g=512M
+.PHONY: test-nvidia-mixed-ram
+test-nvidia-mixed-ram:
+	$(MAKE) BUILD=build/nvidia-mixed-ram NVIDIA=1 NVIDIA_FW_DIR= NV_MIXED_RAM_SMOKE=1 TEST_MACHINE='$(NV_MIXED_RAM_MACHINE)' TEST_MEMORY=1024M build/nvidia-mixed-ram/drivers/nvidia.sys check-nvidia test
+	@set -eu; for mode in bios uefi; do log=build/nvidia-mixed-ram/test-$$mode.log; \
+	    test "$$(grep -aFc 'nvtest: native below-4GiB CPU RAM status 2 (usable high RAM present; no DMA grant)' "$$log")" = 1; \
+	    test "$$(grep -aFc '[nvidia] native below-4GiB CPU RAM whole-compound and scatter verified; usable high RAM present; no DMA grant' "$$log")" = 1; \
+	    test "$$(grep -aFc '[nvidia] real PMM free RAM at/above 4GiB present after low-RAM check' "$$log")" = 1; \
+	    ! grep -aFq 'usable high RAM absent; no DMA grant' "$$log"; done
+
+ifeq ($(BUILD),build/nvidia-mixed-ram)
+ifneq ($(NV_MIXED_RAM_SMOKE),1)
+$(error isolated mixed-RAM build requires NV_MIXED_RAM_SMOKE=1)
+endif
+endif
+ifeq ($(NV_MIXED_RAM_SMOKE),1)
+ifneq ($(NVIDIA):$(BUILD):$(TEST_MEMORY),1:build/nvidia-mixed-ram:1024M)
+$(error mixed-RAM fixture requires its isolated 1024M NVIDIA integration test)
+endif
+ifneq ($(TEST_MACHINE),$(NV_MIXED_RAM_MACHINE))
+$(error mixed-RAM fixture requires Q35 with 512M maximum low RAM)
+endif
+ifeq ($(strip $(OVMF)),)
+$(error mixed-RAM fixture requires both BIOS and UEFI)
+endif
+ifeq ($(filter test,$(MAKECMDGOALS)),)
+$(error mixed-RAM fixture requires the complete integration test)
+endif
+ifneq ($(filter-out test check-nvidia $(BUILD)/drivers/nvidia.sys,$(MAKECMDGOALS)),)
+$(error mixed-RAM fixture cannot build an ordinary ISO or unrelated target)
+endif
+ifneq ($(filter 1,$(NV_PRIVATE_STACK) $(NV_PRIVATE_GL_STACK) $(NV_PRIVATE_COMPOSE_STACK) $(NV_DMAR_SMOKE) $(NV_HEADLESS_SMOKE) $(NV_LOADER_SMOKE) $(NV_COMPOSE_IPC_SMOKE) $(NV_EGL_LOADER_SMOKE) $(NV_MMIO_SMOKE) $(NV_DMA_PREFLIGHT)),)
+$(error mixed-RAM fixture cannot combine with other special/private stacks)
+endif
+ifneq ($(strip $(DEADLINE_PROFILE) $(NV_FW_REJECTION) $(NVIDIA_FW_DIR)),)
+$(error mixed-RAM fixture cannot include other diagnostic profiles or GPU firmware)
+endif
+ifneq ($(words $(QEMU)),1)
+$(error mixed-RAM fixture requires one QEMU executable, not extra device flags)
+endif
+ifneq ($(filter-out undefined,$(foreach v,TEST_FLAGS TEST_DISK_FLAGS TEST_NV_BAR_FIXTURE TEST_DEADLINE_FLAGS TEST_MMIO_FLAGS TEST_NIC TEST_DISK TEST_FAT TEST_SATA TEST_NVME TEST_USB,$(origin $(v)))),)
+$(error mixed-RAM fixture requires standard test devices and scratch disks)
+endif
+endif
+
 # Writable MMIO is enabled at compile time only for the tightly gated,
 # non-NVIDIA boot fixture. No real GPU, pass-through, or normal ISO target.
 .PHONY: test-owned-mmio
@@ -603,6 +650,7 @@ $(BUILD)/initrd.tar: $(DRIVER_FILES) $(DRIVER_LICENSES) $(NV_FIRMWARE) $(USER_BI
 	$(if $(filter 1,$(NV_DMAR_SMOKE)),mkdir -p $(BUILD)/initrd_root/etc && printf 'Intel DMAR integration fixture only\n' > $(BUILD)/initrd_root/etc/nvidia-intel-dmar-test)
 	$(if $(NV_REJECT_LABEL),mkdir -p $(BUILD)/initrd_root/etc && printf 'NVIDIA rejection fixture only\n' > $(BUILD)/initrd_root/etc/nvidia-fw-reject-$(NV_REJECT_LABEL)-test)
 	$(if $(filter 1,$(NV_HEADLESS_SMOKE)),mkdir -p $(BUILD)/initrd_root/etc && printf 'Headless PCI fixture only\n' > $(BUILD)/initrd_root/etc/nvidia-headless-reservation-test)
+	$(if $(filter 1,$(NV_MIXED_RAM_SMOKE)),mkdir -p $(BUILD)/initrd_root/etc && printf 'Mixed native RAM fixture only\n' > $(BUILD)/initrd_root/etc/nvidia-mixed-ram-test)
 	tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf $@ -C $(BUILD)/initrd_root .
 	$(if $(filter 1,$(NV_PRIVATE_STACK)),tar --concatenate --file=$@ build/nvidia-userspace-overlay.tar)
 	$(if $(filter 1,$(NV_PRIVATE_GL_STACK)),tar --concatenate --file=$@ build/nvidia-gl-userspace-overlay.tar)

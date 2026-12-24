@@ -580,7 +580,8 @@ int main(int argc, char **argv) {
 #endif
     int intel_dmar = argc == 2 && !strcmp(argv[1], "--intel-dmar");
     int headless = argc==2 && !strcmp(argv[1],"--headless-reservation");
-    int no_gpu = headless || intel_dmar || (argc == 2 && !strcmp(argv[1], "--no-gpu"));
+    int mixed_ram = argc==2 && !strcmp(argv[1],"--mixed-ram");
+    int no_gpu = mixed_ram || headless || intel_dmar || (argc == 2 && !strcmp(argv[1], "--no-gpu"));
     int expected_fw = EXPECT_FW_MASK;
 #if NEKO_NV_FW_REJECTION == 1 || NEKO_NV_FW_REJECTION == 2
     _Static_assert(EXPECT_FW_MASK==3, "rejection profile must contain both input firmware files");
@@ -599,6 +600,13 @@ int main(int argc, char **argv) {
 #else
     CHECK(argc == 1 || no_gpu);
 #endif
+    if (mixed_ram) {
+        static const char expected_marker[]="Mixed native RAM fixture only\n";
+        char marker_buf[sizeof(expected_marker)];
+        int marker=open("/etc/nvidia-mixed-ram-test",O_RDONLY);
+        CHECK(marker>=0 && read(marker,marker_buf,sizeof(marker_buf))==(ssize_t)(sizeof(expected_marker)-1) &&
+              !memcmp(marker_buf,expected_marker,sizeof(expected_marker)-1) && close(marker)==0);
+    }
     int control = open("/dev/drivers/nvidia", O_RDONLY);
     CHECK(control >= 0);
     int fd = open("/dev/nvidiactl", O_RDWR);
@@ -743,6 +751,7 @@ int main(int argc, char **argv) {
         // usable high RAM inventory, not a device address or DMA mapping.
         int low_ram=ioctl(fd,0xd055,0UL);
         CHECK(low_ram==1 || low_ram==2);
+        if (mixed_ram) CHECK(low_ram==2); // actual usable high RAM is mandatory, never synthesize a result
         CHECK(ioctl(fd,0xd055,1UL)==-1 && errno==EINVAL);
         printf("nvtest: native below-4GiB CPU RAM status %d (usable high RAM %s; no DMA grant)\n",
                low_ram,low_ram==2?"present":"absent");
