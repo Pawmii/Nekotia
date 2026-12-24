@@ -30,6 +30,8 @@ constexpr uint64_t kMaxShm = 64ull << 20; // bytes of one shared memory object
 
 // ---- shared memory
 int64_t shm_create(uint64_t size, vfs::File*& out);   // zeroed pages, read + write; 0 or an Error
+// Actual fixed size of an exact native shm object. Caller holds a File ref; no other device qualifies.
+bool shared_memory_size_of(vfs::File* file, uint64_t& size);
 
 // ---- channels (results: 0 / bytes or a negative proc::Error)
 int64_t listen(const char* name, vfs::File*& out);    // kErrExists if the name is taken

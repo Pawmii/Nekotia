@@ -358,6 +358,15 @@ int64_t shm_create(uint64_t size, vfs::File*& out) {
     return 0;
 }
 
+bool shared_memory_size_of(vfs::File* file, uint64_t& size) {
+    size = 0;
+    auto* shm = static_cast<Shm*>(vfs::object_context(file, &kShmOps));
+    if (!shm || !shm->size || shm->size > kMaxShm || shm->size % kPage ||
+        shm->pages != shm->size / kPage) return false;
+    size = shm->size; // immutable, held by the caller's File reference
+    return true;
+}
+
 int64_t listen(const char* name, vfs::File*& out) {
     out = nullptr;
     if (!valid_name(name)) return kErrBadArgument;

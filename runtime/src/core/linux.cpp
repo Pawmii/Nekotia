@@ -21,6 +21,7 @@
 #include <neko/linux.hpp>
 #include <neko/runtime.hpp>
 #include <neko/sched.hpp>
+#include <neko/ipc.hpp>
 
 #include "linux_internal.hpp"
 #include "process_internal.hpp"
@@ -280,7 +281,7 @@ bool is_console(vfs::File* f) {
     return vfs::fstat(f, st) == 0 && st.id == g_console_id;
 }
 
-LinuxStat convert(const vfs::Stat& s, bool socket) {
+LinuxStat convert(const vfs::Stat& s, bool socket, uint64_t shm_size = 0) {
     LinuxStat out{};
     out.dev = 1;
     out.ino = s.id ? s.id : 1;
@@ -291,6 +292,9 @@ LinuxStat convert(const vfs::Stat& s, bool socket) {
         default: out.mode = 0100755;  // everything may be a program: there are no permission bits
     }
     out.size = s.type == vfs::Type::File ? int64_t(s.size) : 0;
+    // Only a typed, fixed-size native shared-memory object has a nonzero
+    // Device size in Linux stat; ordinary character devices remain size zero.
+    if (s.type == vfs::Type::Device && !socket) out.size = int64_t(shm_size);
     out.blksize = 4096;
     out.blocks = (out.size + 511) / 512;
     uint64_t base = realtime_ms() - time::uptime_ms();
@@ -309,9 +313,11 @@ int64_t do_stat_path(int64_t dirfd, uint64_t path, uint64_t out, uint64_t flags)
             vfs::Stat st;
             int64_t e = vfs::fstat(f, st);
             bool socket = vfs::socket_context(f) != nullptr;
+            uint64_t shm_size = 0;
+            ipc::shared_memory_size_of(f, shm_size);
             vfs::close(f);
             if (e < 0) return ret(e);
-            return put(out, convert(st, socket)) ? 0 : -EFAULT;
+            return put(out, convert(st, socket, shm_size)) ? 0 : -EFAULT;
         }
     }
     char p[vfs::kMaxPath];
@@ -334,6 +340,8 @@ int64_t do_fstat(uint64_t fd, uint64_t out) {
     bool socket = vfs::socket_context(f) != nullptr || unix::is_unix(fd);
     uint64_t memfd_size;
     bool memfd = events::memfd_size_of(f, memfd_size);
+    uint64_t shm_size = 0;
+    ipc::shared_memory_size_of(f, shm_size);
     vfs::close(f);
     if (memfd) {  // a regular file to the program
         st = {};
@@ -345,7 +353,7 @@ int64_t do_fstat(uint64_t fd, uint64_t out) {
         st = {};
         st.type = vfs::Type::Device;
     }
-    return put(out, convert(st, socket)) ? 0 : -EFAULT;
+    return put(out, convert(st, socket, shm_size)) ? 0 : -EFAULT;
 }
 
 int64_t do_getdents64(uint64_t fd, uint64_t buffer, uint64_t length) {
