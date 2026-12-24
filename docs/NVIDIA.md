@@ -302,6 +302,12 @@ vkprobe: graphics pipeline created (validated SPIR-V vertex and fragment modules
 vkprobe: GPU triangle rasterization/copy/fence/readback verified (18 green interior, 46 blue background RGBA8 pixels)
 ```
 
+Образ от ревизии `65e6a65` содержит прежний клиент: для него действует проверка
+только красного transfer/readback, без последующих строк. Его SHA-256
+`9de171bbd2af302d1cf702583d5db1de6ed7f3d27a77e9d62050da353c8a5785` подтверждён
+по содержимому ISO. Команды загрузки те же для нового клиента; приведённые
+выше три строки относятся только к обновлённой сборке с треугольником.
+
 Только последняя строка и успешный выход после выбора требуемого NVIDIA GPU зачтутся
 как проверка отрисовки; пока это собранный и статически проверенный тест, не выполненный
 на RTX в Nekotia. Даже успех не означает scanout, работу OpenGL или всей VRAM.
