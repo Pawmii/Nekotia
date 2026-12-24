@@ -1,6 +1,9 @@
-// Keep the NVIDIA firmware reader in its own translation unit. The container
-// helpers receive only the private snapshot after the signed digest check.
-#include "src/kernel/gpu/gsp/kernel_gsp.c"
+// The pinned NVIDIA GSP translation unit is compiled exactly once. Keep the
+// adapter separate: the generated vendor object exposes only the two original
+// container helper symbols used below (no changes to parser or verification).
+#include "resserv/rs_server.h"
+#include "gpu/gsp/kernel_gsp.h"
+#include "gpu/gpu.h"
 #include <nv.h>
 #include "port.h"
 #include "bridge.h"
@@ -8,6 +11,14 @@
 #include "gsp_stage.h"
 #include "bindata.h"
 #include <os/nv_memory_type.h>
+
+// Match the declarations in the pinned 620.73.04 kernel_gsp.c. Build tooling
+// retains and globalizes these two original functions from its vendor object.
+// They receive only the private snapshot after the signed digest check.
+extern NV_STATUS _kgspFwContainerVerifyVersion(OBJGPU *, KernelGsp *, const void *,
+                                                NvU64, const char *);
+extern NV_STATUS _kgspFwContainerGetSection(OBJGPU *, KernelGsp *, const void *,
+                                             NvU64, const char *, const void **, NvU64 *);
 
 static int section(const void *data, NvU32 size, const char *name,
                    const void **out, NvU64 *length)
