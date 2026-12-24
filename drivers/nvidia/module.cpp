@@ -549,6 +549,10 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             const int result = neko_nv_spdm_ecdh_check();
             return (result == 1 || result == 2) ? result : proc::kErrIo;
         }
+        case 0xd050:
+            // Harmless ordinary /dev/null reservations, no authority.
+            // Native entry enforces the integration-only and owner/image gates.
+            return proc::fd_reservation_diagnostic(arg);
         default: return proc::kErrNotSupported;
     }
 }
