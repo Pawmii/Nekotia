@@ -160,6 +160,12 @@ static int capability_metadata_checks(int control, int mutate) {
         {"/wpps-access",4327,256},{"/mncc-mgmt",4328,256}
     };
     CHECK(ioctl(control,0xd037,0UL)==1);
+    if (mutate) {
+        CHECK(ioctl(control,0xd044,0UL)==1);
+        CHECK(ioctl(control,0xd044,~0UL)==-1 && errno==EBADF);
+        // A live ordinary control file cannot become fixture capability authority.
+        CHECK(ioctl(control,0xd044,(unsigned long)control+1)==1);
+    }
     CHECK(ioctl(control,0xd037,(unsigned long)control+1)==-1 && errno==EBADF);
     CHECK(ioctl(control,0xd037,~0UL)==-1 && errno==EBADF);
     for (unsigned i=0;i<sizeof(caps)/sizeof(caps[0]);++i) {
@@ -172,6 +178,11 @@ static int capability_metadata_checks(int control, int mutate) {
               !memcmp(actual,expected,(size_t)len) && read(metadata,actual,1)==0);
         CHECK(ioctl(control,0xd037,(unsigned long)metadata+1)==0); // identity only, no grant
         if (mutate) {
+            // Actual metadata File must not be minted as a capability. Its fd
+            // and offset remain intact after the kernel-owned fixture.
+            CHECK(ioctl(control,0xd044,(unsigned long)metadata+1)==1);
+            CHECK(ioctl(control,0xd037,(unsigned long)metadata+1)==0 &&
+                  lseek(metadata,0,SEEK_CUR)==len);
             CHECK(open(path,O_WRONLY)==-1);
             CHECK(open(path,O_RDWR|O_TRUNC)==-1);
             CHECK(write(metadata,"x",1)==-1);
@@ -187,6 +198,7 @@ static int capability_metadata_checks(int control, int mutate) {
         CHECK(alias>=0 && close(metadata)==0 && ioctl(control,0xd037,(unsigned long)metadata+1)==-1 &&
               errno==EBADF && ioctl(control,0xd037,(unsigned long)alias+1)==0);
         CHECK(close(alias)==0);
+        if (mutate) CHECK(ioctl(control,0xd044,(unsigned long)alias+1)==-1 && errno==EBADF);
     }
     CHECK(open("/dev/nvidia-caps",O_RDONLY)==-1 && errno==ENOENT);
     if (mutate) {
@@ -212,6 +224,7 @@ static int capability_metadata_checks(int control, int mutate) {
         file=open(renamed,O_RDONLY);
         char bytes[8];
         CHECK(file>=0 && ioctl(control,0xd037,(unsigned long)file+1)==-1 && errno==EBADF &&
+              ioctl(control,0xd044,(unsigned long)file+1)==1 &&
               read(file,bytes,sizeof(bytes))==8 && !memcmp(bytes,"ordinary",8) && close(file)==0);
         CHECK(unlink(renamed)==0 && rmdir(sibling)==0);
         CHECK(ioctl(control,0xd037,0UL)==1); // exact metadata still intact after denied edits
