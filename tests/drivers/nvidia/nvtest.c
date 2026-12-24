@@ -735,6 +735,10 @@ int main(int argc, char **argv) {
         CHECK(mcfg==0 || mcfg==1);
         if (!headless) CHECK(mcfg==1);
         CHECK(ioctl(fd,0xd054,1UL)==-1 && errno==EINVAL);
+        // Native AML/I2C registration, runtime PM and suspend notifier are
+        // unavailable. Test exact no-service status, not hardware power state.
+        CHECK(ioctl(fd,0xd056,0UL)==1);
+        CHECK(ioctl(fd,0xd056,1UL)==-1 && errno==EINVAL);
         printf("nvtest: immutable native MCFG contract %s (discovery only, no DMA grant)\n",
                mcfg==1?"verified":"unavailable");
     }
