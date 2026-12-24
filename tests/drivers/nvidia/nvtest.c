@@ -1,4 +1,5 @@
 // Linux ABI client. Keep this definition independent of the driver's bridge.
+#define _GNU_SOURCE 1
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <fcntl.h>
@@ -234,9 +235,99 @@ static int capability_metadata_checks(int control, int mutate) {
 }
 #undef CAPS
 
+// Exact integration-only private-user-page lease diagnostic. Only our own
+// pages are touched, and the kernel returns status, never PFNs or contents.
+enum { PIN_PAGE=4096 };
+static volatile uint8_t *pin_pages(void) {
+    volatile uint8_t *p=mmap(NULL,3*PIN_PAGE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (p==MAP_FAILED) return p;
+    p[PIN_PAGE-1]=0x5a;p[PIN_PAGE]=0xa5; // third page deliberately untouched
+    if (mprotect((void*)(p+PIN_PAGE),PIN_PAGE,PROT_READ)<0) {
+        munmap((void*)p,3*PIN_PAGE);return MAP_FAILED;
+    }
+    return p;
+}
+static int pin_retire_exec(void) {
+    int fd=open("/dev/drivers/nvidia",O_RDONLY);
+    if (fd<0) return 1;
+    int done=ioctl(fd,0xd043,3UL)==1;
+    close(fd);
+    return done?0:1;
+}
+#define PIN_CHECK(expr) do { if(!(expr)) { printf("nvtest pin line %d: %s (errno %d)\n",__LINE__,#expr,errno);goto cleanup; } } while(0)
+static int pin_lifecycle_checks(int control) {
+    int ok=0,first_mapped=0,second_mapped=0,shared=-1;
+    volatile uint8_t *p=pin_pages();
+    void *shared_map=MAP_FAILED;
+    PIN_CHECK(p!=MAP_FAILED);
+    first_mapped=second_mapped=1;
+    PIN_CHECK(ioctl(control,0xd042,(void*)p)==1 && p[PIN_PAGE-1]==0x6d && p[PIN_PAGE]==0xa5);
+    PIN_CHECK(mprotect((void*)p,PIN_PAGE,PROT_READ)==0 && ioctl(control,0xd043,5UL)==1 &&
+              mprotect((void*)p,PIN_PAGE,PROT_READ|PROT_WRITE)==0);
+    pid_t child=fork();
+    PIN_CHECK(child>=0);
+    if (!child) {
+        if (ioctl(control,0xd043,2UL)!=1 || p[PIN_PAGE-1]!=0x6d) _exit(1);
+        p[PIN_PAGE-1]=0x77;
+        _exit(p[PIN_PAGE-1]==0x77?0:1);
+    }
+    int status;
+    PIN_CHECK(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0 && p[PIN_PAGE-1]==0x6d);
+    PIN_CHECK(munmap((void*)p,PIN_PAGE)==0);
+    first_mapped=0;
+    void *again=mmap((void*)p,PIN_PAGE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED,-1,0);
+    if (again!=MAP_FAILED) {
+        PIN_CHECK(again==(void*)p);
+        first_mapped=1;
+        PIN_CHECK(p[0]==0 && p[PIN_PAGE-1]==0);
+    }
+    PIN_CHECK(ioctl(control,0xd043,1UL)==1);
+    if (first_mapped) {
+        PIN_CHECK(p[0]==0 && p[PIN_PAGE-1]==0 && munmap((void*)p,PIN_PAGE)==0);
+        first_mapped=0;
+    }
+    PIN_CHECK(munmap((void*)(p+PIN_PAGE),2*PIN_PAGE)==0);second_mapped=0;
+    // Actual child exit retires its owner; parent sees only last-ref release.
+    child=fork();PIN_CHECK(child>=0);
+    if (!child) {
+        volatile uint8_t *other=pin_pages();
+        _exit(other!=MAP_FAILED && ioctl(control,0xd042,(void*)other)==1 && other[PIN_PAGE-1]==0x6d ? 0:1);
+    }
+    PIN_CHECK(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
+    PIN_CHECK(ioctl(control,0xd043,3UL)==1);
+    // Exec on the same PID retires the old address space, not the newly loaded image.
+    child=fork();PIN_CHECK(child>=0);
+    if (!child) {
+        volatile uint8_t *other=pin_pages();
+        if (other==MAP_FAILED || ioctl(control,0xd042,(void*)other)!=1) _exit(126);
+        char *const args[]={"nvtest","--pin-retire-exec",NULL};
+        execv("/bin/nvtest",args);
+        _exit(127);
+    }
+    PIN_CHECK(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
+    // Native shared objects cannot enter the private-anonymous lease path.
+    shared=memfd_create("native-pin-shared-fixture",0);
+    PIN_CHECK(shared>=0 && ftruncate(shared,PIN_PAGE)==0);
+    shared_map=mmap(NULL,PIN_PAGE,PROT_READ|PROT_WRITE,MAP_SHARED,shared,0);
+    PIN_CHECK(shared_map!=MAP_FAILED && ioctl(control,0xd043,6UL)==1);
+    PIN_CHECK(ioctl(control,0xd043,~0UL)==-1 && errno==EINVAL);
+    PIN_CHECK(ioctl(control,0xd043,4UL)==1);
+    puts("nvtest: native private user pin permissions, fork/unmap/exit/exec and shared denial verified");
+    ok=1;
+cleanup:
+    if (!ok) (void)ioctl(control,0xd043,4UL);
+    if (shared_map!=MAP_FAILED) munmap(shared_map,PIN_PAGE);
+    if (shared>=0) close(shared);
+    if (first_mapped) munmap((void*)p,PIN_PAGE);
+    if (second_mapped) munmap((void*)(p+PIN_PAGE),2*PIN_PAGE);
+    return ok ? 0:1;
+}
+#undef PIN_CHECK
+
 // Only the integration ISO with the stock QEMU machine promises no NVIDIA adapter.
 // Manual invocations on real hardware still check the PCI query bounds.
 int main(int argc, char **argv) {
+    if (argc==2 && !strcmp(argv[1],"--pin-retire-exec")) return pin_retire_exec();
 #if NEKO_NV_FW_REJECTION == 0
     if (argc==2 && !strcmp(argv[1],"--hardware-report")) return hardware_report();
 #endif
@@ -382,6 +473,7 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd,0xd045,1UL)==-1 && errno==EINVAL);
     CHECK(ioctl(fd,0xd041,0UL)==1); // private trace fixture + real aggregate, no fabricated GPU events
     CHECK(ioctl(fd,0xd041,1UL)==-1 && errno==EINVAL);
+    if (no_gpu) CHECK(pin_lifecycle_checks(fd)==0);
     CHECK(ioctl(fd,0xd040,0UL)==1); // real completed probe/control lifecycle only; no full RM state
     CHECK(ioctl(fd,0xd040,1UL)==-1 && errno==EINVAL);
     CHECK(ioctl(fd,0xd03d,0UL)==1); // idle private page pool vs live/pinned allocations; no peer DMA/coherent GPU claim
