@@ -1,0 +1,47 @@
+# The NVIDIA module uses its own freestanding objects, not the userspace
+# libmbedcrypto.a. Only the already pinned official source archive is accepted.
+# A fresh checkout needs the same 3.6.2 archive acquired by ports/mbedtls.sh.
+NEKO_MBEDTLS_SHA256 := 8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca
+NEKO_MBEDTLS_SRC := $(OUTPUTDIR)/mbedtls-source/mbedtls-3.6.2
+NEKO_MBEDTLS_READY := $(NEKO_MBEDTLS_SRC)/.neko-ready
+NEKO_MBEDTLS_LICENSE := $(NEKO_MBEDTLS_SRC)/LICENSE
+NEKO_MBEDTLS_CONFIG := $(NEKO_NV)/spdm_os_config.h
+NEKO_MBEDTLS_NAMES := aes block_cipher gcm md sha256 sha512 hkdf constant_time platform_util
+NEKO_MBEDTLS_OBJS := $(addprefix $(OUTPUTDIR)/mbedtls-,$(addsuffix .o,$(NEKO_MBEDTLS_NAMES)))
+NEKO_SPDM_OBJS := $(OUTPUTDIR)/spdm_os.o $(NEKO_MBEDTLS_OBJS)
+NEKO_SPDM_EXPORTS := neko_nv_spdm_check \
+	libspdm_hmac_sha256_new libspdm_hmac_sha256_free libspdm_hmac_sha256_set_key \
+	libspdm_hmac_sha256_update libspdm_hmac_sha256_final \
+	libspdm_hkdf_sha256_expand libspdm_hkdf_sha384_expand \
+	libspdm_aead_gcm_prealloc libspdm_aead_free libspdm_aead_aes_gcm_encrypt_prealloc \
+	libspdm_aead_aes_gcm_decrypt_prealloc \
+	libspdm_sha256_new libspdm_sha256_free libspdm_sha256_init libspdm_sha256_update \
+	libspdm_sha256_final libspdm_sha256_duplicate libspdm_sha256_hash_all \
+	libspdm_sha384_new libspdm_sha384_free libspdm_sha384_init libspdm_sha384_update \
+	libspdm_sha384_final libspdm_sha384_duplicate libspdm_sha384_hash_all
+NEKO_SPDM_ROOTS := $(foreach fn,$(NEKO_SPDM_EXPORTS),-u $(fn))
+
+$(NEKO_MBEDTLS_READY): $(NEKO_MBEDTLS_ARCHIVE) $(NEKO_NV)/mbedtls.mk
+	@test -n "$(NEKO_MBEDTLS_ARCHIVE)" -a -f "$(NEKO_MBEDTLS_ARCHIVE)" || { echo "Missing pinned Mbed TLS 3.6.2 archive; see ports/mbedtls.sh" >&2; exit 1; }
+	echo '$(NEKO_MBEDTLS_SHA256)  $(NEKO_MBEDTLS_ARCHIVE)' | sha256sum -c -
+	mkdir -p $(OUTPUTDIR)/mbedtls-source
+	tar -xjf "$(NEKO_MBEDTLS_ARCHIVE)" -C $(OUTPUTDIR)/mbedtls-source
+	test -f "$(NEKO_MBEDTLS_LICENSE)"
+	touch $@
+
+NEKO_MBEDTLS_FLAGS := -I$(abspath $(NEKO_MBEDTLS_SRC))/include -I$(NEKO_NV) \
+	-DMBEDTLS_CONFIG_FILE='"spdm_os_config.h"' -UMBEDTLS_USER_CONFIG_FILE
+# Use the same x86-64 kernel execution conventions as the RM port.
+NEKO_MBEDTLS_CCFLAGS := -std=gnu11 -O2 -ffreestanding -fno-pic -fno-common \
+	-fno-stack-protector -fno-strict-aliasing -fno-omit-frame-pointer \
+	-fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections \
+	-mno-red-zone -mcmodel=kernel -msoft-float -mno-sse -mno-sse2 -mno-mmx -mno-3dnow \
+	-fcf-protection=none -mindirect-branch=thunk-inline -fstack-usage
+
+$(OUTPUTDIR)/mbedtls-%.o: $(NEKO_MBEDTLS_READY) $(NEKO_MBEDTLS_CONFIG)
+	$(CC) $(NEKO_MBEDTLS_CCFLAGS) $(NEKO_MBEDTLS_FLAGS) -c $(NEKO_MBEDTLS_SRC)/library/$*.c -o $@
+
+$(OUTPUTDIR)/spdm_os.o: $(NEKO_NV)/spdm_os.c $(NEKO_NV)/spdm_os.h $(NEKO_MBEDTLS_CONFIG) $(NEKO_MBEDTLS_READY)
+	$(CC) $(CFLAGS) $(NEKO_MBEDTLS_CCFLAGS) $(NEKO_MBEDTLS_FLAGS) \
+		$(addprefix -I,$(LIBSPDM_INCLUDES)) $(addprefix -D,$(LIBSPDM_DEFINES)) \
+		-Wall -Werror -c $< -o $@
