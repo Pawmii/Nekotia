@@ -32,6 +32,8 @@ EVIDENCE = {
     "src/libraries/nvoc/src/runtime.c": "2ec8b55992388d74a8e11058f6d4aea8011f9905e21b9add850f3aa52c6109a1",
     "inc/kernel/diagnostics/tracer.h": "1d931af25a26549a9a45dfe9cbd9320fcb48e44e7cd3e478bced76cc1dbd213d",
     "arch/nvalloc/unix/src/os.c": "b773ec615228c5bc8188b14ec69036e47b55e83c60c6deaf23f5514eb77328c5",
+    # Actual nv.h selected by the native vendor compile include order.
+    "arch/nvalloc/unix/include/nv.h": "3af6bbd7e441bc4b7de6c3ae01651f6e5044aa96198c281d11c09062e61443d8",
     "../../kernel-open/common/inc/nv.h": "d662d734a90790fbdf0a2ae2562ab06fb31427f6c3e8f3aca89ae74fcc42f75a",
 }
 
