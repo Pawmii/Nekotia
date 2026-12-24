@@ -108,7 +108,7 @@ $(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o &: $(NV_ROOT)/.ready drivers/nvidia/rm.m
         drivers/nvidia/cache_os.c drivers/nvidia/cache_os.h \
         drivers/nvidia/device_facts_os.c drivers/nvidia/device_facts_os.h \
         drivers/nvidia/temp_file_os.c drivers/nvidia/temp_file_os.h \
-        drivers/nvidia/spdm_os.c drivers/nvidia/spdm_os.h drivers/nvidia/spdm_x509_os.c drivers/nvidia/spdm_x509_os.h drivers/nvidia/spdm_x509_public_test.h drivers/nvidia/spdm_os_config.h drivers/nvidia/mbedtls.mk drivers/nvidia/file_state.h
+        drivers/nvidia/spdm_os.c drivers/nvidia/spdm_os.h drivers/nvidia/spdm_x509_os.c drivers/nvidia/spdm_x509_os.h drivers/nvidia/spdm_x509_public_test.h drivers/nvidia/spdm_public_verify_test.h drivers/nvidia/spdm_os_config.h drivers/nvidia/mbedtls.mk drivers/nvidia/file_state.h
 	@mkdir -p $(@D)
 	$(MAKE) -C $(NV_RM) -f Makefile -f $(NV_LOCAL)/rm.mk NV_BUILD_HOST=nekotia \
 		NEKO_NV=$(NV_LOCAL) NEKO_MBEDTLS_ARCHIVE=$(NEKO_MBEDTLS_ARCHIVE) OUTPUTDIR=_out/neko _out/neko/probe.o _out/neko/neko-runtime.o

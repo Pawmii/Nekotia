@@ -507,6 +507,11 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             if (arg) return proc::kErrBadArgument;
             if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
             return neko_nv_caps_handoff_status() ? 1 : proc::kErrIo;
+        case 0xd04c:
+            if (arg) return proc::kErrBadArgument;
+            // Fixed public mathematical signature vectors only. This does
+            // not verify trust chains, sign or authorize an SPDM session.
+            return neko_nv_spdm_public_verify_check() ? 1 : proc::kErrIo;
         case 0xd04d:
             if (arg) return proc::kErrBadArgument;
             if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
