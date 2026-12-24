@@ -125,6 +125,20 @@ struct BootFramebufferSnapshot {
 };
 void boot_snapshot(BootFramebufferSnapshot& out);
 
+// Registry-wide evidence about CPU-visible display memory and any ownership.
+// DisjointKnownMemory is NOT proof of hardware routing or safe PCI claiming.
+// Only Headless proves initialization completed with no firmware framebuffer
+// and no registered display. The query never calls driver callbacks or PCI.
+struct ApertureSpan {
+    uint64_t physical, bytes;
+};
+enum class ActiveDisplayRelation : uint32_t { Unknown, Headless, Overlap, DisjointKnownMemory };
+struct ActiveDisplayReport {
+    ActiveDisplayRelation relation;
+    uint32_t registered, owned, known_spans, unknown_spans;
+};
+void active_display_report(const ApertureSpan* spans, uint32_t count, ActiveDisplayReport& out);
+
 // Called at boot with the bootloader's framebuffer: registers the bootfb driver as display 0.
 void init(const Framebuffer& fb);
 

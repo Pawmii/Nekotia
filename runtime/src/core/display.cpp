@@ -216,6 +216,7 @@ const vfs::DeviceOps kFbOps = {fb_read, fb_write, fb_size, fb_close, nullptr, fb
 const Driver kBootFb = {"bootfb", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 BootFramebufferSnapshot g_boot_framebuffer{};
 const uint8_t* g_boot_virt; // immutable original kernel mapping, never exported
+bool g_boot_display_initialized;
 
 // Only record a boot framebuffer whose entire CPU virtual span is actually
 // mapped to the expected contiguous physical bytes. Bound the evidence walk:
@@ -347,22 +348,83 @@ void boot_snapshot(BootFramebufferSnapshot& out) {
         out.state = BootFramebufferState::Replaced;
 }
 
+void active_display_report(const ApertureSpan* spans, uint32_t count, ActiveDisplayReport& out) {
+    sync::ScopedLock guard(g_lock);
+    out = {};
+    constexpr uint64_t kPhysicalEnd = 1ull << 52;
+    auto valid_span = [](uint64_t p, uint64_t n) {
+        return p && p < kPhysicalEnd && n && n <= kPhysicalEnd - p;
+    };
+    if (!spans || !count || count > 6) return;
+    for (uint32_t i = 0; i < count; ++i)
+        if (!valid_span(spans[i].physical, spans[i].bytes)) return;
+
+    out.registered = g_count;
+    bool overlap = false;
+    for (uint32_t i = 0; i < g_count; ++i) {
+        const Slot& s = g_slots[i];
+        const Device& d = s.dev;
+        if (s.owner) ++out.owned;
+        // For callback-backed mappings, there may be non-contiguous RAM or
+        // hidden device scanout resources. Even a known CPU span is not a
+        // complete hardware attribution.
+        if (!s.used || !d.driver || d.driver->page || !valid_span(d.phys, s.size)) {
+            ++out.unknown_spans;
+            continue;
+        }
+        // The bootfb physical span has evidence only if it matches the
+        // independently verified original mapping captured at init.
+        if (d.driver == &kBootFb &&
+            (g_boot_framebuffer.state != BootFramebufferState::Active ||
+             d.virt != g_boot_virt || d.phys != g_boot_framebuffer.physical ||
+             uint64_t(d.pitch) * d.height != g_boot_framebuffer.bytes)) {
+            ++out.unknown_spans;
+            continue;
+        }
+        ++out.known_spans;
+        if (d.driver->present) ++out.unknown_spans;
+        for (uint32_t b = 0; b < count; ++b)
+            if (d.phys < spans[b].physical + spans[b].bytes &&
+                spans[b].physical < d.phys + s.size)
+                overlap = true;
+    }
+    if (overlap) out.relation = ActiveDisplayRelation::Overlap;
+    else if (!g_count && g_boot_display_initialized &&
+             g_boot_framebuffer.state == BootFramebufferState::None)
+        out.relation = ActiveDisplayRelation::Headless;
+    else if (g_count && !out.unknown_spans && out.known_spans == g_count)
+        out.relation = ActiveDisplayRelation::DisjointKnownMemory;
+    // All remaining cases stay Unknown, including initialization not yet
+    // complete, invalid firmware metadata, or callback-backed scanout.
+}
+
 void init(const Framebuffer& fb) {
-    if (!fb.Address) return;
     {
         sync::ScopedLock guard(g_lock);
         g_boot_framebuffer = {};
         g_boot_virt = nullptr;
+        g_boot_display_initialized = false;
+        if (!fb.Address) {
+            g_boot_display_initialized = true;
+            return;
+        }
         g_boot_framebuffer.state = BootFramebufferState::Invalid;
     }
     // The registry's driver and userspace ABI support the original XRGB8888
     // boot framebuffer only. Don't truncate bootloader geometry into it.
     if (fb.Bpp != 32 || !fb.Width || !fb.Height || !fb.Pitch ||
         fb.Width > ~0u || fb.Height > ~0u || fb.Pitch > ~0u ||
-        fb.Pitch < fb.Width * 4)
+        fb.Pitch < fb.Width * 4) {
+        sync::ScopedLock guard(g_lock);
+        g_boot_display_initialized = true;
         return;
+    }
     uint64_t bytes = fb.Pitch * fb.Height;
-    if (bytes > ~0ull - (kPage - 1)) return;
+    if (bytes > ~0ull - (kPage - 1)) {
+        sync::ScopedLock guard(g_lock);
+        g_boot_display_initialized = true;
+        return;
+    }
     Device d{};
     d.driver = &kBootFb;
     d.width = uint32_t(fb.Width);
@@ -375,12 +437,14 @@ void init(const Framebuffer& fb) {
     const bool verified = validate_boot_framebuffer(d, bytes);
     // Leave existing display behavior unchanged if provenance is unknown;
     // that display is simply ineligible for firmware-console attribution.
-    if (add(d) == 0 && verified) {
-        sync::ScopedLock guard(g_lock);
+    int32_t index = add(d);
+    sync::ScopedLock guard(g_lock);
+    if (index == 0 && verified) {
         g_boot_framebuffer = {BootFramebufferState::Active, d.width, d.height,
                               d.pitch, d.bpp, d.phys, bytes};
         g_boot_virt = d.virt;
     }
+    g_boot_display_initialized = true;
 }
 
 }  // namespace neko::display
