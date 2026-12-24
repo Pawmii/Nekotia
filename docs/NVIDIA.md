@@ -499,15 +499,87 @@ glprobe: GPU triangle rasterization/fence/readback verified (18 green interior, 
 предпосылке и покажет VkResult. Это не проблема GLSL и не повод засчитывать 3D.
 Даже полностью успешный offscreen тест не означает scanout или работу окон.
 
-**Переход к GPU-бэкенду nekowm.** Реальный [Render.Compose](../user/nekowm/Render.cs)
-сейчас рисует повреждённые прямоугольники CPU через `Desktop.Back`/Canvas
-(обои, затем окна) и зовёт `Output->PresentFrame(damage)` для вывода. Первый
-GPU-бэкенд должен сохранить эту модель damage/window order, но перенести
-буферы окон и композицию в device-local образы/текстуры, добавить безопасный
-импорт/экспорт совместимых буферов, время жизни по fence и синхронизацию клиента
-с композитором. Для фактической замены CPU framebuffer также необходимы
-проверенный NVKMS/scanout, режимы, очередь presentation/vblank и безопасный
-откат. Пустой EGL контекст или offscreen triangle не заменяют эти компоненты.
+### Первый нативный мост окон к Vulkan-композитору
+
+Рабочая версия `nekowm` по умолчанию всё ещё использует CPU Canvas.
+[Render.Compose](../user/nekowm/Render.cs) обходит повреждённые прямоугольники,
+рисует обои, тени, декорации, окна, панель и курсор в `Desktop.Back`, затем
+`Screen.PresentFrame` копирует нужные области в framebuffer либо вызывает flip.
+Это поведение не заменено экспериментом.
+
+* [WindowServer](../sdk/Nekotia.Gui/WindowServer.cs) принимает настоящие буферы
+  XRGB8888 через native Channel, отображает их в CPU read-only. Для двойной
+  буферизации клиент передаёт Damage с индексом готового буфера, сервер
+  переключает Current/Pixels и отвечает Release для предыдущего.
+* Новый [GpuOffscreen](../user/nekowm/GpuOffscreen.cs) только при явном запросе
+  выбирает одну область ≤128×128 с действительными перекрывающимися видимыми
+  double-buffered окнами, у которой видны не менее двух владельцев пикселей.
+  В момент Compose, когда сервер не обрабатывает сообщения, он копирует
+  проверенные прямоугольники содержимого окон в приватный native shm:
+  не более восьми слоёв, без адресов, названий окон и сообщений пользователя.
+  После записи родитель прекращает отображение и передачу данных; доверенный
+  helper отображает полученную копию только для чтения. Это не kernel-sealed
+  объект, не DMA-BUF и не zero-copy импорт.
+* [vkcompose](../tests/drivers/nvidia/vkcompose.c) получает этот реальный fd0
+  из native Process.Start. Linux ABI теперь сообщает точный ограниченный
+  размер только для объекта с настоящим `kShmOps`; у остальных char devices
+  размер остаётся 0. Проверяется тип/длина, точный заголовок и последовательные
+  смещения, нулевое заполнение страницы, видимое перекрытие. Helper не читает
+  пользовательский desktop сам и не сохраняет/печатает кадр.
+* В настоящем GPU-режиме helper требует уникальную дискретную PCI
+  `10de:2504` с NVIDIA proprietary Vulkan driver и вычислительную очередь;
+  настоящий [compute GLSL](../tests/drivers/nvidia/vkcompose.comp) берёт
+  предоставленные XRGB слои, переносит их в device-local буфер, выбирает
+  верхний слой для каждого пикселя, записывает RGBA8 image, делает явные
+  переходы layout, копирование и fence, сравнивает **все** пиксели с независимым
+  CPU painter's-order reference. Содержимое не логируется даже при несовпадении.
+  Это композиция содержимого окон, не всех теней/декораций/UI и не scanout.
+
+**Проверено фактическим гостевым тестом (транспорт, не GPU).**
+`make test-vkcompose-transport` использует отдельный обычный открытый glibc/loader
+без NVIDIA ICD и две настоящие App-программы через native WindowServer,
+Damage/Release и наследуемую shm. BIOS и UEFI фактически подтвердили:
+`vkcompose: IPC-only verified native surfaces layers=2 overlap=192 pixels=4096`
+и `vkcompfixture: real App/WindowServer surfaces and IPC-only helper passed`;
+в обоих полная интеграция 240/0. В этом профиле helper не вызывает Vulkan API.
+Отдельные CPU-проверки отвергают повреждённый заголовок, размеры, смещения,
+добавочные данные и невидимый нижний слой.
+
+**Собрано для будущего реального аппаратного прогона.** Два независимых ELF
+`vkcompose` совпали по SHA-256
+`8dea37c47f0fc15131974ba253ff151b0429db18812d2fb4c3f5b84178f1bad4`;
+проверенный glslang/spirv-val compute SPIR-V —
+`61705f9f7d9b92d69cab72edb26356ee745d20515bdee545d4078d65770f2d6a`.
+Явное `bash tests/drivers/nvidia/vkcompose-oss.sh --fetch` воспроизводит открытый
+клиент, не исполняя GPU. В отдельном приватном комплекте
+`build/nvidia-compose-userspace-input/root/` и
+`build/nvidia-compose-userspace-trust.json` проверены все 49 файлов: предыдущие
+48 GL/Vulkan файлов неизменны, добавлен только открытый ELF vkcompose.
+Оверлей 219043840 байт, SHA-256
+`4e5e3baa3fe53ad0c8baa05351587dea7221951e16a12c308c51030db64a2c93`.
+Предыдущие приватные ISO и описи не заменяются.
+
+```sh
+python3 -I scripts/nvidia-userspace.py --with-compositor --check
+make nvidia-compose-userspace NVIDIA_FW_DIR=/usr/lib/firmware/nvidia/620.73.04
+```
+
+После полного RM и реального GPU-запуска на целевой RTX в обычном
+`build/nvidia-compose-userspace/nekotia.iso`, не тестовом ISO, можно явно
+запустить `run nekowm --gpu-offscreen-check` и открыть два частично перекрывающихся
+окна. Ожидаются `vkcompose: genuine NVIDIA 10de:2504 compute queue selected`
+и `vkcompose: real GPU window-content compute/copy/fence/readback verified`
+с выходом helper 0. Пока эти GPU-строки на RTX не получены. Не требуется
+перезагрузка лишь для повторной проверки уже подтверждённых PCI/BOOT42.
+
+**Следующая ступень настоящего GPU-дисплея.** Текущие анонимные native shm fd
+нельзя передавать NVIDIA как готовые GPU/DMA-BUF handles. Нужны рабочий RM,
+GPU device fd/IOCTL, реальная DMA-область и импорт/экспорт принадлежащих устройству
+буферов; для zero-copy протокол должен удерживать поколение каждого buffer/fd
+и откладывать Release/Attach/WindowGone до завершения настоящего GPU fence.
+Затем GPU-атлас для декораций, теней, курсора и damage-композиция, проверенный
+NVKMS/scanout, mode/presentation/vblank и безопасный CPU fallback. Offscreen
+helper не выдаёт эту поддержку за выполненную и не меняет Screen.PresentFrame.
 
 **Изолированная проверка отказа прошивки.** Для автоматизации двух отрицательных
 вариантов используйте уже проверенные оригиналы в каталоге **внутри проекта**:
@@ -527,6 +599,14 @@ make test-nvidia-fw-rejection NVIDIA_FW_DIR=build/nvidia-fw/initrd_root/lib/firm
 243 passed, 0 failed в каждом. Обычные `test-nvidia` сохраняют свои маски 3 и 0. Не грузите эти специальные
 тестовые ISO на железе. Это критерий отказа SHA-проверки хостового файла, а не
 испытание GPU, криптографической аутентификации GSP или установка изменённой прошивки.
+
+**Изолированные HPET deadline проверки.** `make test-hpet-deadline` запускает
+три отдельные TCG-профиля BIOS/UEFI. Реальный положительный MSI-capable HPET дал
+period 10000000 fs, lead 10000 ns, четыре callbacks и наблюдавшиеся 41 ms
+scheduler elapsed в обоих запусках; отрицательные профили HPET без FSB и без
+HPET подтвердили отдельные результаты 2 и 1. Все шесть гостевых прогонов
+239/0; обычная загрузка остаётся inactive и не программирует HPET ради этой
+диагностики. Это не GPU-таймер или реальная доставка NVIDIA IRQ.
 
 **Отдельный тест Intel IOMMU.** `make test-nvidia-intel-iommu` использует q35,
 `-device intel-iommu`, PCI testdev и отдельное дерево `build/nvidia-intel-iommu/`,
