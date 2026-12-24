@@ -3,6 +3,7 @@
 #include <neko/pci.hpp>
 #include <neko/runtime.hpp>
 #include "device_mmio_internal.hpp"
+#include "pci_route_internal.hpp"
 
 namespace neko::pci {
 namespace {
@@ -20,6 +21,8 @@ uint16_t g_config_sizes[kMaxDevices];
 uint32_t g_count = 0;
 bool g_scanned_buses[256];
 bool g_ecam_inventory_valid=true, g_inventory_valid=false;
+route_internal::Graph g_route_graph{};
+bool g_route_boot_valid = false;
 #if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
 // Dedicated test-only evidence of the reachable enumeration *before* the
 // conservative ordinary completeness gate rejects uncovered MCFG buses.
@@ -194,7 +197,7 @@ uint32_t inventory_read32(uint16_t seg,uint8_t bus,uint8_t dev,uint8_t fn,uint16
     return value;
 }
 
-void scan_bus(uint16_t seg, uint8_t bus);
+void scan_bus(uint16_t seg, uint8_t bus, uint8_t parent);
 
 void scan_function(uint16_t seg, uint8_t bus, uint8_t dev, uint8_t fn) {
     uint32_t id = inventory_read32(seg, bus, dev, fn, 0x00);
@@ -204,7 +207,10 @@ void scan_function(uint16_t seg, uint8_t bus, uint8_t dev, uint8_t fn) {
     uint8_t type = uint8_t((header >> 16) & 0x7F);
     if (class_reg==0xFFFFFFFFu || header==0xFFFFFFFFu || type>1) g_inventory_valid=false;
 
+    uint8_t route_index = route_internal::kAbsent;
     if (g_count < kMaxDevices) {
+        route_index = uint8_t(g_count);
+        g_route_graph.header[route_index] = uint8_t(header >> 16);
         Device& d = g_devices[g_count++];
         mem::set(&d, 0, sizeof(d));
         d.segment = seg;
@@ -242,14 +248,16 @@ void scan_function(uint16_t seg, uint8_t bus, uint8_t dev, uint8_t fn) {
         uint32_t buses=inventory_read32(seg,bus,dev,fn,0x18);
         uint8_t primary=uint8_t(buses), secondary=uint8_t(buses>>8), subordinate=uint8_t(buses>>16);
         if (primary!=bus || !secondary || secondary==bus || subordinate<secondary) g_inventory_valid=false;
-        if (secondary != 0 && secondary != bus) scan_bus(seg, secondary);
+        if (route_index != route_internal::kAbsent) g_route_graph.window[route_index] = buses & 0xffffffu;
+        if (secondary != 0 && secondary != bus) scan_bus(seg, secondary, route_index);
     }
 }
 
-void scan_bus(uint16_t seg, uint8_t bus) {
+void scan_bus(uint16_t seg, uint8_t bus, uint8_t parent) {
     if (!ecam_for(seg,bus)) g_inventory_valid=false;
     if (g_scanned_buses[bus]) { g_inventory_valid=false; return; }  // a misconfigured bridge must not loop forever
     g_scanned_buses[bus] = true;
+    g_route_graph.parent[bus] = parent;
     for (uint8_t dev = 0; dev < 32; ++dev) {
         uint32_t id = inventory_read32(seg, bus, dev, 0, 0x00);
         if ((id & 0xFFFF) == 0xFFFF) continue;
@@ -276,6 +284,9 @@ void add_ecam(uint64_t phys, uint16_t segment, uint8_t start_bus, uint8_t end_bu
 
 void init() {
     g_count = 0;
+    g_route_boot_valid = false;
+    g_route_graph = {};
+    mem::set(g_route_graph.parent, route_internal::kAbsent, sizeof(g_route_graph.parent));
     g_inventory_valid=g_ecam_inventory_valid && g_ecam_count>0;
     mem::set(g_scanned_buses, 0, sizeof(g_scanned_buses));
     // Segment 0 only: QEMU and ordinary PCs have one; host bridges with several functions are
@@ -284,13 +295,18 @@ void init() {
     if ((inventory_read32(0, 0, 0, 0, 0) & 0xFFFF) == 0xFFFF) { g_inventory_valid=false; return; }
     if ((root_header >> 16) & 0x80) {
         for (uint8_t fn = 0; fn < 8; ++fn)
-            if ((inventory_read32(0, 0, 0, fn, 0) & 0xFFFF) != 0xFFFF) scan_bus(0, fn);
+            if ((inventory_read32(0, 0, 0, fn, 0) & 0xFFFF) != 0xFFFF) scan_bus(0, fn, route_internal::kRoot);
     } else {
-        scan_bus(0, 0);
+        scan_bus(0, 0, route_internal::kRoot);
     }
 #if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
     g_fixture_reachable_valid = device_mmio::fixture_profile_authorized() && g_inventory_valid;
 #endif
+    // A separate reachable-route fact, never a replacement for the full
+    // inventory validity below. Uncovered ECAM buses are not claimed absent.
+    g_route_boot_valid = g_inventory_valid && g_ecam_count == 1 &&
+        !g_ecam[0].segment && !g_ecam[0].start_bus && !(root_header & (0x80u << 16));
+    if (g_route_boot_valid) g_route_graph.last_bus = g_ecam[0].end_bus;
     // Only segment zero is enumerated. An advertised second segment or an
     // undiscovered aperture root means absence cannot be established.
     for (uint32_t i=0;i<g_ecam_count;++i) {
@@ -365,6 +381,203 @@ ConfigResult config_read(uint32_t index, uint32_t offset, uint32_t width, uint32
     if (result != ConfigResult::Ok) return result;
     return raw_read(d->segment, d->bus, d->device, d->function, offset, width, value)
         ? ConfigResult::Ok : ConfigResult::IoError;
+}
+
+namespace {
+using RouteR = RouteResult;
+using route_internal::PcieCapability;
+struct LiveRoute {
+    UpstreamRoute route;
+    PcieCapability caps[kMaxDevices];
+};
+
+bool related(const UpstreamRoute& r, uint32_t index) {
+    if (index == r.host) return true;
+    for (uint32_t i = 0; i < r.bridge_count; ++i) if (index == r.bridges[i]) return true;
+    return false;
+}
+
+RouteR boot_route(uint32_t endpoint, UpstreamRoute& out) {
+    const auto* d = dev_at(endpoint);
+    if (!d || d->header_type != 0 || route_internal::is_host(*d)) return RouteR::InvalidDevice;
+    if (!g_route_boot_valid) return RouteR::Unavailable;
+    return route_internal::resolve(g_devices, g_count, g_route_graph, endpoint, out)
+        ? RouteR::Ok : RouteR::Conflict;
+}
+
+RouteR route_read(uint32_t index, uint32_t offset, uint32_t width, uint32_t& value) {
+    switch (config_read(index, offset, width, value)) {
+        case ConfigResult::Ok: return RouteR::Ok;
+        case ConfigResult::Gone: return RouteR::Stale;
+        case ConfigResult::Unsupported: return RouteR::Unsupported;
+        case ConfigResult::InvalidArgument: return RouteR::InvalidArgument;
+        case ConfigResult::InvalidDevice: return RouteR::InvalidDevice;
+        default: return RouteR::IoError;
+    }
+}
+
+// Check current identity of all enumerated participants and competing routes.
+// Existing native writers take the same reservation lock as these callers.
+// This is a consistent read-time fact, not a hotplug/replacement guarantee.
+RouteR make_live_route(uint32_t endpoint, LiveRoute& out) {
+    LiveRoute live{};
+    RouteR r = boot_route(endpoint, live.route);
+    if (r != RouteR::Ok) return r;
+    const uint32_t top = live.route.bridge_count ? live.route.bridges[live.route.bridge_count - 1] : kNoRouteDevice;
+    for (uint32_t i = 0; i < g_count; ++i) {
+        const auto& d = g_devices[i];
+        uint32_t id, cls, hdr;
+        if ((r = route_read(i, 0, 4, id)) != RouteR::Ok ||
+            (r = route_read(i, 8, 4, cls)) != RouteR::Ok ||
+            (r = route_read(i, 0x0c, 4, hdr)) != RouteR::Ok) return r;
+        if (!route_internal::identity_matches(d, g_route_graph.header[i], id, cls, hdr)) return RouteR::Stale;
+        if (!route_internal::is_bridge(d)) continue;
+        uint32_t buses;
+        if ((r = route_read(i, 0x18, 4, buses)) != RouteR::Ok) return r;
+        if (!route_internal::window_matches(g_route_graph.window[i], buses)) return RouteR::Stale;
+        // Real capabilities, not the bridge class or its place in a range,
+        // identify the PCIe root port. All reachable bridge lists are bounded.
+        RouteR cap_result = RouteR::Ok;
+        const auto read = [&](uint32_t off, uint32_t width, uint32_t& v) {
+            cap_result = route_read(i, off, width, v);
+            return cap_result == RouteR::Ok;
+        };
+        if (!route_internal::bridge_pcie_cap(read, live.caps[i]))
+            return cap_result != RouteR::Ok ? cap_result : RouteR::Conflict;
+        if (live.route.bridge_count && i == live.route.bridges[0])
+            live.route.first_pcie_cap = live.caps[i].offset;
+        if (live.caps[i].offset && live.caps[i].type == 4) {
+            if (d.bus) return RouteR::Conflict;
+            if (i == top) {
+                live.route.root_port = uint8_t(i);
+                live.route.root_pcie_cap = live.caps[i].offset;
+            }
+            else if (live.route.other_root_port == kNoRouteDevice) live.route.other_root_port = uint8_t(i);
+        }
+    }
+    out = live;
+    return RouteR::Ok;
+}
+
+bool same_route(const UpstreamRoute& a, const UpstreamRoute& b) {
+    if (a.host != b.host || a.root_port != b.root_port || a.other_root_port != b.other_root_port ||
+        a.bridge_count != b.bridge_count || a.root_pcie_cap != b.root_pcie_cap ||
+        a.first_pcie_cap != b.first_pcie_cap) return false;
+    for (uint32_t i = 0; i < a.bridge_count; ++i) if (a.bridges[i] != b.bridges[i]) return false;
+    return true;
+}
+
+bool same_cap(const PcieCapability& a, const PcieCapability& b) {
+    return a.offset == b.offset && a.type == b.type && a.version == b.version && a.end == b.end;
+}
+} // namespace
+
+RouteResult resolve_upstream(uint32_t endpoint, UpstreamRoute& out) {
+    sync::ScopedLock guard(g_reservation_lock);
+    LiveRoute live{};
+    auto r = make_live_route(endpoint, live);
+    if (r == RouteR::Ok) out = live.route;
+    return r;
+}
+
+RouteResult read_upstream(uint32_t endpoint, uint32_t ancestor, uint32_t offset, uint32_t width, uint32_t& out) {
+    if ((width != 1 && width != 2 && width != 4) || (offset & (width - 1))) return RouteR::InvalidArgument;
+    if (!dev_at(ancestor)) return RouteR::InvalidDevice;
+    sync::ScopedLock guard(g_reservation_lock);
+    UpstreamRoute boot{};
+    auto r = boot_route(endpoint, boot);
+    if (r != RouteR::Ok) return r;
+    // Never read the caller-selected register on a sibling/foreign device.
+    if (!related(boot, ancestor)) return RouteR::Unrelated;
+    LiveRoute live{};
+    if ((r = make_live_route(endpoint, live)) != RouteR::Ok) return r;
+    if (!route_internal::readable(live.caps[ancestor], offset, width)) return RouteR::Unsupported;
+    uint32_t value;
+    if ((r = route_read(ancestor, offset, width, value)) != RouteR::Ok) return r;
+    // Do not publish bytes after a failed identity/route/cap recheck. Native
+    // config writes are locked out; physical replacement is still not owned.
+    LiveRoute after{};
+    if ((r = make_live_route(endpoint, after)) != RouteR::Ok) return r;
+    if (!same_route(live.route, after.route) || !same_cap(live.caps[ancestor], after.caps[ancestor]))
+        return RouteR::Stale;
+    out = value;
+    return RouteR::Ok;
+}
+
+bool upstream_route_selftest() {
+    using namespace route_internal;
+    // Real validator inputs in a private synthetic graph; no hardware is read
+    // and no result is installed in the immutable boot evidence.
+    Device devices[5]{};
+    for (uint8_t i = 0; i < 5; ++i) { devices[i].vendor_id = 0x1234; devices[i].device_id = i + 1; }
+    devices[0].class_code = 6;
+    devices[1].device = 8; devices[1].header_type = 1; devices[1].class_code = 6; devices[1].subclass = 4;
+    devices[2].bus = 1; devices[2].header_type = 1; devices[2].class_code = 6; devices[2].subclass = 4;
+    devices[3].bus = 2; devices[3].device = 1;
+    devices[4] = devices[1]; devices[4].device = 9;
+    Graph g{};
+    mem::set(g.parent, kAbsent, sizeof(g.parent)); g.parent[0] = kRoot;
+    g.parent[1] = 1; g.parent[2] = 2; g.parent[3] = 4; g.last_bus = 3;
+    g.window[1] = 0x020100; g.window[2] = 0x020201; g.window[4] = 0x030300;
+    g.header[1] = g.header[2] = g.header[4] = 1;
+    // Exact comparisons used by live verification: tolerate unrelated header
+    // fields/secondary latency, never a changed ID, class, type or bus tuple.
+    if (!identity_matches(devices[1], 1, 0x00021234, 0x06040000, 0x000100ff) ||
+        identity_matches(devices[1], 1, 0x00031234, 0x06040000, 0x000100ff) ||
+        identity_matches(devices[1], 1, 0x00021234, 0x06040100, 0x000100ff) ||
+        identity_matches(devices[1], 1, 0x00021234, 0x06040000, 0x008100ff) ||
+        !window_matches(g.window[1], 0xff020100) || window_matches(g.window[1], 0x030100)) return false;
+    UpstreamRoute out{};
+    if (!resolve(devices, 5, g, 3, out) || out.host != 0 || out.bridge_count != 2 ||
+        out.bridges[0] != 2 || out.bridges[1] != 1 || related(out, 4) || related(out, 3) || !related(out, 0)) return false;
+    auto bad = [&](const Graph& graph, uint32_t endpoint = 3) {
+        UpstreamRoute sentinel{}; sentinel.host = 0x7b; sentinel.bridge_count = 0x7c;
+        return !resolve(devices, 5, graph, endpoint, sentinel) && sentinel.host == 0x7b && sentinel.bridge_count == 0x7c;
+    };
+    Graph wrong = g; wrong.parent[2] = kAbsent; if (!bad(wrong)) return false;
+    wrong = g; wrong.parent[2] = 1; if (!bad(wrong)) return false;
+    wrong = g; wrong.window[1] = 0x030100; if (!bad(wrong)) return false; // overlapping siblings
+    wrong = g; wrong.window[2] = 0x030201; if (!bad(wrong)) return false; // exceeds parent
+    wrong = g; wrong.window[2] = 0x020101; if (!bad(wrong)) return false; // self/cycle
+    wrong = g; wrong.last_bus = 1; if (!bad(wrong)) return false;
+    wrong = g; wrong.parent[0] = kAbsent; if (!bad(wrong)) return false;
+    wrong = g; wrong.header[0] = 0x80; if (!bad(wrong)) return false;
+    if (!bad(g, 5) || !bad(g, 0) || !bad(g, 1)) return false;
+    devices[4].device = devices[1].device; if (!bad(g)) return false; // duplicate BDF
+    devices[4].device = 9;
+    devices[4].segment = 1; if (!bad(g)) return false;
+    devices[4].segment = 0;
+    const Device saved = devices[4]; devices[4] = devices[0]; devices[4].device = 9;
+    wrong = g; wrong.header[4] = 0; wrong.window[4] = 0; wrong.parent[3] = kAbsent;
+    if (!bad(wrong)) return false; // duplicate host even with otherwise valid graph
+    devices[4] = saved;
+    devices[0].class_code = 0; if (!bad(g)) return false; devices[0].class_code = 6;
+    // Flat path is a real host relationship, not a fabricated upstream port.
+    devices[3].bus = 0; devices[3].device = 1;
+    if (!resolve(devices, 5, g, 3, out) || out.host != 0 || out.bridge_count || related(out, 1)) return false;
+
+    uint8_t bytes[256]{};
+    auto read = [&](uint32_t off, uint32_t width, uint32_t& value) {
+        if (width > sizeof(bytes) || off > sizeof(bytes) - width) return false;
+        value = 0; for (uint32_t i = 0; i < width; ++i) value |= uint32_t(bytes[off + i]) << (8 * i);
+        return true;
+    };
+    PcieCapability cap{};
+    if (!bridge_pcie_cap(read, cap) || cap.offset) return false;
+    bytes[6] = 0x10; bytes[0x34] = 0x40;
+    bytes[0x40] = 0x10; bytes[0x41] = 0x80; bytes[0x42] = 0x42; // version2, type4
+    bytes[0x80] = 1;
+    if (!bridge_pcie_cap(read, cap) || cap.offset != 0x40 || cap.type != 4 || cap.end != 0x80 ||
+        !readable(cap, 0, 4) || !readable(cap, 0x42, 2) || !readable(cap, 0x50, 4) ||
+        readable(cap, 0x54, 4) || readable(cap, 0x43, 2) || readable(cap, 0xfffffffcu, 4)) return false;
+    auto bad_cap = [&]() { PcieCapability c{}; c.offset = 0x7b; return !bridge_pcie_cap(read, c) && c.offset == 0x7b; };
+    bytes[0x81] = 0x40; if (!bad_cap()) return false; bytes[0x81] = 0;
+    bytes[0x80] = 0x10; if (!bad_cap()) return false; bytes[0x80] = 1;
+    bytes[0x68] = 0x20; if (!bad_cap()) return false; bytes[0x68] = 0; // ARI unsupported
+    bytes[0x41] = 0x60; if (!bad_cap()) return false; bytes[0x41] = 0x80; // truncated v2
+    bytes[0x42] = 0x02; if (!bad_cap()) return false; bytes[0x42] = 0x42;
+    bytes[0x34] = 0x41; if (!bad_cap()) return false; bytes[0x34] = 0;
+    return bad_cap();
 }
 
 namespace {

@@ -59,6 +59,23 @@ enum class ConfigResult : uint8_t { Ok, InvalidDevice, InvalidArgument, Unsuppor
 ConfigResult config_read(uint32_t index, uint32_t offset, uint32_t width, uint32_t& value);
 ConfigResult config_write(uint32_t index, uint32_t offset, uint32_t width, uint32_t value);
 
+// Bounded read-only evidence of one enumerated endpoint's actual boot-recursed
+// PCI ancestors. Single verified segment-zero/root-zero profile only. Neither
+// this evidence nor a successful read conveys firmware-wide inventory
+// completeness, hardware ownership, a BDF handle, or permission to write.
+constexpr uint8_t kNoRouteDevice = 0xff;
+struct UpstreamRoute {
+    uint8_t host, root_port, other_root_port, bridge_count, root_pcie_cap, first_pcie_cap;
+    uint8_t bridges[kMaxDevices]; // immediate upstream first
+};
+enum class RouteResult : uint8_t { Ok, Unavailable, InvalidDevice, Conflict, Stale, Unsupported, InvalidArgument, Unrelated, IoError };
+// Outputs are unchanged on every failure. Related reads are limited to the
+// verified host/ancestor, conventional header and bounded common PCIe fields.
+RouteResult resolve_upstream(uint32_t endpoint, UpstreamRoute& out);
+RouteResult read_upstream(uint32_t endpoint, uint32_t ancestor, uint32_t offset, uint32_t width, uint32_t& out);
+// Pure bounded graph/capability checks, independent of actual PCI hardware.
+bool upstream_route_selftest();
+
 // Cooperative software reservations among native signed kernel drivers.
 // LegacyProbe reserves an attempted probe (including partial initialization),
 // NOT a successfully attached/quiescent device. Preattach protects a checked

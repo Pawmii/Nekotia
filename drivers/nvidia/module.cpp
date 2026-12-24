@@ -39,6 +39,7 @@
 #include "user_pages_os.h"
 #include "mcfg_os.h"
 #include "desktop_services_os.h"
+#include "pci_route_os.h"
 
 using namespace neko;
 
@@ -596,6 +597,14 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             // absence, an I2C transfer, or successful power management.
             return neko_nv_acpi_namespace_check() && neko_nv_desktop_services_check()
                 ? 1 : proc::kErrIo;
+        case 0xd057: {
+            if (arg > 1) return proc::kErrBadArgument;
+            if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
+            // Scalar evidence only, never a caller-supplied BDF, raw config
+            // address, chipset activation, or additional hardware permission.
+            const int r = neko_nv_pci_route_check(arg);
+            return r < 0 ? proc::kErrIo : r;
+        }
         default: return proc::kErrNotSupported;
     }
 }
