@@ -879,6 +879,17 @@ File* dup(File* f) {
     return f;
 }
 
+File* try_dup(File* f) {
+    if (!f) return nullptr;
+    uint32_t refs = __atomic_load_n(&f->refs, __ATOMIC_ACQUIRE);
+    while (refs && refs != UINT32_MAX) {
+        if (__atomic_compare_exchange_n(&f->refs, &refs, refs + 1, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return f;
+    }
+    return nullptr;
+}
+
 void close(File* f) {
     if (!f || __atomic_sub_fetch(&f->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
     Node* n = f->node;

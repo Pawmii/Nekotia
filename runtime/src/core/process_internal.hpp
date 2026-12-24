@@ -27,7 +27,22 @@ extern template bool deliver<SyscallFrame>(SyscallFrame* f);
 
 namespace sys {
 vfs::File* take(uint64_t fd);
-int64_t install(vfs::File* f, uint32_t from);
+constexpr uint8_t kFdNonBlock = 1, kFdCloexec = 2;
+constexpr uint8_t linux_fd_flags(uint32_t flags) {
+    return uint8_t(((flags & 0x800) ? kFdNonBlock : 0) | ((flags & 0x80000) ? kFdCloexec : 0));
+}
+// Consumes the File reference, even on failure; optional capture holds a
+// separate checked reference to the actual published slot for exact rollback.
+int64_t install(vfs::File* f, uint32_t from, uint8_t flags = 0,
+                Process::LinuxSocket socket = {}, FdRef* capture = nullptr);
+int64_t install_pair(vfs::File* first, vfs::File* second, uint8_t flags,
+                     FdRef& first_ref, FdRef& second_ref);
+int64_t duplicate(uint64_t from_fd, uint32_t min_fd, uint8_t flags);
+int64_t duplicate_to(uint64_t from_fd, uint64_t target, uint8_t flags);
+bool fd_snapshot(const FdRef& ref, uint8_t* flags, uint32_t* dir, Process::LinuxSocket* socket);
+bool fd_update_flags(const FdRef& ref, uint8_t mask, uint8_t value);
+bool fd_advance_dir(const FdRef& ref, uint32_t expected);
+bool fd_update_socket(const FdRef& ref, const Process::LinuxSocket& socket);
 int64_t user_path(uint64_t address, char* out);
 int64_t sys_read(uint64_t fd, uint64_t buffer, uint64_t length);
 int64_t sys_write(uint64_t fd, uint64_t buffer, uint64_t length);
@@ -37,7 +52,7 @@ int64_t sys_dup(uint64_t fd);
 int64_t sys_dup2(uint64_t fd, uint64_t target);
 int64_t sys_getcwd(uint64_t buffer, uint64_t capacity);
 int64_t sys_truncate(uint64_t fd, uint64_t size);
-int64_t sys_pipe(uint64_t out);
+int64_t sys_pipe(uint64_t out, uint8_t flags = 0);
 int64_t sys_unmap(uint64_t address, uint64_t length);
 int64_t sys_protect(uint64_t address, uint64_t length, uint64_t flags);
 int64_t sys_futex_wait(uint64_t address, uint64_t expected, uint64_t timeout_ms);

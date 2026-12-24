@@ -32,6 +32,60 @@ namespace detail {
 sync::SpinLock g_lock;
 Process* g_processes = nullptr;
 uint32_t g_next_pid = 1;
+uint64_t g_next_fd_subject = 1;  // atomic, monotonically allocated, never wraps
+
+bool initialize_fd_subject(Process* p) {
+    uint64_t id = __atomic_load_n(&g_next_fd_subject, __ATOMIC_RELAXED);
+    while (id && id != UINT64_MAX) {
+        if (__atomic_compare_exchange_n(&g_next_fd_subject, &id, id + 1, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            p->fd_subject = id;
+            p->fd_image = 1;
+            p->next_fd_generation = 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Caller holds p->lock, or owns an as-yet unpublished Process.
+bool slot_can_publish(Process* p, uint32_t count = 1) {
+    return p->fd_subject && p->fd_image && p->next_fd_generation &&
+           count <= UINT64_MAX - p->next_fd_generation;
+}
+
+void publish_slot(Process* p, uint32_t fd, vfs::File* f, uint8_t flags,
+                  Process::LinuxSocket socket = {}, uint32_t dir = 0) {
+    p->files[fd] = f;
+    p->fd_generation[fd] = p->next_fd_generation++;
+    p->fd_flags[fd] = flags;
+    p->dir_index[fd] = dir;
+    p->sockets[fd] = socket;
+}
+
+vfs::File* clear_slot(Process* p, uint32_t fd) {
+    vfs::File* old = p->files[fd];
+    p->files[fd] = nullptr;
+    p->fd_generation[fd] = 0;
+    p->fd_flags[fd] = 0;
+    p->dir_index[fd] = 0;
+    p->sockets[fd] = {};
+    return old;
+}
+
+bool ref_matches_locked(Process* p, const FdRef& ref) {
+    return p && ref.file && ref.fd < kMaxFiles && ref.subject && ref.image && ref.generation &&
+           p->fd_subject == ref.subject && p->fd_image == ref.image &&
+           p->fd_generation[ref.fd] == ref.generation && p->files[ref.fd] == ref.file;
+}
+
+void record_ref_locked(Process* p, uint32_t fd, vfs::File* held, FdRef& out) {
+    out.file = held;
+    out.subject = p->fd_subject;
+    out.image = p->fd_image;
+    out.generation = p->fd_generation[fd];
+    out.fd = fd;
+}
 uint32_t g_count = 0;
 
 SyscallHandler g_syscalls[kMaxSyscalls];
@@ -427,8 +481,7 @@ void close_files(Process* p) {
         vfs::File* f;
         {
             sync::ScopedLock guard(p->lock);
-            f = p->files[i];
-            p->files[i] = nullptr;
+            f = clear_slot(p, i);
         }
         vfs::close(f);
     }
@@ -449,13 +502,21 @@ void release(Process* p) {
 bool inherit_files(Process* p, Process* parent) {
     if (parent) {
         sync::ScopedLock guard(parent->lock);
-        for (uint32_t i = 0; i < 3; ++i) p->files[i] = vfs::dup(parent->files[i]);
+        for (uint32_t i = 0; i < 3; ++i) {
+            if (!parent->files[i]) continue;
+            vfs::File* held = vfs::try_dup(parent->files[i]);
+            if (!held) return false;
+            publish_slot(p, i, held, 0);
+        }
     } else {
         vfs::File* console = vfs::open_console();
         if (!console) return false;
-        p->files[0] = console;
-        p->files[1] = vfs::dup(console);
-        p->files[2] = vfs::dup(console);
+        publish_slot(p, 0, console, 0);
+        for (uint32_t i = 1; i < 3; ++i) {
+            vfs::File* held = vfs::try_dup(console);
+            if (!held) return false;
+            publish_slot(p, i, held, 0);
+        }
     }
     p->cwd = vfs::cwd_retain();
     return true;
@@ -530,6 +591,11 @@ int64_t spawn(const char* name, const char* args, bool detached) {
     if (!p) {
         heap::free(image);
         return kErrNoMemory;
+    }
+    if (!initialize_fd_subject(p)) {
+        heap::free(image);
+        heap::free(p);
+        return kErrLimit;
     }
     Process* parent = current();
     p->pml4 = vmm::space_create();
@@ -611,6 +677,11 @@ int64_t fork_current(const SyscallFrame* f, uint64_t stack, bool vfork) {
         heap::free(start);
         return kErrNoMemory;
     }
+    if (!initialize_fd_subject(p)) {
+        heap::free(p);
+        heap::free(start);
+        return kErrLimit;
+    }
     p->pml4 = vmm::space_create();
     if (!p->pml4 || vmm::space_copy(parent->pml4, p->pml4) < 0) {
         if (p->pml4) vmm::space_destroy(p->pml4);
@@ -619,12 +690,15 @@ int64_t fork_current(const SyscallFrame* f, uint64_t stack, bool vfork) {
         return kErrNoMemory;
     }
     p->pml4_phys = pmm::virt_to_phys(p->pml4);
+    bool inherited = true;
     {
         sync::ScopedLock guard(parent->lock);
-        for (uint32_t i = 0; i < kMaxFiles; ++i) p->files[i] = vfs::dup(parent->files[i]);
-        mem::copy(p->fd_flags, parent->fd_flags, sizeof(p->fd_flags));
-        mem::copy(p->dir_index, parent->dir_index, sizeof(p->dir_index));
-        mem::copy(p->sockets, parent->sockets, sizeof(p->sockets));
+        for (uint32_t i = 0; i < kMaxFiles; ++i) {
+            if (!parent->files[i]) continue;
+            vfs::File* held = vfs::try_dup(parent->files[i]);
+            if (!held) { inherited = false; break; }
+            publish_slot(p, i, held, parent->fd_flags[i], parent->sockets[i], parent->dir_index[i]);
+        }
         p->alloc_next = parent->alloc_next;
         p->user_pages = parent->user_pages;
         mem::copy(p->holes, parent->holes, sizeof(p->holes));
@@ -634,6 +708,11 @@ int64_t fork_current(const SyscallFrame* f, uint64_t stack, bool vfork) {
             p->maps[i].file = vfs::dup(parent->maps[i].file);
         }
         p->map_count = parent->map_count;
+    }
+    if (!inherited) {
+        release(p);
+        heap::free(start);
+        return kErrLimit;
     }
     p->cwd = vfs::cwd_retain();
     mem::copy(p->name, parent->name, sizeof(p->name));
@@ -685,6 +764,10 @@ int64_t exec_current(SyscallFrame* f, const char* path, const char* const* argv,
     {
         sync::ScopedLock guard(g_lock);
         if (p->threads > 1) return kErrBusy;  // other threads would have to be ended first: not supported yet
+    }
+    {
+        sync::ScopedLock guard(p->lock);
+        if (!p->fd_image || p->fd_image == UINT64_MAX) return kErrLimit;
     }
     uint8_t* image = nullptr;
     int64_t size = vfs::read_all(path, image, kMaxProgramSize);
@@ -763,13 +846,10 @@ int64_t exec_current(SyscallFrame* f, const char* path, const char* const* argv,
         p->map_count = 0;
         p->hole_count = 0;
         p->alloc_next = kUserAllocBase;
+        ++p->fd_image;  // only committed exec changes image identity
         for (uint32_t i = 0; i < kMaxFiles; ++i) {
-            if (p->files[i] && (p->fd_flags[i] & 2)) {
-                to_close[closing++] = p->files[i];
-                p->files[i] = nullptr;
-                p->sockets[i] = {};
-            }
-            p->fd_flags[i] &= ~2;
+            if (p->files[i] && (p->fd_flags[i] & sys::kFdCloexec))
+                to_close[closing++] = clear_slot(p, i);
             p->dir_index[i] = 0;
         }
     }
@@ -1219,35 +1299,210 @@ int64_t copy_string(const void* user, char* out, uint64_t capacity) {
 
 // ---------------------------------------------------------------- system calls
 
+FdRef::~FdRef() { reset(); }
+
+void FdRef::reset() {
+    vfs::File* held = file;
+    file = nullptr;
+    subject = image = generation = 0;
+    fd = 0;
+    vfs::close(held);
+}
+
+bool fd_acquire(uint64_t fd, FdRef& out) {
+    Process* p = current();
+    if (!p || fd >= kMaxFiles || out.file) return false;
+    sync::ScopedLock guard(p->lock);
+    if (!p->fd_subject || !p->fd_image || !p->fd_generation[fd]) return false;
+    vfs::File* held = vfs::try_dup(p->files[fd]);
+    if (!held) return false;
+    record_ref_locked(p, uint32_t(fd), held, out);
+    return true;
+}
+
+bool fd_matches_current(const FdRef& ref) {
+    Process* p = current();
+    if (!p) return false;
+    sync::ScopedLock guard(p->lock);
+    return ref_matches_locked(p, ref);
+}
+
+int64_t fd_close_exact(const FdRef& ref) {
+    Process* p = current();
+    if (!p) return kErrBadFd;
+    vfs::File* old;
+    {
+        sync::ScopedLock guard(p->lock);
+        if (!ref_matches_locked(p, ref)) return kErrBadFd;
+        old = clear_slot(p, ref.fd);
+    }
+    vfs::close(old);
+    return 0;
+}
+
+int64_t fd_dup_cloexec(const FdRef& source, FdRef& out) {
+    Process* p = current();
+    if (!p || out.file) return kErrBadArgument;
+    sync::ScopedLock guard(p->lock);
+    if (!ref_matches_locked(p, source)) return kErrBadFd;
+    if (!slot_can_publish(p)) return kErrLimit;
+    for (uint32_t i = 0; i < kMaxFiles; ++i) {
+        if (p->files[i]) continue;
+        // One reference for the slot and one for the exact handle; never
+        // publish if either checked acquisition failed.
+        vfs::File* slot = vfs::try_dup(source.file);
+        if (!slot) return kErrLimit;
+        vfs::File* held = vfs::try_dup(slot);
+        if (!held) {
+            // Source and existing slot refs still keep File live: this
+            // decrement cannot run a release callback under process lock.
+            vfs::close(slot);
+            return kErrLimit;
+        }
+        publish_slot(p, i, slot, sys::kFdCloexec, p->sockets[source.fd]);
+        record_ref_locked(p, i, held, out);
+        return i;
+    }
+    return kErrTooManyFiles;
+}
+
 namespace sys {
 
 // ---- file descriptors
 
-// The open file behind `fd` with one extra reference (drop it with vfs::close), or nullptr.
 vfs::File* take(uint64_t fd) {
     Process* p = current();
-    if (fd >= kMaxFiles) return nullptr;
+    if (!p || fd >= kMaxFiles) return nullptr;
     sync::ScopedLock guard(p->lock);
-    return vfs::dup(p->files[fd]);
+    return vfs::try_dup(p->files[fd]);
 }
 
-// Puts `f` in the lowest free slot at or above `from`; the fd, or kErrTooManyFiles (f is closed then).
-int64_t install(vfs::File* f, uint32_t from) {
+int64_t install(vfs::File* f, uint32_t from, uint8_t flags,
+                Process::LinuxSocket socket, FdRef* capture) {
+    if (!f) return kErrBadFd;
     Process* p = current();
-    {
+    int64_t e = kErrNoSyscall;
+    if (p && (!capture || !capture->file)) {
         sync::ScopedLock guard(p->lock);
+        e = kErrTooManyFiles;
         for (uint32_t i = from; i < kMaxFiles; ++i) {
-            if (!p->files[i]) {
-                p->files[i] = f;
-                p->fd_flags[i] = 0;  // Linux per-fd state starts fresh
-                p->dir_index[i] = 0;
-                p->sockets[i] = {};
-                return i;
-            }
+            if (p->files[i]) continue;
+            if (!slot_can_publish(p)) { e = kErrLimit; break; }
+            vfs::File* held = capture ? vfs::try_dup(f) : nullptr;
+            if (capture && !held) { e = kErrLimit; break; }
+            publish_slot(p, i, f, flags, socket);
+            if (capture) record_ref_locked(p, i, held, *capture);
+            return i;
         }
     }
     vfs::close(f);
+    return e;
+}
+
+int64_t install_pair(vfs::File* first, vfs::File* second, uint8_t flags,
+                     FdRef& first_ref, FdRef& second_ref) {
+    Process* p = current();
+    int64_t e = kErrBadArgument;
+    if (p && first && second && !first_ref.file && !second_ref.file && &first_ref != &second_ref) {
+        sync::ScopedLock guard(p->lock);
+        uint32_t a = kMaxFiles, b = kMaxFiles;
+        for (uint32_t i = 0; i < kMaxFiles; ++i) {
+            if (p->files[i]) continue;
+            if (a == kMaxFiles) a = i;
+            else { b = i; break; }
+        }
+        e = kErrTooManyFiles;
+        if (b != kMaxFiles) {
+            e = kErrLimit;
+            if (slot_can_publish(p, 2)) {
+                vfs::File* ah = vfs::try_dup(first);
+                vfs::File* bh = ah ? vfs::try_dup(second) : nullptr;
+                if (ah && bh) {
+                    publish_slot(p, a, first, flags);
+                    publish_slot(p, b, second, flags);
+                    record_ref_locked(p, a, ah, first_ref);
+                    record_ref_locked(p, b, bh, second_ref);
+                    return 0;
+                }
+                vfs::close(ah); // caller still owns first
+            }
+        }
+    }
+    vfs::close(first);
+    vfs::close(second);
+    return e;
+}
+
+int64_t duplicate(uint64_t from_fd, uint32_t min_fd, uint8_t flags) {
+    Process* p = current();
+    if (!p || from_fd >= kMaxFiles) return kErrBadFd;
+    sync::ScopedLock guard(p->lock);
+    if (!p->files[from_fd]) return kErrBadFd;
+    for (uint32_t i = min_fd; i < kMaxFiles; ++i) {
+        if (p->files[i]) continue;
+        if (!slot_can_publish(p)) return kErrLimit;
+        vfs::File* f = vfs::try_dup(p->files[from_fd]);
+        if (!f) return kErrLimit;
+        publish_slot(p, i, f, flags, p->sockets[from_fd]);
+        return i;
+    }
     return kErrTooManyFiles;
+}
+
+int64_t duplicate_to(uint64_t from_fd, uint64_t target, uint8_t flags) {
+    Process* p = current();
+    if (!p || from_fd >= kMaxFiles || target >= kMaxFiles) return kErrBadFd;
+    vfs::File* old;
+    {
+        sync::ScopedLock guard(p->lock);
+        if (!p->files[from_fd]) return kErrBadFd;
+        if (from_fd == target) return int64_t(target);
+        if (!slot_can_publish(p)) return kErrLimit;
+        vfs::File* f = vfs::try_dup(p->files[from_fd]);
+        if (!f) return kErrLimit;
+        old = p->files[target];
+        publish_slot(p, uint32_t(target), f, flags, p->sockets[from_fd]);
+    }
+    vfs::close(old);
+    return int64_t(target);
+}
+
+bool fd_snapshot(const FdRef& ref, uint8_t* flags, uint32_t* dir, Process::LinuxSocket* socket) {
+    Process* p = current();
+    if (!p) return false;
+    sync::ScopedLock guard(p->lock);
+    if (!ref_matches_locked(p, ref)) return false;
+    if (flags) *flags = p->fd_flags[ref.fd];
+    if (dir) *dir = p->dir_index[ref.fd];
+    if (socket) *socket = p->sockets[ref.fd];
+    return true;
+}
+
+bool fd_update_flags(const FdRef& ref, uint8_t mask, uint8_t value) {
+    Process* p = current();
+    if (!p) return false;
+    sync::ScopedLock guard(p->lock);
+    if (!ref_matches_locked(p, ref)) return false;
+    p->fd_flags[ref.fd] = uint8_t((p->fd_flags[ref.fd] & ~mask) | (value & mask));
+    return true;
+}
+
+bool fd_advance_dir(const FdRef& ref, uint32_t expected) {
+    Process* p = current();
+    if (!p || expected == UINT32_MAX) return false;
+    sync::ScopedLock guard(p->lock);
+    if (!ref_matches_locked(p, ref) || p->dir_index[ref.fd] != expected) return false;
+    ++p->dir_index[ref.fd];
+    return true;
+}
+
+bool fd_update_socket(const FdRef& ref, const Process::LinuxSocket& socket) {
+    Process* p = current();
+    if (!p) return false;
+    sync::ScopedLock guard(p->lock);
+    if (!ref_matches_locked(p, ref)) return false;
+    p->sockets[ref.fd] = socket;
+    return true;
 }
 
 constexpr uint64_t kChunk = 16 * 1024;  // bounce buffer between user memory and the VFS
@@ -1337,12 +1592,11 @@ int64_t sys_open(uint64_t path, uint64_t flags) {
 
 int64_t sys_close(uint64_t fd) {
     Process* p = current();
-    if (fd >= kMaxFiles) return kErrBadFd;
+    if (!p || fd >= kMaxFiles) return kErrBadFd;
     vfs::File* f;
     {
         sync::ScopedLock guard(p->lock);
-        f = p->files[fd];
-        p->files[fd] = nullptr;
+        f = clear_slot(p, uint32_t(fd));
     }
     if (!f) return kErrBadFd;
     vfs::close(f);
@@ -1399,31 +1653,9 @@ int64_t sys_rename(uint64_t from, uint64_t to) {
     return vfs::rename(a, b);
 }
 
-int64_t sys_dup(uint64_t fd) {
-    vfs::File* f = take(fd);
-    return f ? install(f, 0) : kErrBadFd;
-}
+int64_t sys_dup(uint64_t fd) { return duplicate(fd, 0, 0); }
 
-int64_t sys_dup2(uint64_t fd, uint64_t target) {
-    if (target >= kMaxFiles) return kErrBadFd;
-    vfs::File* f = take(fd);
-    if (!f) return kErrBadFd;
-    if (fd == target) {
-        vfs::close(f);
-        return int64_t(target);
-    }
-    Process* p = current();
-    vfs::File* old;
-    {
-        sync::ScopedLock guard(p->lock);
-        old = p->files[target];
-        p->files[target] = f;
-        p->fd_flags[target] = 0;
-        p->dir_index[target] = 0;
-    }
-    vfs::close(old);
-    return int64_t(target);
-}
+int64_t sys_dup2(uint64_t fd, uint64_t target) { return duplicate_to(fd, target, 0); }
 
 int64_t sys_getcwd(uint64_t buffer, uint64_t capacity) {
     char path[vfs::kMaxPath];
@@ -1441,24 +1673,17 @@ int64_t sys_truncate(uint64_t fd, uint64_t size) {
     return r;
 }
 
-int64_t sys_pipe(uint64_t out) {
+int64_t sys_pipe(uint64_t out, uint8_t flags) {
     if (!check_write(reinterpret_cast<void*>(out), 8)) return kErrBadAddress;
     vfs::File *r, *w;
     if (int64_t e = vfs::pipe(r, w)) return e;
-    int64_t rfd = install(r, 0);
-    if (rfd < 0) {
-        vfs::close(w);
-        return rfd;
-    }
-    int64_t wfd = install(w, 0);
-    if (wfd < 0) {
-        sys_close(uint64_t(rfd));
-        return wfd;
-    }
-    int32_t fds[2] = {int32_t(rfd), int32_t(wfd)};
+    FdRef read_ref, write_ref;
+    int64_t e = install_pair(r, w, flags, read_ref, write_ref);
+    if (e < 0) return e;
+    int32_t fds[2] = {int32_t(read_ref.fd), int32_t(write_ref.fd)};
     if (!copy_to_user(reinterpret_cast<void*>(out), fds, sizeof(fds))) {
-        sys_close(uint64_t(rfd));
-        sys_close(uint64_t(wfd));
+        fd_close_exact(read_ref);
+        fd_close_exact(write_ref);
         return kErrBadAddress;
     }
     return 0;
@@ -1739,13 +1964,15 @@ int64_t sys_ipc_recv(uint64_t fd, uint64_t out, uint64_t capacity, uint64_t fd_o
     int64_t r = ipc::recv(f, buffer, capacity, attached);
     vfs::close(f);
     int32_t new_fd = -1;
+    FdRef received;
     if (attached) {
-        int64_t e = install(attached, 0);  // closes it when the table is full
+        int64_t e = install(attached, 0, 0, {}, &received);  // closes it when the table is full
         if (e < 0) return e;
         new_fd = int32_t(e);
     }
     if (r > 0 && !copy_to_user(reinterpret_cast<void*>(out), buffer, uint64_t(r))) r = kErrBadAddress;
     if (fd_out && !copy_to_user(reinterpret_cast<void*>(fd_out), &new_fd, sizeof(new_fd))) r = kErrBadAddress;
+    if (received.file && (r < 0 || !fd_out)) fd_close_exact(received);
     return r;
 }
 

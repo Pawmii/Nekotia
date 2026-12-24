@@ -181,6 +181,12 @@ struct Process {
     struct { uint64_t start, size; } holes[32];  // unmapped ranges below alloc_next, reused by alloc
     uint32_t hole_count;
     vfs::File* files[kMaxFiles];  // file descriptors
+    // All three identities are kernel-only. Subject is never reused across
+    // Process lifetimes, image changes only on successful exec, and every
+    // slot publication (including same-file replacement) gets a fresh tag.
+    // The slot metadata and generations are covered by lock.
+    uint64_t fd_subject, fd_image, next_fd_generation;
+    uint64_t fd_generation[kMaxFiles];
     uint64_t sig_handlers[kMaxSignal + 1];  // 0 default, 1 ignore, else the handler's address
     uint64_t sig_entry;                     // the runtime's trampoline (set with the first sigaction)
     volatile uint32_t sig_pending;          // raised, not delivered yet (bit = signal)
@@ -265,6 +271,25 @@ inline int64_t copy_string(const void* user, uint8_t* out, uint64_t capacity) { 
 // and a page fault inside the copy returns false instead of stopping the kernel.
 bool copy_from_user(void* dst, const void* user_src, uint64_t length);
 bool copy_to_user(void* user_dst, const void* src, uint64_t length);
+
+// Retained exact descriptor identity, not a permission or operation lease.
+// Only trusted kernel code may construct/use one. The reference can outlive
+// the process/slot, but matching/closing requires the *current* subject,
+// image, generation and file all to match. No Process pointer is retained.
+struct FdRef {
+    FdRef() = default;
+    FdRef(const FdRef&) = delete;
+    FdRef& operator=(const FdRef&) = delete;
+    ~FdRef();
+    void reset();
+    vfs::File* file = nullptr;
+    uint64_t subject = 0, image = 0, generation = 0;
+    uint32_t fd = 0;
+};
+bool fd_acquire(uint64_t fd, FdRef& out);
+bool fd_matches_current(const FdRef& ref);
+int64_t fd_close_exact(const FdRef& ref);
+int64_t fd_dup_cloexec(const FdRef& source, FdRef& out);
 
 // File descriptors of the calling process, for system calls written in C#.
 int64_t install_file(vfs::File* f);  // the new fd (closes f when the table is full)
