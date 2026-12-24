@@ -968,6 +968,21 @@ UEFI boot остаётся неподтверждённым предыдущим
 Это отдельное наблюдение и честный отказ, не успешный preflight или
 возможность аппаратного прогона RTX.
 
+**Измерение prerequisites BIOS PXE media/IRQ isolation.** В отдельной
+ревизии `3429c61` фактически достигнут подписанный `platform.drv`;
+размеры полученных через единственный ограниченный локальный TFTP
+kernel/initrd **3484936/19281920 байт** совпали с описью. После штатной
+инициализации PIC маскирован полностью (`IMR=0xffff`), релевантные
+биты IRR не активны; оба фактических маршрута GSI 22 и 11 в IOAPIC
+маскированы. Повторные наблюдения сохранили тот же результат, но NIC
+по-прежнему имел `Command=0x22` START и `ISR=0x43`. Маркер
+`PREREQUISITES ONLY: BIOS PXE media and post-init IRQ isolation measured; NIC still active; no DMA authority or owner`,
+QEMU status **1** означает только успешное измерение prerequisites,
+не допуск к устройству, не DMA-domain enablement и не положительный
+режим preflight. Логи `build/nvidia-experiments/pxe-irq-facts-3429c61/`.
+Остановка/запись в NIC не выполнялась; UEFI boot остаётся ранее
+заблокированным. Эксперимент сохранён отдельно, без новой аппаратной вехи.
+
 **Отдельный тест Intel IOMMU.** `make test-nvidia-intel-iommu` использует q35,
 `-device intel-iommu`, PCI testdev и отдельное дерево `build/nvidia-intel-iommu/`,
 без прошивок NVIDIA. В обоих логах BIOS/UEFI требуется `nvtest: verified DMA topology profile 1`.
