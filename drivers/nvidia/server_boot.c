@@ -315,14 +315,21 @@ int neko_nv_server_boot_check(void)
         !same_allocations(&baseline) ||
         __atomic_load_n(&armed_site, __ATOMIC_ACQUIRE))
         return fail_stage("final actual cold/baseline");
-    // Retire the fixture receipt only once actual storage is cold.
+    // Retain the fixture receipt until every actual private prerequisite
+    // and absent upstream owner is verified, not just the local storage.
+    if (!neko_nv_init_fixture_allowed() || !neko_nv_port_base_check() ||
+        !neko_nv_log_sink_check() || !neko_nv_log_vendor_absent() ||
+        !neko_nv_control_events_absent() || !neko_nv_registry_boot_clean() ||
+        !neko_nv_tls_native_idle() || !neko_nv_thread_native_idle() ||
+        SYS_GET_INSTANCE())
+        return fail_stage("final actual private parent/absence");
     fixture_server.bUnlockedParamCopy = NV_FALSE;
     __atomic_store_n(&fixture_thread, 0, __ATOMIC_RELEASE);
     fixture_unverified = NV_FALSE;
-    if (!ok || !neko_nv_init_fixture_allowed() || !neko_nv_early_assertions_clear() ||
-        !neko_nv_registry_boot_clean() || !neko_nv_tls_native_idle() ||
-        !neko_nv_thread_native_idle() || SYS_GET_INSTANCE())
-        return fail_stage("cycle result or final private prerequisites");
+    // A diagnostic/assertion failure with proven clean ownership remains
+    // an ordinary failed fixture, not a reason to retire unknown owners.
+    if (!ok || !neko_nv_early_assertions_clear())
+        return fail_stage("cycle result or early assertion");
     neko_nv_log("[nvidia] actual pinned private empty resource-server storage, eight allocation refusal rollbacks and cold restart passed; no global server, clients or catalogue\n");
     return 1;
 }

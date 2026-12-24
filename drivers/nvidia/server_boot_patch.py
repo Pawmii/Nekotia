@@ -45,6 +45,7 @@ def server_derivative(source):
 
     replace('#include "resserv/rs_server.h"\n',
             '#include "resserv/rs_server.h"\n#include "server_boot.h"\n#include "port.h"\n'
+            '#include "platform_os.h"\n'
             '\n#if RS_STANDALONE || LOCK_VAL_ENABLED\n'
             '#error "native empty server storage derivative is scoped to the pinned RM profile"\n'
             '#endif\n',
@@ -390,15 +391,43 @@ fail:
         return NV_ERR_INVALID_OBJECT;
 
     for (i = 0; i < RS_CLIENT_HANDLE_BUCKET_COUNT; i++)""",
-            """    if (!_nativeServerStorageOwned(pServer))
+            """    if (pServer == NULL)
         return NV_ERR_INVALID_OBJECT;
+    if (!pServer->bConstructed)
+    {
+        if (!neko_nv_server_storage_cold(pServer))
+        {
+            NV_ASSERT_FAILED("unconstructed resource server still owns storage");
+            neko_nv_bugcheck(NV_ERR_INVALID_STATE);
+        }
+        return NV_ERR_INVALID_OBJECT;
+    }
+    // The pinned full rmapiShutdown caller does not consume this return
+    // status. An objectively inconsistent constructed owner cannot safely
+    // return a new recoverable error and let its supporting owners retire.
+    if (!_nativeServerStorageOwned(pServer))
+    {
+        NV_ASSERT_FAILED("constructed resource server storage inconsistent");
+        neko_nv_bugcheck(NV_ERR_INVALID_STATE);
+    }
     if (!_nativeServerLockOwnersRetired(pServer))
-        return NV_ERR_INVALID_LOCK_STATE;
+    {
+        NV_ASSERT_FAILED("resource server lock owners still active at destruction");
+        neko_nv_bugcheck(NV_ERR_INVALID_LOCK_STATE);
+    }
     if (neko_nv_server_storage_empty(pServer))
-        return _nativeServerDestructEmpty(pServer);
+    {
+        NV_STATUS status = _nativeServerDestructEmpty(pServer);
+        if (status != NV_OK)
+        {
+            NV_ASSERT_FAILED("resource server empty retirement invariant failed");
+            neko_nv_bugcheck(status);
+        }
+        return status;
+    }
 
     for (i = 0; i < RS_CLIENT_HANDLE_BUCKET_COUNT; i++)""",
-            "actual empty server uses identical checked retirement, preserve full client teardown path")
+            "actual empty uses shared retirement, full inconsistent owner fails fatally before caller can retire parents")
     old_tail = """    listDestroy(&pServer->disabledClientList);
     portSyncSpinlockDestroy(pServer->pDisabledClientListLock);
 
@@ -428,9 +457,13 @@ fail:
     return NV_OK;"""
     replace(old_tail,
             """    // The original client loop has retired its bucket lists. A
-    // lingering all-client/global-lock owner still cannot be destroyed.
+    // lingering owner cannot safely be destroyed, and rmapiShutdown ignores
+    // errors: never resume a partially retired constructed owner.
     if (!_nativeServerLockOwnersRetired(pServer))
-        return NV_ERR_INVALID_LOCK_STATE;
+    {
+        NV_ASSERT_FAILED("resource server lock owners remain after client teardown");
+        neko_nv_bugcheck(NV_ERR_INVALID_LOCK_STATE);
+    }
     _nativeServerReleaseStorage(pServer, NV_TRUE, NV_TRUE);
     return NV_OK;""",
             "factor original shared native storage tail without modifying client free loop")
