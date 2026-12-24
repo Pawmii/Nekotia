@@ -354,7 +354,7 @@ void* neko_nv_alloc(uint64_t size) {
     return heap::alloc(size);
 }
 void neko_nv_free(void* memory) { heap::free(memory); }
-uint64_t neko_nv_time_ns() { return time::uptime_ms() * 1000000ull; }
+// neko_nv_time_ns is the single shared monotonic source in platform_os.cpp.
 uint64_t neko_nv_thread() { return sched::current_id(); }
 
 uint32_t neko_nv_cpu_count() { return smp::cpu_count(); }
