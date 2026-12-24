@@ -414,7 +414,7 @@ static int fd_lifecycle_checks(int control) {
         if (execv("/etc/motd",bad)!=-1 || errno!=ENOEXEC ||
             ioctl(control,0xd048,2UL)!=1 || !normal_null_fd(normal,0) || !normal_null_fd(clo,FD_CLOEXEC))
             _exit(124);
-        char c_text[8],n_text[8],x_text[8];
+        char c_text[16],n_text[16],x_text[16]; // full signed int strings, including NUL
         snprintf(c_text,sizeof(c_text),"%d",control);
         snprintf(n_text,sizeof(n_text),"%d",normal);
         snprintf(x_text,sizeof(x_text),"%d",clo);
@@ -620,6 +620,8 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, 0xd036, 0UL) == 1); // truthful measured CC facts, not an attestation or confidential GPU grant
     CHECK(ioctl(fd, 0xd035, 0UL) == 1); // real native RM platform/time/barrier and checked debug registry callbacks
     CHECK(ioctl(fd, 0xd02e, 0UL) == 1);  // public fixed-vector interoperability only
+    CHECK(ioctl(fd, 0xd04a, 0UL) == 1);  // fixed public DER metadata/segmentation, never certificate trust
+    CHECK(ioctl(fd, 0xd04a, 1UL) == -1 && errno == EINVAL);
     int fw_mask = ioctl(fd, 0xd021, 0UL);
     CHECK(fw_mask == expected_fw);
     CHECK(ioctl(fd, 0xd024, 0UL) == 1);
