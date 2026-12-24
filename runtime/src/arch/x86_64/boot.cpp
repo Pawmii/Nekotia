@@ -311,6 +311,23 @@ uint64_t g_kernel_stack_top = 0;
 
 neko::sysinfo::FirmwareBoot neko::sysinfo::firmware_boot() { return g_firmware_boot; }
 
+bool neko::sysinfo::integration_test_requested() {
+    // Match BootArguments.Parse precisely: tokens separated by space or tab.
+    const char* cursor = g_cmdline;
+    const auto separator = [](char c) { return c == ' ' || c == '\t'; };
+    while (*cursor) {
+        if (separator(*cursor)) {
+            ++cursor;
+            continue;
+        }
+        const char* start = cursor;
+        while (*cursor && !separator(*cursor)) ++cursor;
+        if (cursor - start == 4 && start[0] == 't' && start[1] == 'e' &&
+            start[2] == 's' && start[3] == 't') return true;
+    }
+    return false;
+}
+
 extern "C" NEKO_NORETURN void kmain() {
     neko::serial::init();
     if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) neko::panic("bootloader does not support Limine base revision 3");
