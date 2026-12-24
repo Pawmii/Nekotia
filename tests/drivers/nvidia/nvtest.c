@@ -628,6 +628,8 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, 0xd02e, 0UL) == 1);  // public fixed-vector interoperability only
     CHECK(ioctl(fd, 0xd04a, 0UL) == 1);  // fixed public DER metadata/segmentation, never certificate trust
     CHECK(ioctl(fd, 0xd04a, 1UL) == -1 && errno == EINVAL);
+    CHECK(ioctl(fd, 0xd04c, 0UL) == 1); // fixed public P384/RSA vectors: signature math only, not certificate trust
+    CHECK(ioctl(fd, 0xd04c, 1UL) == -1 && errno == EINVAL);
     int fw_mask = ioctl(fd, 0xd021, 0UL);
     CHECK(fw_mask == expected_fw);
     CHECK(ioctl(fd, 0xd024, 0UL) == 1);
