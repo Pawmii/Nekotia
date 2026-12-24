@@ -75,7 +75,10 @@ public static class Program
         Row(ref c, y + 48, "Memory", "/proc/meminfo", "MemTotal:");
         Row(ref c, y + 72, "Display", "/proc/display", "fb0 ");
         Label.Draw(ref c, 24, y + 96, "Desktop", Theme.TextMuted);
-        Label.Draw(ref c, 130, y + 96, "nekowm · CPU compositor", Theme.Text);
+        Label desktop = default;
+        App.WriteServerName(ref desktop);
+        desktop.Write(" · CPU compositor");
+        desktop.DrawClipped(ref c, 130, y + 96, Theme.Text, w - 150);
 
         Theme.Button(ref c, OkButton(), "OK", _hover ? 1 : 3);
         App.Present(ref _win);

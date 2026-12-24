@@ -4,6 +4,7 @@
 //   Backspace / ←      the parent folder  wheel                  scroll
 //   Delete (twice)     remove             Ctrl+N                 new folder
 //   Ctrl+C             the path → clipboard   Ctrl+V             copy the file whose path is on the clipboard here
+//   drag               a file to another window: its path; dropped here (on a folder: into it) a file is copied
 //   F5 refresh, F2 rename, Ctrl+L edit location, Alt+Left/Right history
 using Nekotia;
 using Nekotia.Gui;
@@ -32,7 +33,8 @@ public static unsafe class Program
     static bool _replace;
 
     static Window* _win;
-    static Font* _font;
+    static SmoothFont* _font;
+    static Font* _mono;          // the preview (text files are made of columns) and the arrows
     static byte* _path;          // current folder, absolute
     static Item* _items;
     static int _count, _selected = -1, _scroll;
@@ -43,6 +45,9 @@ public static unsafe class Program
     static ulong _lastClick;
     static int _lastClickRow = -1;
     static int _hoverButton = -1;
+    static int _pressRow = -1, _pressX, _pressY;   // may become a drag
+    static bool _dropHere;       // something is dragged over the list…
+    static int _dropRow = -1;    // …over this folder
 
     public static int Main(string[] args)
     {
@@ -50,7 +55,8 @@ public static unsafe class Program
             Console.WriteLine("files: no desktop is running (start one with `nekowm`)");
             return 1;
         }
-        _font = App.SystemFont;
+        _font = App.UiFont;
+        _mono = App.SystemFont;
         _path = (byte*)Memory.AllocZeroed(File.MaxPath);
         _items = Memory.NewArray<Item>(MaxItems);
         _preview = (byte*)Memory.AllocZeroed(8192);
@@ -75,6 +81,12 @@ public static unsafe class Program
                 OnKey(m.Code, m.Codepoint, m.Mods);
             } else if (m.Type == Protocol.Pointer) {
                 OnPointer(&m);
+            } else if (m.Type == Protocol.DragOver) {
+                AimDrop(true, m.X, m.Y);
+            } else if (m.Type == Protocol.DragLeave) {
+                AimDrop(false, 0, 0);
+            } else if (m.Type == Protocol.Drop) {
+                OnDrop(m.X, m.Y);
             }
         }
         App.Destroy(ref *_win);
@@ -402,32 +414,93 @@ public static unsafe class Program
     {
         _confirmDelete = false;
         byte* from = stackalloc byte[File.MaxPath];
-        byte* to = stackalloc byte[File.MaxPath];
         long n = App.GetClipboard(from, File.MaxPath);
         while (n > 0 && (from[n - 1] == '\n' || from[n - 1] == ' '))
             from[--n] = 0;
-        FileStat st = default;
-        if (n <= 0 || File.Stat(from, out st) < 0 || st.Type != 1) {
+        if (n <= 0 || !File.Exists(from)) {
             Say("the clipboard holds no file path");
             Draw();
             return;
         }
-        Path.Join(_path, Path.BaseName(from), to, File.MaxPath);
-        if (!Str.Equals(Path.BaseName(from), Path.BaseName(to)) || File.Exists(to)) {
-            Say("Cannot paste: name too long or already in use");
-            Draw();
-            return;
-        }
-        long r = Tool.CopyFile(from, to);
-        Load();
-        Text t = new Text(_status, 160);
-        if (r < 0) {
-            t.Write("cannot copy: ");
-            t.Write(Process.ErrorText(r));
+        CopyInto(from, _path);
+    }
+
+    /// Copies a file into a folder; never over something that is there.
+    static void CopyInto(byte* from, byte* folder)
+    {
+        byte* to = stackalloc byte[File.MaxPath];
+        Path.Join(folder, Path.BaseName(from), to, File.MaxPath);
+        _confirmDelete = false;
+        if (!File.Exists(from)) {
+            Say("that is not a file");
+        } else if (File.IsDirectory(from)) {
+            Say("folders cannot be copied yet");
+        } else if (Str.Equals(from, to)) {
+            Say("that file is already here");
+        } else if (!Str.Equals(Path.BaseName(from), Path.BaseName(to))) {
+            Say("Path too long");
+        } else if (File.Exists(to)) {
+            Text t = new Text(_status, 160);
+            t.Write("there already is a ");
+            t.Write(to);
         } else {
-            t.Write($"copied {st.Size:size}");
+            long r = Tool.CopyFile(from, to);
+            Load();
+            Text t = new Text(_status, 160);
+            if (r < 0) {
+                t.Write("cannot copy: ");
+                t.Write(Process.ErrorText(r));
+            } else {
+                t.Write("copied to ");
+                t.Write(to);
+            }
         }
         Draw();
+    }
+
+    // ---------------------------------------------------------------- dragging
+
+    /// The row at a place in the window, or -1.
+    static int RowAt(int x, int y)
+    {
+        int start = Toolbar + Header;
+        if (x < Sidebar || x >= Split || y < start || y >= start + ListRows() * Row)
+            return -1;
+        int row = _scroll + (y - start) / Row;
+        return row < _count ? row : -1;
+    }
+
+    static void AimDrop(bool here, int x, int y)
+    {
+        int row = here ? RowAt(x, y) : -1;
+        if (row >= 0 && _items[row].Type != 2)
+            row = -1;
+        if (here == _dropHere && row == _dropRow)
+            return;
+        _dropHere = here;
+        _dropRow = row;
+        Draw();
+    }
+
+    static void OnDrop(int x, int y)
+    {
+        AimDrop(true, x, y);
+        int row = _dropRow;
+        _dropHere = false;
+        _dropRow = -1;
+        byte* folder = stackalloc byte[File.MaxPath];
+        if (row >= 0)
+            ItemPath(row, folder);
+        CopyInto(App.DropText, row >= 0 ? folder : _path);
+    }
+
+    static void StartDrag()
+    {
+        byte* p = stackalloc byte[File.MaxPath];
+        ItemPath(_pressRow, p);
+        App.StartDrag(ref *_win, _items[_pressRow].Name, p);
+        _pressRow = -1;
+        _lastClickRow = -1;
     }
 
     // ---------------------------------------------------------------- input
@@ -519,6 +592,16 @@ public static unsafe class Program
             _hoverButton = hover;
             Draw();
         }
+        if (m->Code == Protocol.PointerMove && _pressRow >= 0) {
+            int dx = x - _pressX, dy = y - _pressY;
+            if ((m->Value & 1) == 0)
+                _pressRow = -1;
+            else if (dx * dx + dy * dy > 36)
+                StartDrag();
+            return;
+        }
+        if (m->Code == Protocol.PointerButton && m->Codepoint == 0)
+            _pressRow = -1;
         if (m->Code != Protocol.PointerButton || m->Value == 0 || m->Codepoint != 0)
             return;
         if (_edit != 0) {
@@ -543,11 +626,8 @@ public static unsafe class Program
             else Delete();
             return;
         }
-        int start = Toolbar + Header;
-        if (x >= Sidebar && x < Split && y >= start && y < start + ListRows() * Row) {
-            int row = _scroll + (y - start) / Row;
-            if (row >= _count)
-                return;
+        int row = RowAt(x, y);
+        if (row >= 0) {
             ulong now = Time.UptimeMs();
             if (row == _lastClickRow && now - _lastClick < 400) {
                 _lastClickRow = -1;
@@ -557,6 +637,9 @@ public static unsafe class Program
             _lastClick = now;
             _lastClickRow = row;
             Select(row);
+            _pressRow = row;
+            _pressX = x;
+            _pressY = y;
         }
     }
 
@@ -590,14 +673,14 @@ public static unsafe class Program
             bool enabled = i == 0 ? _current > 0 : i == 1 ? _current < _last : _path[1] != 0;
             if (_hoverButton == i && enabled)
                 c->FillRoundRect(button, 6, Theme.SurfaceHover);
-            _font->DrawCentered(c, button, i == 0 ? "←" : i == 1 ? "→" : "↑", enabled ? Theme.Text : Theme.TextMuted);
+            _mono->DrawCentered(c, button, i == 0 ? "←" : i == 1 ? "→" : "↑", enabled ? Theme.Text : Theme.TextMuted);
         }
         Theme.Button(c, _font, FolderButton(), _edit == 0 ? "+ New folder" : _edit == Location ? "Go" : _edit == Create ? "Create" : "Rename",
             _edit != 0 ? 3 : _hoverButton == 3 ? 1 : 0);
         Rect field = Address();
         Theme.Field(c, field, _edit != 0 || _hoverButton == 4);
         if (_edit == 0)
-            _font->DrawClipped(c, field.X + 10, field.Y + 8, _path, Theme.Text, field.W - 20);
+            _font->Draw(c, field.X + 10, field.Y + 16, _path, Theme.Text, 255, field.W - 20);
         else {
             byte* visible = _input;
             while (_font->Measure(visible) > field.W - 24)
@@ -605,24 +688,24 @@ public static unsafe class Program
             int width = _font->Measure(visible);
             if (_replace)
                 c->FillRect(new Rect(field.X + 10, field.Y + 6, width, 20), 0x594578);
-            _font->Draw(c, field.X + 10, field.Y + 8, visible, Theme.Text);
+            _font->Draw(c, field.X + 10, field.Y + 16, visible, Theme.Text);
             c->VLine(field.X + 11 + width, field.Y + 7, 18, Theme.Accent);
         }
         if (left > 0) {
             c->FillRect(new Rect(0, Toolbar, left, bottom - Toolbar), 0x191625);
-            _font->Draw(c, 16, Toolbar + 9, "PLACES", Theme.TextMuted);
+            _font->Draw(c, 16, Toolbar + 17, "PLACES", Theme.TextMuted);
             for (int i = 0; i < 6; i++) {
                 Rect r = Place(i);
                 bool current = Str.Equals(_path, PlacePath(i));
                 if (current || _hoverButton == 5 + i)
                     c->FillRoundRect(r, 6, current ? 0x413354u : Theme.SurfaceHover);
                 Icon(c, r.X + 9, r.Y + 7, i == 2 ? (byte)3 : (byte)2);
-                _font->Draw(c, r.X + 35, r.Y + 8, PlaceName(i), current ? Theme.Accent : Theme.Text);
+                _font->Draw(c, r.X + 35, r.Y + 16, PlaceName(i), current ? Theme.Accent : Theme.Text);
             }
             c->VLine(left - 1, Toolbar, bottom - Toolbar, Theme.Border);
         }
-        _font->Draw(c, left + 14, Toolbar + 9, "NAME", Theme.TextMuted);
-        _font->Draw(c, split - 49, Toolbar + 9, "SIZE", Theme.TextMuted);
+        _font->Draw(c, left + 14, Toolbar + 17, "NAME", Theme.TextMuted);
+        _font->Draw(c, split - 49, Toolbar + 17, "SIZE", Theme.TextMuted);
         c->HLine(left, Toolbar + Header - 1, split - left, Theme.Border);
         int rows = ListRows();
         byte* size = stackalloc byte[24];
@@ -632,16 +715,18 @@ public static unsafe class Program
             Rect line = new Rect(left + 5, Toolbar + Header + r * Row, split - left - 10, Row);
             if (i == _selected)
                 c->FillRoundRect(line, 5, 0x43345F);
+            if (i == _dropRow)
+                c->DrawRoundRect(line, 5, Theme.Accent);
             Icon(c, line.X + 8, line.Y + 6, it->Type);
-            _font->DrawClipped(c, line.X + 34, line.Y + 6, it->Name, Theme.Text, line.W - (it->Type == 1 ? 118 : 44));
+            _font->Draw(c, line.X + 34, line.Y + 14, it->Name, Theme.Text, 255, line.W - (it->Type == 1 ? 118 : 44));
             if (it->Type == 1) {
                 Text t = new Text(size, 24);
                 t.Write($"{it->Size:size}");
-                _font->Draw(c, line.Right - _font->Measure(size) - 10, line.Y + 6, size, Theme.TextMuted);
+                _font->Draw(c, line.Right - _font->Measure(size) - 10, line.Y + 14, size, Theme.TextMuted);
             }
         }
         if (_count == 0)
-            _font->Draw(c, left + 16, Toolbar + Header + 14, "Empty folder", Theme.TextMuted);
+            _font->Draw(c, left + 16, Toolbar + Header + 22, "Empty folder", Theme.TextMuted);
         if (_count > rows) {
             int track = bottom - Toolbar - Header;
             int thumb = track * rows / _count;
@@ -649,14 +734,16 @@ public static unsafe class Program
             c->FillRoundRect(new Rect(split - 6, Toolbar + Header + (track - thumb) * _scroll / (_count - rows), 4, thumb), 2, Theme.TextMuted);
         }
         c->VLine(split, Toolbar, bottom - Toolbar, Theme.Border);
+        if (_dropHere && _dropRow < 0)
+            c->DrawRoundRect(new Rect(left + 2, Toolbar + Header + 2, split - left - 4, bottom - Toolbar - Header - 4), 6, Theme.Accent);
 
         int px = split + 16, py = Toolbar + 9, pw = w - px - 14;
-        _font->Draw(c, px, py, "PREVIEW", Theme.TextMuted);
+        _font->Draw(c, px, py + 8, "PREVIEW", Theme.TextMuted);
         py += 36;
         if (_selected >= 0) {
             Item* it = &_items[_selected];
             Icon(c, px, py, it->Type);
-            _font->DrawClipped(c, px + 24, py, it->Name, Theme.Accent, pw - 24);
+            _font->Draw(c, px + 24, py + 8, it->Name, Theme.Accent, 255, pw - 24);
             py += 26;
             byte* info = stackalloc byte[80];
             Text t = new Text(info, 80);
@@ -670,7 +757,7 @@ public static unsafe class Program
                 t.Write($"Binary file · {it->Size:size}");
             else
                 t.Write($"Text file · {it->Size:size}");
-            _font->DrawClipped(c, px, py, info, Theme.TextMuted, pw);
+            _font->Draw(c, px, py + 8, info, Theme.TextMuted, 255, pw);
             py += 28;
             if (_previewSize > 0)
                 DrawText(c, new Rect(px, py, pw, bottom - py - 12));
@@ -684,9 +771,9 @@ public static unsafe class Program
             _font->DrawCentered(c, new Rect(px, cy + 31, pw, 22), "Ctrl+L to enter a path", Theme.TextMuted);
         }
         c->FillRect(new Rect(0, bottom, w, Status), 0x15131E);
-        _font->DrawClipped(c, 12, bottom + 7, _status, _confirmDelete ? Theme.Warn : Theme.TextMuted, w - 334);
+        _font->Draw(c, 12, bottom + 15, _status, _confirmDelete ? Theme.Warn : Theme.TextMuted, 255, w - 334);
         if (_edit != 0) {
-            _font->Draw(c, w - 230, bottom + 7, "Enter to apply · Esc to exit", Theme.TextMuted);
+            _font->Draw(c, w - 230, bottom + 15, "Enter to apply · Esc to exit", Theme.TextMuted);
         } else {
             for (int i = 0; i < 4; i++) {
                 Rect button = ActionButton(i);
@@ -704,7 +791,7 @@ public static unsafe class Program
     static void DrawText(Canvas* c, Rect box)
     {
         c->FillRoundRect(box, 6, 0x15131E);
-        int cols = (box.W - 16) / _font->Width, lines = (box.H - 12) / _font->Height;
+        int cols = (box.W - 16) / _mono->Width, lines = (box.H - 12) / _mono->Height;
         int x = 0, y = 0;
         byte* s = _preview;
         uint cp;
@@ -730,7 +817,7 @@ public static unsafe class Program
                 if (y >= lines)
                     break;
             }
-            _font->DrawChar(c, box.X + 8 + x * _font->Width, box.Y + 6 + y * _font->Height, cp, Theme.Text);
+            _mono->DrawChar(c, box.X + 8 + x * _mono->Width, box.Y + 6 + y * _mono->Height, cp, Theme.Text);
             x++;
         }
     }

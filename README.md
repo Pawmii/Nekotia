@@ -182,7 +182,8 @@ static long TcpConnect(ulong ip, ulong port)
 | Команда | Что делает |
 |---|---|
 | `make run` / `make run-uefi` | собрать и запустить в QEMU (BIOS / UEFI) с диском, сетью, USB-клавиатурой и планшетом |
-| `make run-desktop` | то же, но сразу в рабочий стол `nekowm` |
+| `make run-desktop` | то же, но сразу в рабочий стол `nekowm` (`DESKTOP=имя` — в другой) |
+| `make run-desktop FULLSCREEN=1` | на весь экран; в окне macOS картинка тянется вместе с окном, Cmd+F переключает |
 | `make run AUDIO=pipewire` | звук (HDA и PC-спикер) через другой бэкенд QEMU (по умолчанию `pa`; `AUDIO=none` — без звука) |
 | `make test` | самотесты в QEMU на BIOS и UEFI + проверка FAT32-образа (то же делает CI) |
 | `make test-nekoc` | тесты транслятора |
@@ -202,7 +203,7 @@ static long TcpConnect(ulong ip, ulong port)
 |---|---|
 | `kernel/` | ядро на C#: shell, сетевой стек (`Net/`), `/proc`, системные вызовы, самотесты |
 | `drivers/` | интерфейс модулей, правила сборки, PCI, клавиатура и мышь PS/2, RTC, подключение съёмных носителей |
-| `user/` | программы для ring 3: `sh`, `ls`, `cat`, `grep`, `wc`, `httpd`, `fetch`, `nc`, `primes`…; рабочий стол `nekowm` и его приложения `term`, `files`, `sysmon`, `clock`, `paint`, `about` |
+| `user/` | программы для ring 3: `sh`, `ls`, `cat`, `grep`, `wc`, `httpd`, `fetch`, `nc`, `primes`…; рабочий стол `nekowm` и его приложения `term`, `files`, `sysmon`, `clock`, `paint`, `about`; `notify` — уведомление из shell |
 | `sdk/` | C# API: `Nekotia.Sdk` для ядра, `Nekotia.User` для программ, `Nekotia.Gui` — рендер, шрифты, оконный протокол |
 | `runtime/` | C++: загрузка, память, планировщик, процессы, драйверы, VFS, FAT32, рантайм программ |
 | `tools/nekoc/` | транслятор C# → C++ |
@@ -236,5 +237,5 @@ Nekotia распространяется под [Nekotia Noncommercial License](
 - ❌ нельзя выдавать весь проект за свой: сохраняйте указание автора и отмечайте, что версия изменена.
 
 Это некоммерческая лицензия с открытым исходным кодом (source-available): по определению OSI «open source» не
-должен ограничивать коммерческое использование. Шрифт Terminus (SIL OFL 1.1), заголовок `limine.h` (0BSD) и
+должен ограничивать коммерческое использование. Шрифты Terminus и Rubik (SIL OFL 1.1), заголовок `limine.h` (0BSD) и
 загрузчик Limine (BSD-2-Clause) остаются под своими лицензиями.

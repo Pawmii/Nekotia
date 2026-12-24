@@ -4,8 +4,9 @@
 #   make run-host   run the kernel as a Linux process (no QEMU needed)
 #   make iso        bootable hybrid BIOS/UEFI ISO (needs limine + xorriso)
 #   make run        boot the ISO in QEMU (BIOS), serial on this terminal
-#   make run-desktop  the same, straight into the nekowm desktop
+#   make run-desktop  the same, straight into the desktop (DESKTOP=NAME chooses one, see below)
 #   make run-uefi   same with OVMF firmware
+#                   FULLSCREEN=1 with any of the three: over the whole screen
 #   make debug      QEMU paused with a gdb stub on :1234
 #   make test       boot in QEMU (BIOS + UEFI), run the self tests, fail on any failure
 #   make user       user programs (user/NAME → build/user/bin/NAME → /bin/NAME in the initrd)
@@ -46,6 +47,13 @@ endif
 AUDIO_FLAGS = -audiodev $(AUDIO),id=snd0 -machine pcspk-audiodev=snd0 -device ich9-intel-hda -device hda-output,audiodev=snd0
 QEMU_BASE  ?= -M q35 $(ACCEL) $(if $(VGA),-vga $(VGA)) -cpu qemu64,+smep,+smap -m 512M -smp 4 -serial stdio -no-reboot -no-shutdown -rtc base=localtime
 QEMU_FLAGS ?= $(QEMU_BASE) $(AUDIO_FLAGS)
+# The macOS window: the picture grows with it (QEMU leaves that off), smoothly; Cmd+F or FULLSCREEN=1 fills the screen.
+# Other systems keep QEMU's default display; DISPLAY_FLAGS="-display gtk,zoom-to-fit=on" and the like choose one.
+FULLSCREEN ?=
+ifeq ($(shell uname -s),Darwin)
+DISPLAY_FLAGS ?= -display cocoa,zoom-to-fit=on,zoom-interpolation=on
+endif
+RUN_FLAGS   = $(QEMU_FLAGS) $(DISPLAY_FLAGS) $(if $(FULLSCREEN),-full-screen)
 # make debug builds an -O0 kernel in build/debug for faithful C# line stepping in gdb
 HEAP_SIZE  ?= 4194304  # initial kernel heap; it grows on demand
 
@@ -153,7 +161,8 @@ $(BUILD)/kernel/gen.o: $(GEN_CPP)
 #
 # Every directory user/NAME with a nekotia.json ("target": "user") is a program: nekoc turns its C# into
 # build/user/NAME/gen/*.cpp, which is linked with the user runtime (runtime/user/) into a static ELF at
-# 0x400000. They go into /bin of the initrd (below).
+# 0x400000. They go into /bin of the initrd (below), and the files under user/NAME/root/ into its root. So a program
+# with its own repository only has to be cloned into user/NAME.
 
 USER_PROGRAMS := $(sort $(patsubst user/%/nekotia.json,%,$(wildcard user/*/nekotia.json)))
 USER_SDK      := $(shell find sdk/Nekotia.User sdk/Nekotia.Gui -name '*.cs') $(wildcard sdk/Nekotia.Sdk/*.cs)
@@ -242,6 +251,8 @@ $(BUILD)/linux/%: tests/linux/%.c $(wildcard $(NEKO_CC))
 # the programs in /bin plus the files under initrd/ (etc/motd, home/…). Deterministic: sorted, mtime 0.
 
 INITRD_FILES := $(shell find initrd -type f 2>/dev/null)
+USER_ROOTS   := $(wildcard $(patsubst %,user/%/root,$(USER_PROGRAMS)))
+USER_ROOT_FILES := $(if $(USER_ROOTS),$(shell find $(USER_ROOTS) -type f))
 
 # Optional, private image only. The default/NVIDIA initrds do not acquire Linux NVIDIA libraries.
 .PHONY: nvidia-userspace
@@ -365,10 +376,11 @@ endif
 
 initrd: $(BUILD)/initrd.tar
 
-$(BUILD)/initrd.tar: $(DRIVER_FILES) $(DRIVER_LICENSES) $(NV_FIRMWARE) $(USER_BINS) $(LINUX_BINS) $(LINUX_LIBS) $(PORT_BINS) $(PORT_CERTS) $(INITRD_FILES) $(FONT)
+$(BUILD)/initrd.tar: $(DRIVER_FILES) $(DRIVER_LICENSES) $(NV_FIRMWARE) $(USER_BINS) $(LINUX_BINS) $(LINUX_LIBS) $(PORT_BINS) $(PORT_CERTS) $(INITRD_FILES) $(USER_ROOT_FILES) $(FONT)
 	rm -rf $(BUILD)/initrd_root
 	mkdir -p $(BUILD)/initrd_root/bin
 	$(if $(INITRD_FILES),cp -r initrd/. $(BUILD)/initrd_root/)
+	$(foreach r,$(USER_ROOTS),cp -r $(r)/. $(BUILD)/initrd_root/;)
 	mkdir -p $(BUILD)/initrd_root/lib/drivers
 	cp $(DRIVER_FILES) $(BUILD)/initrd_root/lib/drivers/
 	$(if $(NV_FIRMWARE),mkdir -p $(BUILD)/initrd_root/lib/firmware/nvidia/$(NV_VERSION) && cp $(NV_FIRMWARE) $(BUILD)/initrd_root/lib/firmware/nvidia/$(NV_VERSION)/)
@@ -502,19 +514,21 @@ test: $(BUILD)/nekotia-test.iso
 	@echo "test: all passed (BIOS$(if $(OVMF), + UEFI), FAT32 image checked)"
 
 run: $(BUILD)/nekotia.iso $(DISK)
-	$(QEMU) $(QEMU_FLAGS) $(DISK_FLAGS) -cdrom $<
+	$(QEMU) $(RUN_FLAGS) $(DISK_FLAGS) -cdrom $<
 
-# Boots straight into the desktop (init=nekowm); leaving it ("Exit desktop") drops to the kernel shell.
-$(BUILD)/nekotia-desktop.iso: $(BUILD)/nekotia.elf $(BUILD)/limine.conf $(BUILD)/initrd.tar
-	sed 's/^\( *cmdline:\).*/\1 loglevel=info init=nekowm/' $(BUILD)/limine.conf > $(BUILD)/limine-desktop.conf
-	$(call make-iso,$(BUILD)/limine-desktop.conf,$@,$(BUILD)/iso_desktop)
+# Boots straight into the desktop (init=$(DESKTOP)); leaving it ("Exit desktop") drops to the kernel shell.
+# kotatsu when its repository is cloned into user/kotatsu, else nekowm.
+DESKTOP ?= $(if $(wildcard user/kotatsu/nekotia.json),kotatsu,nekowm)
+$(BUILD)/nekotia-$(DESKTOP).iso: $(BUILD)/nekotia.elf $(BUILD)/limine.conf $(BUILD)/initrd.tar
+	sed 's/^\( *cmdline:\).*/\1 loglevel=info init=$(DESKTOP)/' $(BUILD)/limine.conf > $(BUILD)/limine-$(DESKTOP).conf
+	$(call make-iso,$(BUILD)/limine-$(DESKTOP).conf,$@,$(BUILD)/iso_$(DESKTOP))
 
-run-desktop: $(BUILD)/nekotia-desktop.iso $(DISK)
-	$(QEMU) $(QEMU_FLAGS) $(DISK_FLAGS) -cdrom $<
+run-desktop: $(BUILD)/nekotia-$(DESKTOP).iso $(DISK)
+	$(QEMU) $(RUN_FLAGS) $(DISK_FLAGS) -cdrom $<
 
 run-uefi: $(BUILD)/nekotia.iso $(DISK)
 	@test -n "$(OVMF)" || { echo "OVMF firmware not found (install edk2-ovmf)"; exit 1; }
-	$(QEMU) $(QEMU_FLAGS) $(DISK_FLAGS) -bios $(OVMF) -cdrom $<
+	$(QEMU) $(RUN_FLAGS) $(DISK_FLAGS) -bios $(OVMF) -cdrom $<
 
 # Separate -O0 build in build/debug so breakpoints on C# lines map 1:1 to code. No sound devices (DEBUG_AUDIO=1 adds
 # them): the mixer thread wakes every 10 ms and would keep showing up while stepping.
