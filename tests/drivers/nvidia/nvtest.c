@@ -778,6 +778,13 @@ int main(int argc, char **argv) {
         CHECK(low_ram==1 || low_ram==2);
         if (mixed_ram) CHECK(low_ram==2); // actual usable high RAM is mandatory, never synthesize a result
         CHECK(ioctl(fd,0xd055,1UL)==-1 && errno==EINVAL);
+        // Actual native ancestor provenance only. An unavailable route
+        // is reported explicitly, never as a successful mediated path.
+        int route=ioctl(fd,0xd057,0UL);
+        CHECK(route>=0 && route<=2);
+        CHECK(ioctl(fd,0xd057,2UL)==-1 && errno==EINVAL);
+        printf("nvtest: native PCI upstream route status %d (%s; read-only, no DMA grant)\n",
+               route,route==2?"actual PCIe ancestor route":route==1?"actual flat host route":"unavailable");
         printf("nvtest: native below-4GiB CPU RAM status %d (usable high RAM %s; no DMA grant)\n",
                low_ram,low_ram==2?"present":"absent");
         printf("nvtest: immutable native MCFG contract %s (discovery only, no DMA grant)\n",
