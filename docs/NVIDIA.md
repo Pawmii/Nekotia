@@ -382,6 +382,85 @@ SONAME, экспорты ICD и статические зависимости, �
 Приватный ISO только для локального испытания на целевой RTX с разрешённой поставкой.
 Закрытые файлы и опись не входят в Git или в стандартную сборку.
 
+### Отдельный приватный образ EGL/OpenGL
+
+`make nvidia-gl-userspace` — новый необязательный профиль. Он не меняет
+`make nvidia-userspace` или его прежние образы и не входит в обычную сборку.
+Для собственного RTX подготовлены подлинные `libEGL_nvidia.so.0`,
+`libnvidia-eglcore.so.620.73.04` и неизменённый
+`/usr/share/glvnd/egl_vendor.d/10_nvidia.json` (формат 1.0.0, имя
+`libEGL_nvidia.so.0`) из того же проверенного подписанного пакета Arch
+620.73.04-1; файлы совпали с установленными. Дополнительно включены открытые
+`libEGL.so.1`, `libOpenGL.so.0`, `libGLdispatch.so.0` из Debian 1.6.0-1,
+чьи SHA-256 закреплены в [glprobe-oss.lock](../tests/drivers/nvidia/glprobe-oss.lock)
+по ранее проверенному подписанному индексу. Не включены Mesa, X11/Wayland EGL
+external-platform манифесты и сервисы WSI; проверяется только EGL device platform
+без окна. Закрытый драйвер не исполнялся при подготовке или в QEMU.
+
+```sh
+# Открытая воспроизводимая сборка; без --fetch только проверенный локальный кеш.
+bash tests/drivers/nvidia/glprobe-oss.sh --fetch
+# Отдельная авторизованная опись и отдельное дерево, без изменения прежнего Vulkan ISO:
+python3 -I scripts/nvidia-userspace.py --with-gl --check
+make nvidia-gl-userspace NVIDIA_FW_DIR=/usr/lib/firmware/nvidia/620.73.04
+```
+
+Предоставляемые файлы лежат в `build/nvidia-gl-userspace-input/root/`, их
+независимая доверенная опись — `build/nvidia-gl-userspace-trust.json`. Формат тот
+же, что у приватного Vulkan-профиля; обязательны прежний комплект и дополнительные
+EGL JSON, `/bin/glprobe` и настоящие ELF GLVND/NVIDIA по SONAME с лицензиями.
+Проверка включает замкнутость DT_NEEDED, отдельные loader/vendor экспорты
+(`__egl_Main`), соответствие затребованных GNU-меток версий их DSO-поставщикам;
+это не проверка всех отдельных символов или путей `dlopen`.
+Подтверждены все 48 файлов, 35 прежних совпали с исходной доверенной описью.
+Оверлей **219013120 байт**, SHA-256
+`f8d881b87628d9f5f42ebbb3d4765529ce60f30fef4beef087472c4680101fd2`.
+Две открытые сборки glprobe дали одинаковый SHA-256
+`9c1e71406f57f1f2043b5f14b0c5e731e9be25545583300040f3ff9a63a35872`;
+встроенные GLSL шейдеры проверены glslang. Комплект предназначен только
+для разрешённого локального запуска владельцем, не для распространения.
+
+Грузить только обычный **`build/nvidia-gl-userspace/nekotia.iso`** (не test ISO).
+В консоли на самой RTX:
+
+```text
+run vkprobe
+run glprobe
+```
+
+`glprobe` не использует EGL default display. Сначала получает UUID ровно одной
+реальной дискретной карты PCI `10de:2504` с `VK_DRIVER_ID_NVIDIA_PROPRIETARY`
+через настоящий Vulkan. Затем перечисляет EGLDeviceEXT и требует однозначное
+побайтовое совпадение UUID через `EGL_EXT_device_persistent_id`, проверяет EGL vendor
+NVIDIA, GL_VENDOR NVIDIA Corporation и реальный renderer. Невозможность
+подтвердить идентичность устройства — явный отказ, не попытка использовать
+llvmpipe или угадать карту по имени. Это намеренно требует работающего этапа
+перечисления Vulkan; успешное перечисление без очереди ещё не 3D.
+После создания одновыборочного RGBA8 pbuffer и OpenGL 3.3 core контекста ожидаются:
+
+```text
+glprobe: EGL device UUID matches actual 10de:2504 Vulkan device
+glprobe: GPU clear/fence/readback verified (64 red RGBA8 pixels)
+glprobe: actual GL vertex+fragment shaders compiled and linked
+glprobe: GPU triangle rasterization/fence/readback verified (18 green interior, 46 blue background RGBA8 pixels)
+```
+
+Успешный последний этап и код выхода 0 нужны для зачёта OpenGL на RTX; сейчас
+эта программа только собрана и статически проверена. Если настоящий Vulkan ICD
+ещё не может создать instance/перечислить GPU, glprobe остановится на той же
+предпосылке и покажет VkResult. Это не проблема GLSL и не повод засчитывать 3D.
+Даже полностью успешный offscreen тест не означает scanout или работу окон.
+
+**Переход к GPU-бэкенду nekowm.** Реальный [Render.Compose](../user/nekowm/Render.cs)
+сейчас рисует повреждённые прямоугольники CPU через `Desktop.Back`/Canvas
+(обои, затем окна) и зовёт `Output->PresentFrame(damage)` для вывода. Первый
+GPU-бэкенд должен сохранить эту модель damage/window order, но перенести
+буферы окон и композицию в device-local образы/текстуры, добавить безопасный
+импорт/экспорт совместимых буферов, время жизни по fence и синхронизацию клиента
+с композитором. Для фактической замены CPU framebuffer также необходимы
+проверенный NVKMS/scanout, режимы, очередь presentation/vblank и безопасный
+откат. Пустой EGL контекст или offscreen triangle не заменяют эти компоненты.
+
 **Изолированная проверка отказа прошивки.** Для автоматизации двух отрицательных
 вариантов используйте уже проверенные оригиналы в каталоге **внутри проекта**:
 
