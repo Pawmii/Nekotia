@@ -1385,7 +1385,7 @@ struct counter_task {
     int fd,writing,error;
     uint64_t value;
     ssize_t result;
-    atomic_uint started;
+    atomic_uint started,finished;
     atomic_uint *go;
 };
 static void *counter_operation(void *arg) {
@@ -1395,6 +1395,7 @@ static void *counter_operation(void *arg) {
     errno=0;
     t->result=t->writing?write(t->fd,&t->value,sizeof(t->value)):read(t->fd,&t->value,sizeof(t->value));
     t->error=t->result<0?errno:0;
+    atomic_store_explicit(&t->finished,1,memory_order_release);
     return NULL;
 }
 static int counter_started(struct counter_task *t) {
@@ -1570,6 +1571,48 @@ static int timer_reader_rearm(int tfd,int old_armed) {
     return ok && reader.result==8 && reader.value==1 && elapsed>=20 && elapsed<1500;
 }
 
+// The native millisecond conversion accepts this exact maximum *absolute*
+// deadline. Never sleep until it: prove it is not spuriously ready, then
+// rearm our own timer to a short real expiration while its reader waits.
+static int timer_far_deadline_rearm(void) {
+    int fd=timerfd_create(CLOCK_MONOTONIC,TFD_CLOEXEC|TFD_NONBLOCK);
+    if (fd<0) return 0;
+    struct itimerspec far={
+        .it_value={.tv_sec=(time_t)(UINT64_MAX/1000),
+                   .tv_nsec=(long)((UINT64_MAX%1000)*1000000UL)}
+    };
+    struct pollfd check_ready={fd,POLLIN,0};
+    uint64_t canary=0x5731;
+    int ok=timerfd_settime(fd,TFD_TIMER_ABSTIME,&far,NULL)==0 &&
+           poll(&check_ready,1,0)==0 &&
+           read(fd,&canary,8)==-1 && errno==EAGAIN && canary==0x5731 &&
+           fcntl(fd,F_SETFL,0)==0 && !(fcntl(fd,F_GETFL)&O_NONBLOCK);
+    if (ok) {
+        struct counter_task reader={.fd=fd,.started=0,.finished=0};
+        pthread_t thread;
+        if (pthread_create(&thread,NULL,counter_operation,&reader)) ok=0;
+        else {
+            ok=counter_started(&reader);
+            usleep(20000);
+            ok=ok && !atomic_load_explicit(&reader.finished,memory_order_acquire);
+            struct timespec before,after;
+            int timed=clock_gettime(CLOCK_MONOTONIC,&before)==0;
+            struct itimerspec short_timer={.it_value={.tv_nsec=30000000}};
+            // Always attempt the short rearm even after an early-read
+            // failure, so no worker depends on the original far deadline.
+            int rearmed=timerfd_settime(fd,0,&short_timer,NULL)==0;
+            counter_join(thread,"finite far-deadline timerfd rearm");
+            timed=timed && clock_gettime(CLOCK_MONOTONIC,&after)==0;
+            long elapsed=timed?(after.tv_sec-before.tv_sec)*1000+
+                (after.tv_nsec-before.tv_nsec)/1000000:-1;
+            ok=ok && rearmed && reader.result==8 && reader.value==1 &&
+               elapsed>=20 && elapsed<1500;
+        }
+    }
+    close(fd);
+    return ok;
+}
+
 static void timer_counter_transactions(void) {
     int nonblock=timerfd_create(CLOCK_MONOTONIC,TFD_CLOEXEC|TFD_NONBLOCK);
     uint64_t value=0x5a31;
@@ -1594,6 +1637,10 @@ static void timer_counter_transactions(void) {
         check(ok && clear,"timerfd actual periodic count, exact uint64 copy and disarm");
         close(nonblock);
     }
+
+    int far_ok=timer_far_deadline_rearm();
+    check(far_ok,"timerfd representable far absolute deadline remains unready and short rearm wakes bounded reader");
+    if (far_ok) puts("linuxtest: native finite far-deadline timer remains unready and bounded actual rearm verified");
 
     int timer=timerfd_create(CLOCK_MONOTONIC,TFD_CLOEXEC);
     if (timer>=0) {
