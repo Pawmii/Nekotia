@@ -803,6 +803,14 @@ int main(int argc, char **argv) {
         // vendor RM timer, IRQ source, device or ongoing service is exposed.
         CHECK(ioctl(fd,0xd059,0UL)==1);
         CHECK(ioctl(fd,0xd059,1UL)==-1 && errno==EINVAL);
+        // All current controlled Q35 profiles are measured ordinary x86.
+        // A blocked/unknown/active CC report is distinct, not a pass for
+        // this profile. The no-service result grants no device or mapping.
+        int tdisp=ioctl(fd,0xd05a,0UL);
+        printf("nvtest: native TDISP profile %d (%s; no device grant)\n",
+               tdisp,tdisp==1?"ordinary x86, service absent":tdisp==2?"blocked CC platform":"unavailable diagnostic");
+        CHECK(tdisp==1);
+        CHECK(ioctl(fd,0xd05a,1UL)==-1 && errno==EINVAL);
         printf("nvtest: native PCI upstream route status %d (%s; read-only, no DMA grant)\n",
                route,route==2?"actual PCIe ancestor route":route==1?"actual flat host route":"unavailable");
         printf("nvtest: native below-4GiB CPU RAM status %d (usable high RAM %s; no DMA grant)\n",
