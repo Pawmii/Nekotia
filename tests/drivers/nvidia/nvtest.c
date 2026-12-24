@@ -10,6 +10,7 @@
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -593,6 +594,72 @@ static int version_only_readiness(int ctl) {
     return 0;
 }
 
+// Count only slots belonging to this process, without reading any File
+// contents or making assumptions about inherited standard descriptors.
+static int own_fd_count(unsigned capacity) {
+    int count=0;
+    for (unsigned i=0;i<capacity;++i) {
+        if (fcntl((int)i,F_GETFD)>=0) ++count;
+        else if (errno!=EBADF) return -1;
+    }
+    return count;
+}
+
+// Ordinary, single-threaded own FD-table capacity check. The existing
+// named version-only Files stay live throughout. Only our /dev/null
+// fillers and newly opened File are closed, including on failure.
+static int named_control_fd_exhaustion(int control,int original,int independent) {
+    enum { kCapacity=64 }; // actual native RLIMIT_NOFILE / kMaxFiles
+    struct rlimit limit;
+    CHECK(getrlimit(RLIMIT_NOFILE,&limit)==0 &&
+          limit.rlim_cur==kCapacity && limit.rlim_max==kCapacity);
+    int before=own_fd_count(kCapacity);
+    CHECK(before>=3 && before<kCapacity && fcntl(control,F_GETFD)>=0 &&
+          fcntl(original,F_GETFD)>=0 && fcntl(independent,F_GETFD)>=0);
+    CHECK(ioctl(control,0xd052,0UL)==1 && ioctl(control,0xd058,0UL)==1);
+    int fillers[kCapacity],used=0,fresh=-1,ok=1;
+#define OWNER_REQUIRE(expr) do { if (!(expr)) { \
+    printf("nvtest line %d: %s (errno %d)\n",__LINE__,#expr,errno); \
+    ok=0;goto cleanup; } } while (0)
+    while (used<kCapacity-before) {
+        int part=open("/dev/null",O_RDONLY|O_CLOEXEC);
+        OWNER_REQUIRE(part>=0);
+        fillers[used++]=part;
+        OWNER_REQUIRE(part<kCapacity);
+    }
+    OWNER_REQUIRE(own_fd_count(kCapacity)==kCapacity);
+    fresh=open("/dev/nvidiactl",O_RDONLY|O_CLOEXEC);
+    OWNER_REQUIRE(fresh==-1 && errno==EMFILE);
+    // The failed publication must not consume or close any existing slot.
+    OWNER_REQUIRE(own_fd_count(kCapacity)==kCapacity && used>0);
+    int released=fillers[used-1];
+    OWNER_REQUIRE(close(released)==0);
+    --used;
+    OWNER_REQUIRE(own_fd_count(kCapacity)==kCapacity-1);
+    fresh=open("/dev/nvidiactl",O_RDONLY|O_CLOEXEC);
+    OWNER_REQUIRE(fresh==released && own_fd_count(kCapacity)==kCapacity);
+    OWNER_REQUIRE(ioctl(control,0xd02f,(unsigned long)fresh)==0 &&
+                  ioctl(control,0xd031,PID_ARG(1,fresh))==-1 && errno==ENOENT);
+    struct version query={.cmd='2'};
+    OWNER_REQUIRE(ioctl(fresh,CHECK_VERSION,&query)==0 && query.reply==1 &&
+                  !strcmp(query.string,"620.73.04") &&
+                  ioctl(control,0xd02f,(unsigned long)fresh)==1);
+    // d052 checks a genuine held named File/alias/weak watch, not a live
+    // global count. d058 is the completed old private startup fixture.
+    OWNER_REQUIRE(ioctl(control,0xd052,0UL)==1 && ioctl(control,0xd058,0UL)==1);
+    OWNER_REQUIRE(ioctl(control,0xd02f,(unsigned long)original)==3 &&
+                  ioctl(control,0xd02f,(unsigned long)independent)==0);
+cleanup:
+    if (fresh>=0 && close(fresh)!=0) ok=0;
+    while (used>0) if (close(fillers[--used])!=0) ok=0;
+    if (own_fd_count(kCapacity)!=before || fcntl(control,F_GETFD)<0 ||
+        fcntl(original,F_GETFD)<0 || fcntl(independent,F_GETFD)<0) ok=0;
+#undef OWNER_REQUIRE
+    if (!ok) return 1;
+    puts("nvtest: actual named control File EMFILE rollback, fresh open and historical fixture verified; no RM client");
+    return 0;
+}
+
 // Only the integration ISO with the stock QEMU machine promises no NVIDIA adapter.
 // Manual invocations on real hardware still check the PCI query bounds.
 int main(int argc, char **argv) {
@@ -663,6 +730,7 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, _IOWR('F', 210, int), &v) == -1 && errno == EOPNOTSUPP);
     CHECK(ioctl(fd, _IOWR('F', 200, struct version), &v) == -1 && errno == EOPNOTSUPP);
     if (no_gpu) CHECK(version_only_readiness(fd)==0);
+    if (no_gpu) CHECK(named_control_fd_exhaustion(control,fd,independent)==0);
     // Three successful negotiations above. Bad/malformed/copy-failed requests don't increment.
     CHECK(ioctl(control, 0xd02f, (unsigned long)fd) == 3);
     CHECK(ioctl(control, 0xd02f, (unsigned long)independent) == 0);
