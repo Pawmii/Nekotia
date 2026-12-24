@@ -96,6 +96,12 @@ public static unsafe class SelfTest
             long status = RunAndWait("vkcompfixture", "--ipc-only");
             Check(status == 0, "compositor: genuine native windows through inherited shm (IPC-only, no GPU)");
         }
+        if (Kernel.IntegrationTests && !Kernel.Info->Hosted && Vfs.Exists("/etc/eglprobe-loader-test"))
+        {
+            long status = RunAndWait("eglprobe", "--loader-only");
+            Terminal.WriteLine($"[eglloader] guest exit {status}");
+            Check(status == 0, "EGL: actual OSS GLVND client reached exact no-vendor result (not OpenGL support)");
+        }
         if (Kernel.IntegrationTests && !Kernel.Info->Hosted && Vfs.Exists("/etc/vkprobe-loader-test"))
         {
             long status = RunAndWait("vkprobe", "--loader-only");

@@ -365,6 +365,39 @@ test-vulkan-loader:
 	@for mode in bios uefi; do log=build/vulkan-oss-loader/test-$$mode.log; \
 	    grep -aFq 'vkprobe: OSS loader-only passed:' "$$log" && grep -aFq '[vkloader] guest exit 0' "$$log" || exit 1; done
 
+# Real pinned OSS glibc + GLVND/EGL no-vendor dispatch in its own test-only image.
+.PHONY: test-egl-loader
+test-egl-loader:
+	$(MAKE) BUILD=build/egl-oss-loader NVIDIA=0 NVIDIA_FW_DIR= NV_EGL_LOADER_SMOKE=1 test
+	@for mode in bios uefi; do log=build/egl-oss-loader/test-$$mode.log; \
+	    grep -aFq 'eglprobe: reached main' "$$log" && \
+	    grep -aFq 'eglprobe: OSS loader-only passed: 1.5 libglvnd; empty extensions; no vendor display (EGL_BAD_PARAMETER), error reset' "$$log" && \
+	    grep -aFq '[eglloader] guest exit 0' "$$log" || exit 1; done
+
+ifeq ($(BUILD),build/egl-oss-loader)
+ifneq ($(NV_EGL_LOADER_SMOKE),1)
+$(error isolated egl-oss-loader build requires NV_EGL_LOADER_SMOKE=1)
+endif
+endif
+ifeq ($(NV_EGL_LOADER_SMOKE),1)
+ifneq ($(NVIDIA):$(BUILD):$(MAKECMDGOALS),0:build/egl-oss-loader:test)
+$(error EGL loader smoke requires its isolated non-NVIDIA integration test)
+endif
+ifeq ($(strip $(OVMF)),)
+$(error EGL loader smoke requires both BIOS and UEFI)
+endif
+ifneq ($(filter 1,$(NV_PRIVATE_STACK) $(NV_PRIVATE_GL_STACK) $(NV_PRIVATE_COMPOSE_STACK) $(NV_DMAR_SMOKE) $(NV_HEADLESS_SMOKE) $(NV_LOADER_SMOKE) $(NV_COMPOSE_IPC_SMOKE)),)
+$(error EGL loader smoke cannot load other special/private stacks)
+endif
+ifneq ($(strip $(DEADLINE_PROFILE) $(NV_FW_REJECTION) $(NVIDIA_FW_DIR)),)
+$(error EGL loader smoke cannot combine with firmware or other diagnostic profiles)
+endif
+.PHONY: egl-oss-overlay
+egl-oss-overlay:
+	bash tests/drivers/nvidia/glprobe-oss.sh --guest-overlay
+$(BUILD)/initrd.tar: egl-oss-overlay
+endif
+
 test-nvidia-intel-iommu:
 	$(MAKE) BUILD=build/nvidia-intel-iommu NVIDIA=1 NVIDIA_FW_DIR= NV_DMAR_SMOKE=1 build/nvidia-intel-iommu/drivers/nvidia.sys check-nvidia test
 	@for mode in bios uefi; do grep -aFq 'nvtest: verified DMA topology profile 1' "build/nvidia-intel-iommu/test-$$mode.log" || exit 1; done
@@ -536,6 +569,7 @@ $(BUILD)/initrd.tar: $(DRIVER_FILES) $(DRIVER_LICENSES) $(NV_FIRMWARE) $(USER_BI
 	$(if $(filter 1,$(NV_PRIVATE_COMPOSE_STACK)),tar --concatenate --file=$@ build/nvidia-compose-userspace-overlay.tar)
 	$(if $(filter 1,$(NV_LOADER_SMOKE)),tar --concatenate --file=$@ build/vkprobe-oss/guest-overlay.tar)
 	$(if $(filter 1,$(NV_COMPOSE_IPC_SMOKE)),tar --concatenate --file=$@ build/vkcompose-oss/guest-overlay.tar)
+	$(if $(filter 1,$(NV_EGL_LOADER_SMOKE)),tar --concatenate --file=$@ build/glprobe-oss/guest-overlay.tar && python3 -I tests/drivers/nvidia/glprobe-oss-check.py build/glprobe-oss/guest-overlay.tar $@)
 	@echo "initrd: $@ ($$(du -h $@ | cut -f1), $$(tar -tf $@ | wc -l) entries)"
 
 $(BUILD)/limine.conf: boot/limine.conf

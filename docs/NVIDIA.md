@@ -456,6 +456,30 @@ python3 -I scripts/nvidia-userspace.py --with-gl --check
 make nvidia-gl-userspace NVIDIA_FW_DIR=/usr/lib/firmware/nvidia/620.73.04
 ```
 
+**Отдельная проверка только открытого EGL loader.** После получения закреплённого
+открытого SDK (`glprobe-oss.sh --fetch`) цель `make test-egl-loader` собирает
+отдельный тестовый образ `build/egl-oss-loader/` с glibc 2.36 и GLVND 1.6.0-1.
+Приватный EGL/Vulkan комплект не используется. В initrd проверяются точные пять
+ELF (интерпретатор, libc, libEGL, libGLdispatch и eglprobe) из отдельного
+слоя, включая отсутствие vendor JSON, NVIDIA/Mesa-библиотек и других
+графических ICD. Оба стандартных EGL vendor-каталога присутствуют пустыми.
+Ранее выданные приватные ISO и их описи не меняются.
+
+В `eglprobe --loader-only` проверяется достижение main, пустота фактических
+vendor-каталогов, затем реальные вызовы GLVND: `EGL_VERSION` с
+`EGL_NO_DISPLAY` возвращает `1.5 libglvnd`, client extensions пусты,
+`eglGetDisplay(EGL_DEFAULT_DISPLAY)` через реальный core proc address
+возвращает `EGL_NO_DISPLAY` с `EGL_BAD_PARAMETER`, следующий `eglGetError`
+даёт `EGL_SUCCESS`. Это точный контракт
+[libglvnd v1.6.0](https://github.com/NVIDIA/libglvnd/blob/v1.6.0/src/EGL/libegl.c)
+без vendor, не произвольная ошибка и не обещание поддержки любой
+EGL-реализации. Не вызываются необъявленные device extensions, контекст
+OpenGL не создаётся. В BIOS и UEFI обязательны строка
+`eglprobe: OSS loader-only passed: ...` и `[eglloader] guest exit 0`, а также
+полный штатный selftest. Клиент собран, аппаратный GL не проверен; запуск
+этого отдельного интеграционного профиля выполняет проверка QEMU, не владелец
+RTX.
+
 Предоставляемые файлы лежат в `build/nvidia-gl-userspace-input/root/`, их
 независимая доверенная опись — `build/nvidia-gl-userspace-trust.json`. Формат тот
 же, что у приватного Vulkan-профиля; обязательны прежний комплект и дополнительные

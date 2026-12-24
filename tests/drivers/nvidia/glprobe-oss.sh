@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Explicitly build only open SDK/runtime artifacts and the headless client. Never execute it.
 set -euo pipefail
-mode=${1:-offline}
-case "$mode" in offline|--fetch) ;; *) echo "usage: $0 [--fetch]" >&2; exit 2;; esac
+mode=${1:-offline}; guest=0
+case "$mode" in
+    offline|--fetch) ;;
+    --guest-overlay) mode=offline; guest=1 ;;
+    *) echo "usage: $0 [--fetch|--guest-overlay]" >&2; exit 2;;
+esac
 cd "$(dirname "$0")/../../.."
 base="$PWD/build/glprobe-oss"; cache="$base/download"
 umask 077
@@ -45,6 +49,34 @@ cp "$pkg/libglvnd0/usr/lib/x86_64-linux-gnu/libGLdispatch.so.0.0.0" "$lib/libGLd
 cp "$pkg/libopengl0/usr/lib/x86_64-linux-gnu/libOpenGL.so.0.0.0" "$lib/libOpenGL.so.0"
 CC=${CROSS_CLANG:-clang} SOURCE_DATE_EPOCH=0
 export SOURCE_DATE_EPOCH
+if [[ $guest == 1 ]]; then
+    # Separate truly OSS-only client, without Vulkan, an OpenGL context, or
+    # vendor runtime. Keep previous private GL and compositor builds intact.
+    "$CC" --target=x86_64-linux-gnu --sysroot="$sdk" -fuse-ld=lld \
+        -std=c11 -O2 -Wall -Wextra -Werror -fno-ident -fno-pie -no-pie -fno-stack-protector -nostdinc -nostdlib \
+        -isystem "$sdk/include" -isystem "$sdk/include/x86_64-linux-gnu" \
+        -Wl,--build-id=sha1 -Wl,--dynamic-linker,/lib64/ld-linux-x86-64.so.2 -Wl,-rpath-link,"$lib" \
+        "$sdk/crt/crt1.o" "$sdk/crt/crti.o" tests/drivers/nvidia/glprobe-loader.c \
+        "$lib/libEGL.so.1" "$lib/libc.so.6" "$sdk/crt/crtn.o" -o "$work/out/eglprobe"
+    sha256sum "$work/out/eglprobe"
+    llvm-readelf --wide --program-headers --dynamic-table "$work/out/eglprobe" > "$work/eglprobe.readelf"
+    llvm-nm --dynamic --undefined-only "$work/out/eglprobe" > "$work/eglprobe.imports"
+    grep -E 'Requesting program interpreter|NEEDED' "$work/eglprobe.readelf"
+    grep -E 'eglQueryString|eglGetProcAddress|eglGetError|eglGetCurrent(Display|Context)' "$work/eglprobe.imports"
+    stage="$work/guest"; dirs="$stage/lib/x86_64-linux-gnu"
+    mkdir -p "$stage/bin" "$stage/lib64" "$dirs" "$stage/usr/share/licenses/eglprobe" \
+        "$stage/etc/glvnd/egl_vendor.d" "$stage/usr/share/glvnd/egl_vendor.d"
+    cp "$lib/ld-linux-x86-64.so.2" "$stage/lib64/"
+    cp "$lib"/{libc.so.6,libEGL.so.1,libGLdispatch.so.0} "$dirs/"
+    cp "$work/out/eglprobe" "$stage/bin/"
+    cp "$sdk/licenses"/{libc6,libc6-dev,libegl-dev,libegl1,libglvnd0}.copyright "$stage/usr/share/licenses/eglprobe/"
+    printf 'OSS glibc/GLVND EGL loader only; no vendor\n' > "$stage/etc/eglprobe-loader-test"
+    tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf "$work/guest.tar" -C "$stage" .
+    mv -fT "$work/guest.tar" "$base/guest-overlay.tar"
+    echo "EGL ELF built, NOT executed. Reproducible fixture directory: $work"
+    echo "OSS integration overlay: $base/guest-overlay.tar"
+    exit 0
+fi
 "$CC" --target=x86_64-linux-gnu --sysroot="$sdk" -fuse-ld=lld \
     -std=c11 -O2 -Wall -Wextra -Werror -fno-ident -fno-pie -no-pie -fno-stack-protector -nostdinc -nostdlib \
     -isystem "$sdk/include" -isystem "$sdk/include/x86_64-linux-gnu" \
