@@ -63,10 +63,11 @@ $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/platform_os.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/cc_platform.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/caps_os.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/sys_platform.c))
+$(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/rng_os.c))
 include $(NEKO_NV)/mbedtls.mk
 # coreInitializeRm -> sysConstruct -> threadStateGlobalAlloc. Retain only this
 # real prerequisite, not unresolved GPU/OBJSYS or full RM startup entry points.
-RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread_state.o tls.o map.o os_init.o system.o log_boot.o nvlog-printf-native.o nvlog.o registry_boot.o registry.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o process_os.o rm_start_hal.o runtime.o g_object_nvoc.o g_hal_mgr_nvoc.o g_hal_nvoc.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o)
+RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread_state.o tls.o map.o os_init.o system.o log_boot.o nvlog-printf-native.o nvlog.o registry_boot.o registry.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o process_os.o rm_start_hal.o runtime.o g_object_nvoc.o g_hal_mgr_nvoc.o g_hal_nvoc.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o)
 PORT_OBJS := $(call BUILD_OBJECT_LIST,$(filter src/libraries/nvport/%.c,$(SRCS)))
 $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/gsp.o $(OUTPUTDIR)/kernel-gsp-native.o $(OUTPUTDIR)/nvassert-early.o $(OUTPUTDIR)/nvstatus.o $(OUTPUTDIR)/osapi-native.o $(OUTPUTDIR)/pci.o $(OUTPUTDIR)/mmio.o $(RM_THREAD_OBJS) $(PORT_OBJS) $(NEKO_SPDM_OBJS) $(NEKO_NV)/rm.mk
 	$(LD) -r --gc-sections $(NV_PROBE_ROOTS) -u neko_nv_port_start -u neko_nv_port_stop -u neko_nv_port_check \
@@ -96,6 +97,7 @@ $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)
 		-u neko_nv_caps_start -u neko_nv_caps_stop -u neko_nv_caps_check -u nvidia_caps_root \
 		-u os_nv_cap_init -u os_nv_cap_create_dir_entry -u os_nv_cap_create_file_entry -u os_nv_cap_destroy_entry \
 		-u neko_nv_sys_platform_check -u os_is_nvswitch_present -u nv_platform_supports_s0ix -u nv_is_chassis_notebook \
+		-u os_get_random_bytes -u libspdm_random_bytes -u neko_nv_rng_check \
 		-u neko_nv_mmio_check_abi -u os_map_kernel_space -u os_unmap_kernel_space \
 		-u neko_nv_adapter_create -u neko_nv_adapter_destroy -u neko_nv_adapter_state_check -u neko_nv_adapter_conversion_check -u neko_nv_adapter_reservation_status \
 		-u neko_nv_dma_report_ga106 -u neko_nv_dma_attach_pending -u neko_nv_dma_detach_pending -u neko_nv_dma_pending_request -u nv_set_dma_address_size \

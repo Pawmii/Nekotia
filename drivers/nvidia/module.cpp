@@ -25,6 +25,7 @@
 #include "cc_platform.h"
 #include "caps_os.h"
 #include "sys_platform.h"
+#include "rng_os.h"
 
 using namespace neko;
 
@@ -271,6 +272,11 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
         case 0xd03b:
             if (arg) return proc::kErrBadArgument;
             return neko_nv_phys_refs_check() ? 1 : proc::kErrIo;
+        case 0xd03c: {
+            if (arg) return proc::kErrBadArgument;
+            int result = neko_nv_rng_check();
+            return result < 0 ? proc::kErrIo : result;
+        }
         default: return proc::kErrNotSupported;
     }
 }

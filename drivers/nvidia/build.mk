@@ -94,6 +94,7 @@ $(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o &: $(NV_ROOT)/.ready drivers/nvidia/rm.m
         drivers/nvidia/cc_platform.c drivers/nvidia/cc_platform.h \
         drivers/nvidia/caps_os.c drivers/nvidia/caps_os.h \
         drivers/nvidia/sys_platform.c drivers/nvidia/sys_platform.h \
+        drivers/nvidia/rng_os.c drivers/nvidia/rng_os.h \
         drivers/nvidia/spdm_os.c drivers/nvidia/spdm_os.h drivers/nvidia/spdm_os_config.h drivers/nvidia/mbedtls.mk drivers/nvidia/file_state.h
 	@mkdir -p $(@D)
 	$(MAKE) -C $(NV_RM) -f Makefile -f $(NV_LOCAL)/rm.mk NV_BUILD_HOST=nekotia \
@@ -153,7 +154,11 @@ $(MOD)/nvidia.sys_platform.o: drivers/nvidia/sys_platform.cpp drivers/nvidia/sys
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
-$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/sys_platform.h drivers/nvidia/caps_os.h drivers/nvidia/cc_platform.h drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/rm_start_hal.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h drivers/nvidia/spdm_os.h drivers/nvidia/dma_topology.h drivers/nvidia/process_os.h drivers/nvidia/screen_os.h drivers/nvidia/platform_os.h
+$(MOD)/nvidia.rng_os.o: drivers/nvidia/rng_os.cpp drivers/nvidia/rng_os.h runtime/include/neko/cc_platform.hpp runtime/include/neko/firmware_boot.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
+
+$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/rng_os.h drivers/nvidia/sys_platform.h drivers/nvidia/caps_os.h drivers/nvidia/cc_platform.h drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/rm_start_hal.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h drivers/nvidia/spdm_os.h drivers/nvidia/dma_topology.h drivers/nvidia/process_os.h drivers/nvidia/screen_os.h drivers/nvidia/platform_os.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
@@ -161,7 +166,7 @@ $(MOD)/nvidia.fw.o: drivers/nvidia/firmware.cpp drivers/nvidia/bridge.h drivers/
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -I$(MONO) -c $< -o $@
 
-NV_DRIVER_OBJECTS := $(addprefix $(MOD)/,nvidia.o nvidia.fw.o nvidia.port.o nvidia.os.o nvidia.pages.o nvidia.pci.o nvidia.irq.o nvidia.mmio.o nvidia.file_state.o nvidia.dma_topology.o nvidia.process_os.o nvidia.screen.o nvidia.platform_os.o nvidia.cc_platform.o nvidia.caps_os.o nvidia.sys_platform.o)
+NV_DRIVER_OBJECTS := $(addprefix $(MOD)/,nvidia.o nvidia.fw.o nvidia.port.o nvidia.os.o nvidia.pages.o nvidia.pci.o nvidia.irq.o nvidia.mmio.o nvidia.file_state.o nvidia.dma_topology.o nvidia.process_os.o nvidia.screen.o nvidia.platform_os.o nvidia.cc_platform.o nvidia.caps_os.o nvidia.sys_platform.o nvidia.rng_os.o)
 $(MOD)/nvidia.prelink $(MOD)/nvidia.drv: $(NV_DRIVER_OBJECTS)
 
 # Build an intentionally non-shippable full vendor closure, with the same
@@ -173,7 +178,7 @@ NV_NATIVE_AUDIT := $(abspath $(BUILD)/audit/native)
 NV_NATIVE_VENDOR := $(NV_NATIVE_AUDIT)/vendor-objects
 # Original adapter C objects prior to the release links' section GC. Keep
 # these separate from vendor source units and from actual retained exports.
-NV_RAW_ADAPTERS := $(addprefix $(NV_RM)/_out/neko/,bridge.o osapi-native.o kernel-gsp-native.o nvlog-printf-native.o nvassert-early.o log_format.o log_sink.o port.o pages.o gsp.o rm_start.o rm_start_hal.o log_boot.o registry_boot.o pci.o mmio.o adapter_state.o nvlink_os.o process_os.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o spdm_os.o mbedtls-aes.o mbedtls-block_cipher.o mbedtls-gcm.o mbedtls-md.o mbedtls-sha256.o mbedtls-sha512.o mbedtls-hkdf.o mbedtls-constant_time.o mbedtls-platform_util.o)
+NV_RAW_ADAPTERS := $(addprefix $(NV_RM)/_out/neko/,bridge.o osapi-native.o kernel-gsp-native.o nvlog-printf-native.o nvassert-early.o log_format.o log_sink.o port.o pages.o gsp.o rm_start.o rm_start_hal.o log_boot.o registry_boot.o pci.o mmio.o adapter_state.o nvlink_os.o process_os.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o spdm_os.o mbedtls-aes.o mbedtls-block_cipher.o mbedtls-gcm.o mbedtls-md.o mbedtls-sha256.o mbedtls-sha512.o mbedtls-hkdf.o mbedtls-constant_time.o mbedtls-platform_util.o)
 .PHONY: audit-native-rm
 audit-native-rm: $(MOD)/nvidia.sys $(MOD)/nvidia.prelink $(NV_ROOT)/.ready
 	@mkdir -p $(NV_NATIVE_VENDOR)
