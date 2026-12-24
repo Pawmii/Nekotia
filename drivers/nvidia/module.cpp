@@ -33,6 +33,7 @@
 #include "optional_platform_os.h"
 #include "trace_os.h"
 #include "cache_os.h"
+#include "device_facts_os.h"
 
 using namespace neko;
 
@@ -362,6 +363,13 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
         case 0xd045:
             if (arg) return proc::kErrBadArgument;
             return neko_nv_cache_check() ? 1 : proc::kErrIo;
+        case 0xd046: {
+            if (arg == UINT64_MAX) return neko_nv_device_facts_check() ? 1 : proc::kErrIo;
+            if (arg >= count) return proc::kErrBadArgument;
+            if (!adapters[arg].state) return proc::kErrNotSupported;
+            int result = neko_nv_device_facts_check_adapter(adapters[arg].state);
+            return result < 0 ? proc::kErrIo : result;
+        }
         default: return proc::kErrNotSupported;
     }
 }
