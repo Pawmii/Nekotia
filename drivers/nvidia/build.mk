@@ -125,6 +125,9 @@ $(MOD)/nvidia.prelink $(MOD)/nvidia.drv: $(NV_DRIVER_OBJECTS)
 # signed release, and retain the failed combined-link diagnostics if any.
 NV_NATIVE_AUDIT := $(abspath $(BUILD)/audit/native)
 NV_NATIVE_VENDOR := $(NV_NATIVE_AUDIT)/vendor-objects
+# Original adapter C objects prior to the release links' section GC. Keep
+# these separate from vendor source units and from actual retained exports.
+NV_RAW_ADAPTERS := $(addprefix $(NV_RM)/_out/neko/,bridge.o log_format.o log_sink.o port.o pages.o gsp.o rm_start.o log_boot.o registry_boot.o pci.o mmio.o adapter_state.o nvlink_os.o)
 .PHONY: audit-native-rm
 audit-native-rm: $(MOD)/nvidia.sys $(MOD)/nvidia.prelink $(NV_ROOT)/.ready
 	@mkdir -p $(NV_NATIVE_VENDOR)
@@ -133,7 +136,8 @@ audit-native-rm: $(MOD)/nvidia.sys $(MOD)/nvidia.prelink $(NV_ROOT)/.ready
 	python3 -I drivers/nvidia/native_audit.py --self-test
 	python3 -I drivers/nvidia/native_audit.py --ld $(LD) --out $(NV_NATIVE_AUDIT) \
 		--vendor $(NV_NATIVE_VENDOR)/startup-native.audit.o --prelink $(MOD)/nvidia.prelink \
-		--final $(MOD)/nvidia.elf --kernel-ld $(MOD)/kernel.ld $(NV_DRIVER_OBJECTS)
+		--final $(MOD)/nvidia.elf --kernel-ld $(MOD)/kernel.ld \
+		$(foreach obj,$(NV_RAW_ADAPTERS),--raw-provider $(obj)) $(NV_DRIVER_OBJECTS)
 
 # Both artifacts are signed NEKOSYS1 modules. The boot catalog uses the Unix .drv name.
 $(MOD)/nvidia.sys: $(MOD)/nvidia.drv $(MOD)/NVIDIA.COPYING

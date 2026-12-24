@@ -57,7 +57,7 @@ def nm(path, undefined=False):
     return result
 
 
-def describe(vendor_defined, imports, providers, prelink_defined, final_defined, kernel_exports):
+def describe(vendor_defined, imports, providers, prelink_defined, final_defined, kernel_exports, raw_providers=None):
     by_name = defaultdict(list)
     for provider, symbols in providers.items():
         for name, kind in symbols.items():
@@ -67,6 +67,12 @@ def describe(vendor_defined, imports, providers, prelink_defined, final_defined,
     module_matches = {n: by_name[n] for n in sorted(imports) if n in by_name}
     kernel_matches = sorted(set(imports) & kernel_exports - set(module_matches))
     missing = sorted(set(imports) - set(module_matches) - set(kernel_matches))
+    raw_by_name = defaultdict(list)
+    for provider, symbols in {**providers, **(raw_providers or {})}.items():
+        for name, kind in symbols.items():
+            raw_by_name[name].append({"object": provider, "type": kind})
+    unretained = {n: raw_by_name[n] for n in missing if n in raw_by_name}
+    absent = [n for n in missing if n not in unretained]
     overlaps = []
     for name in sorted(set(vendor_defined) & set(by_name)):
         kind = vendor_defined[name]
@@ -82,8 +88,14 @@ def describe(vendor_defined, imports, providers, prelink_defined, final_defined,
         "vendor_defined_count": len(vendor_defined),
         "resolved_by_native_module": module_matches,
         "resolved_by_kernel_export_table": kernel_matches,
-        "unimplemented_or_unretained": [{"symbol": n, "class": classify(n)} for n in missing],
-        "unimplemented_counts_by_class": dict(sorted(Counter(classify(n) for n in missing).items())),
+        "unimplemented_or_unretained": [
+            {"symbol": n, "class": classify(n),
+             "disposition": "present-before-gc-not-retained-export" if n in unretained else "no-native-provider-found"}
+            for n in missing],
+        "present_before_gc_not_retained_export": unretained,
+        "no_native_provider_found": [{"symbol": n, "class": classify(n)} for n in absent],
+        "missing_counts_by_class": dict(sorted(Counter(classify(n) for n in missing).items())),
+        "unimplemented_counts_by_class": dict(sorted(Counter(classify(n) for n in absent).items())),
         "vendor_module_definition_overlaps": overlaps,
         "external_linux_thunks": sorted(n for n in imports if n.startswith(("__x86_indirect_thunk_", "__x86_return_thunk"))),
     }
@@ -134,11 +146,16 @@ def test():
                       {"adapter.o": {"os_map": "T", "dup": "T", "weak": "T", "os_unused": "T"}},
                       {"os_map": "T", "dup": "T", "weak": "T"},
                       {"os_map": "T", "dup": "T", "weak": "T"},
-                      {"memcpy"})
+                      {"memcpy"}, {"before-gc.o": {"os_unused": "T"}})
     assert set(report["resolved_by_native_module"]) == {"os_map"}
     assert report["resolved_by_kernel_export_table"] == ["memcpy"]
-    assert report["unimplemented_counts_by_class"] == {
+    assert report["missing_counts_by_class"] == {
         "compiler-runtime": 1, "external-vendor-library": 1, "os-adapter-abi": 1}
+    assert report["unimplemented_counts_by_class"] == {
+        "compiler-runtime": 1, "external-vendor-library": 1}
+    assert set(report["present_before_gc_not_retained_export"]) == {"os_unused"}
+    assert set(x["symbol"] for x in report["no_native_provider_found"]) == {
+        "libspdm_crypto", "__x86_indirect_thunk_rax"}
     assert report["external_linux_thunks"] == ["__x86_indirect_thunk_rax"]
     assert [x["link_risk"] for x in report["vendor_module_definition_overlaps"]] == [
         "strong-duplicate-candidate", "weak-or-common-overlap"]
@@ -157,6 +174,7 @@ def main():
     ap.add_argument("--prelink", type=Path)
     ap.add_argument("--final", type=Path)
     ap.add_argument("--kernel-ld", type=Path)
+    ap.add_argument("--raw-provider", type=Path, action="append", default=[])
     ap.add_argument("providers", type=Path, nargs="*")
     a = ap.parse_args()
     if a.self_test:
@@ -175,12 +193,15 @@ def main():
     kernel = set(re.findall(r"^PROVIDE\(([^\s=]+)\s*=", a.kernel_ld.read_text(), re.M))
     if not kernel:
         raise RuntimeError("kernel export table empty or unrecognized")
-    report = describe(vendor_defined, imports, {p.name: nm(p) for p in providers}, prelink, final, kernel)
+    report = describe(vendor_defined, imports, {p.name: nm(p) for p in providers}, prelink, final, kernel,
+                      {p.name: nm(p) for p in a.raw_provider})
     report.update(schema_version=1, roots=list(ROOTS),
                   vendor_artifact=a.vendor.name, module_provider_artifacts=[p.name for p in providers],
+                  raw_pre_gc_provider_artifacts=[p.name for p in a.raw_provider],
                   coalesced_byte_identical_inputs=aliases,
                   limitations=["symbol presence is not a functional ABI or hardware guarantee",
-                               "unimplemented or unretained includes absent release definitions",
+                               "no native provider found means absent from inspected native source-object and release exports, not proof the semantic port is impossible",
+                               "pre-GC provider presence does not certify that activating it is safe or compatible",
                                "vendor-only namespace collisions require real provider selection, not symbol subtraction",
                                "no artifact produced by this audit is shipped or signed"])
     report["combined_link"] = combined_link(a.ld, a.out, a.vendor, providers)
@@ -191,7 +212,8 @@ def main():
           report["vendor_import_count"], "vendor imports,",
           len(report["resolved_by_native_module"]), "retained module providers,",
           len(report["resolved_by_kernel_export_table"]), "kernel providers,",
-          len(report["unimplemented_or_unretained"]), "unimplemented/unretained names,",
+          len(report["no_native_provider_found"]), "no native provider names,",
+          len(report["present_before_gc_not_retained_export"]), "present but unretained exports,",
           len(report["vendor_module_definition_overlaps"]), "definition overlaps;",
           report["combined_link"]["status"])
     print("report:", a.out / "native.json")
