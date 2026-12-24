@@ -363,6 +363,8 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, 0xd033, 0UL) == 1); // firmware screen origin only, never a fabricated GPU match
     CHECK(ioctl(fd, 0xd034, 0UL) == 1); // actual NVOC private probe catalog, not full RM/engine init
     CHECK(capability_metadata_checks(fd,no_gpu)==0);
+    CHECK(ioctl(fd,0xd03f,0UL)==1); // honest optional-service absence: no enterprise/FD/peer grants
+    CHECK(ioctl(fd,0xd03f,1UL)==-1 && errno==EINVAL);
     CHECK(ioctl(fd,0xd040,0UL)==1); // real completed probe/control lifecycle only; no full RM state
     CHECK(ioctl(fd,0xd040,1UL)==-1 && errno==EINVAL);
     CHECK(ioctl(fd,0xd03d,0UL)==1); // idle private page pool vs live/pinned allocations; no peer DMA/coherent GPU claim
