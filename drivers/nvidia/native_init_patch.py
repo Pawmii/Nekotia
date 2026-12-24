@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate small native startup-library failure-unwind derivatives.
+"""Generate small native startup-library and platform-table derivatives.
 
 Only these verified 620.73.04 open-source compilation units are copied.
 Original pinned source files/archives are never modified. The test hook
@@ -21,6 +21,8 @@ UNITS = {
                 "03c9b5a1d79ded64b53f2fd069d2e20a9ecb889ec6f89f1d18ff851482c1c624"),
     "nvlog_printf.c": ("src/kernel/diagnostics/nvlog_printf.c",
                        "9dc3b7e985b9979c00338c5f764fee6fccb688d97252d3ae18142b911b9f63b6"),
+    "os_stubs.c": ("src/kernel/os/os_stubs.c",
+                   "f2a170a49b0d78e2d5e7f2362a02067b83fadaf9887ee4b320f5bf947fb4e432"),
 }
 
 
@@ -454,8 +456,51 @@ def nvlog_printf_derivative(source):
     return source, changes
 
 
+
+def os_stubs_derivative(source):
+    changes = []
+    def replace(old, new, name):
+        nonlocal source
+        source = exact(source, old, new, name, changes)
+    replace('#include "os/os.h"\n',
+            '#include "os/os.h"\n#include "mcfg_os.h"\n',
+            "actual native immutable-compatible-MCFG service declarations")
+    replace("""NV_STATUS osGetAcpiTable(
+    NvU32         tableSignature,
+    void         **ppTable,
+    NvU32         tableSize,
+    NvU32        *retSize
+)
+{
+    return NV_ERR_NOT_SUPPORTED;
+}
+
+NV_STATUS osInitGetAcpiTable(void)
+{
+    return NV_ERR_NOT_SUPPORTED;
+}""",
+            """NV_STATUS osGetAcpiTable(
+    NvU32         tableSignature,
+    void         **ppTable,
+    NvU32         tableSize,
+    NvU32        *retSize
+)
+{
+    return neko_nv_mcfg_os_get(tableSignature, ppTable, tableSize, retSize);
+}
+
+NV_STATUS osInitGetAcpiTable(void)
+{
+    // Only an actually supported immutable firmware MCFG table. This
+    // does not authorize direct ECAM access or arbitrary physical scans.
+    return neko_nv_mcfg_os_init();
+}""",
+            "replace only actual default-unavailable ACPI size/copy API with verified native MCFG contract")
+    return source, changes
+
+
 def generate(source, out, verify):
-    result = {"vendor_version": VERSION, "purpose": "native TLS/thread-state and NvLog/DBG allocation failure ownership",
+    result = {"vendor_version": VERSION, "purpose": "native TLS/thread-state and NvLog/DBG failure ownership; immutable MCFG copy contract",
               "generator_sha256": digest(Path(__file__).read_bytes()), "units": []}
     generated = {}
     for name, (relative, expected) in UNITS.items():
@@ -464,7 +509,8 @@ def generate(source, out, verify):
         if actual != expected:
             raise RuntimeError(f"pinned {VERSION} source checksum mismatch: {relative}")
         change = {"tls.c": tls_derivative, "thread_state.c": thread_derivative,
-                  "nvlog.c": nvlog_derivative, "nvlog_printf.c": nvlog_printf_derivative}[name]
+                  "nvlog.c": nvlog_derivative, "nvlog_printf.c": nvlog_printf_derivative,
+                  "os_stubs.c": os_stubs_derivative}[name]
         actual_source, changes = change(original.decode("utf-8"))
         derivative = actual_source.encode("utf-8")
         if (out / name).resolve() == (source / relative).resolve():
@@ -478,7 +524,7 @@ def generate(source, out, verify):
         for name, content in generated.items():
             if (out / name).read_bytes() != content:
                 raise RuntimeError(f"native derivative/source manifest mismatch: {name}")
-        print("verified exact pinned native startup-library derivatives")
+        print("verified exact pinned native startup-library and platform-table derivatives")
     else:
         out.mkdir(parents=True, exist_ok=True)
         for name, content in generated.items():

@@ -20,6 +20,8 @@ KERNEL_LDFLAGS += -u _ZN4neko3vfs11check_ownedEPKcPKvj -u _ZN4neko3vfs11mkdir_ow
 KERNEL_LDFLAGS += -u _ZN4neko3vfs20check_owned_per_openEPNS0_4FileEPKcPKNS0_16PerOpenDeviceOpsEPKvj -u _ZN4neko3vfs20open_per_open_objectEPKNS0_16PerOpenDeviceOpsEPvjRPNS0_4FileE -u _ZN4neko3vfs28create_owned_per_open_deviceEPKcPKNS0_16PerOpenDeviceOpsEPvPKvRj
 KERNEL_LDFLAGS += -u _ZN4neko12system_facts12low_power_s0Ev -u _ZN4neko12system_facts15parser_selftestEv -u _ZN4neko12system_facts16notebook_chassisEv -u _ZN4neko12system_facts23acpi_inventory_completeEv -u _ZN4neko3pci18inventory_completeEv
 KERNEL_LDFLAGS += -u _ZN4neko14acpi_namespace6reportEv
+# Exact trusted firmware copy service, no physical mapping interface.
+KERNEL_LDFLAGS += -u _ZN4neko9acpi_mcfg5stateEv -u _ZN4neko9acpi_mcfg4copyERNS0_5TableE -u _ZN4neko9acpi_mcfg8selftestEv
 # Native harmless File/ref fixture only; no vendor cap fd or issuer exports.
 KERNEL_LDFLAGS += -u _ZN4neko10capability13fixture_checkEPNS_3vfs4FileES3_
 KERNEL_LDFLAGS += -u _ZN4neko4proc19fd_diagnostic_checkEm -u _ZN4neko4proc18fd_diagnostic_stepEm -u _ZN4neko4proc25fd_reservation_diagnosticEm
@@ -109,6 +111,7 @@ $(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o &: $(NV_ROOT)/.ready drivers/nvidia/rm.m
         drivers/nvidia/rng_os.c drivers/nvidia/rng_os.h \
         drivers/nvidia/memory_stats_os.c drivers/nvidia/memory_stats_os.h \
         drivers/nvidia/acpi_namespace_os.c drivers/nvidia/acpi_namespace_os.h \
+        drivers/nvidia/mcfg_os.c drivers/nvidia/mcfg_os.h \
         drivers/nvidia/optional_platform_os.c drivers/nvidia/optional_platform_os.h \
         drivers/nvidia/trace_os.c drivers/nvidia/trace_os.h \
         drivers/nvidia/cache_os.c drivers/nvidia/cache_os.h \
@@ -190,7 +193,11 @@ $(MOD)/nvidia.user_pages.o: drivers/nvidia/user_pages_os.cpp drivers/nvidia/user
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
-$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/user_pages_os.h runtime/include/neko/user_pin.hpp runtime/include/neko/capability.hpp drivers/nvidia/temp_file_os.h drivers/nvidia/device_facts_os.h drivers/nvidia/cache_os.h drivers/nvidia/trace_os.h drivers/nvidia/optional_platform_os.h drivers/nvidia/acpi_namespace_os.h drivers/nvidia/memory_stats_os.h drivers/nvidia/rng_os.h drivers/nvidia/sys_platform.h drivers/nvidia/caps_os.h drivers/nvidia/cc_platform.h drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/native_init_patch.h drivers/nvidia/rm_start_hal.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h drivers/nvidia/spdm_os.h drivers/nvidia/spdm_x509_os.h drivers/nvidia/dma_topology.h drivers/nvidia/process_os.h drivers/nvidia/screen_os.h drivers/nvidia/platform_os.h
+$(MOD)/nvidia.mcfg_os.o: drivers/nvidia/mcfg_os.cpp drivers/nvidia/mcfg_os.h runtime/include/neko/acpi_mcfg.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
+
+$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/mcfg_os.h drivers/nvidia/user_pages_os.h runtime/include/neko/user_pin.hpp runtime/include/neko/capability.hpp drivers/nvidia/temp_file_os.h drivers/nvidia/device_facts_os.h drivers/nvidia/cache_os.h drivers/nvidia/trace_os.h drivers/nvidia/optional_platform_os.h drivers/nvidia/acpi_namespace_os.h drivers/nvidia/memory_stats_os.h drivers/nvidia/rng_os.h drivers/nvidia/sys_platform.h drivers/nvidia/caps_os.h drivers/nvidia/cc_platform.h drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/native_init_patch.h drivers/nvidia/rm_start_hal.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h drivers/nvidia/spdm_os.h drivers/nvidia/spdm_x509_os.h drivers/nvidia/dma_topology.h drivers/nvidia/process_os.h drivers/nvidia/screen_os.h drivers/nvidia/platform_os.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
@@ -198,7 +205,7 @@ $(MOD)/nvidia.fw.o: drivers/nvidia/firmware.cpp drivers/nvidia/bridge.h drivers/
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -I$(MONO) -c $< -o $@
 
-NV_DRIVER_OBJECTS := $(addprefix $(MOD)/,nvidia.o nvidia.fw.o nvidia.port.o nvidia.os.o nvidia.pages.o nvidia.pci.o nvidia.irq.o nvidia.mmio.o nvidia.file_state.o nvidia.dma_topology.o nvidia.process_os.o nvidia.screen.o nvidia.platform_os.o nvidia.cc_platform.o nvidia.caps_os.o nvidia.sys_platform.o nvidia.rng_os.o nvidia.acpi_namespace_os.o nvidia.temp_file_os.o nvidia.user_pages.o)
+NV_DRIVER_OBJECTS := $(addprefix $(MOD)/,nvidia.o nvidia.fw.o nvidia.port.o nvidia.os.o nvidia.pages.o nvidia.pci.o nvidia.irq.o nvidia.mmio.o nvidia.file_state.o nvidia.dma_topology.o nvidia.process_os.o nvidia.screen.o nvidia.platform_os.o nvidia.cc_platform.o nvidia.caps_os.o nvidia.sys_platform.o nvidia.rng_os.o nvidia.acpi_namespace_os.o nvidia.temp_file_os.o nvidia.user_pages.o nvidia.mcfg_os.o)
 $(MOD)/nvidia.prelink $(MOD)/nvidia.drv: $(NV_DRIVER_OBJECTS)
 
 # Build an intentionally non-shippable full vendor closure, with the same
@@ -224,7 +231,7 @@ $(NV_NATIVE_AUDIT)/nvidia.rm_work_os.o: drivers/nvidia/rm_work_os.cpp drivers/nv
 
 # Original adapter C objects prior to the release links' section GC. Keep
 # these separate from vendor source units and from actual retained exports.
-NV_RAW_ADAPTERS := $(addprefix $(NV_RM)/_out/neko/,bridge.o osapi-native.o kernel-gsp-native.o nvlog-printf-native.o nvlog-native.o nvassert-early.o log_format.o log_sink.o port.o pages.o gsp.o rm_start.o tls-native.o thread-state-native.o rm_start_hal.o log_boot.o registry_boot.o pci.o mmio.o adapter_state.o nvlink_os.o process_os.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o optional_platform_os.o trace_os.o cache_os.o device_facts_os.o temp_file_os.o user-pages-diag.o spdm_os.o spdm_x509_os.o mbedtls-aes.o mbedtls-block_cipher.o mbedtls-gcm.o mbedtls-md.o mbedtls-sha256.o mbedtls-sha512.o mbedtls-hkdf.o mbedtls-constant_time.o mbedtls-platform_util.o mbedtls-asn1parse.o mbedtls-base64.o mbedtls-asn1write.o mbedtls-x509.o mbedtls-x509_crt.o mbedtls-oid.o mbedtls-pk.o mbedtls-pkparse.o mbedtls-pk_wrap.o mbedtls-pk_ecc.o mbedtls-bignum.o mbedtls-bignum_core.o mbedtls-bignum_mod.o mbedtls-bignum_mod_raw.o mbedtls-rsa.o mbedtls-rsa_alt_helpers.o mbedtls-ecp.o mbedtls-ecp_curves.o mbedtls-ecp_curves_new.o mbedtls-ecdsa.o mbedtls-ecdh.o)
+NV_RAW_ADAPTERS := $(addprefix $(NV_RM)/_out/neko/,bridge.o osapi-native.o kernel-gsp-native.o nvlog-printf-native.o nvlog-native.o os-stubs-native.o mcfg_os.o nvassert-early.o log_format.o log_sink.o port.o pages.o gsp.o rm_start.o tls-native.o thread-state-native.o rm_start_hal.o log_boot.o registry_boot.o pci.o mmio.o adapter_state.o nvlink_os.o process_os.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o optional_platform_os.o trace_os.o cache_os.o device_facts_os.o temp_file_os.o user-pages-diag.o spdm_os.o spdm_x509_os.o mbedtls-aes.o mbedtls-block_cipher.o mbedtls-gcm.o mbedtls-md.o mbedtls-sha256.o mbedtls-sha512.o mbedtls-hkdf.o mbedtls-constant_time.o mbedtls-platform_util.o mbedtls-asn1parse.o mbedtls-base64.o mbedtls-asn1write.o mbedtls-x509.o mbedtls-x509_crt.o mbedtls-oid.o mbedtls-pk.o mbedtls-pkparse.o mbedtls-pk_wrap.o mbedtls-pk_ecc.o mbedtls-bignum.o mbedtls-bignum_core.o mbedtls-bignum_mod.o mbedtls-bignum_mod_raw.o mbedtls-rsa.o mbedtls-rsa_alt_helpers.o mbedtls-ecp.o mbedtls-ecp_curves.o mbedtls-ecp_curves_new.o mbedtls-ecdsa.o mbedtls-ecdh.o)
 .PHONY: audit-native-rm
 audit-native-rm: $(MOD)/nvidia.sys $(MOD)/nvidia.prelink $(NV_ROOT)/.ready $(NV_NATIVE_AUDIT)/nvidia.rm_work_os.o
 	@mkdir -p $(NV_NATIVE_VENDOR)

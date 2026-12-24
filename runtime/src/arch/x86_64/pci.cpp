@@ -301,6 +301,13 @@ void init() {
     }
 }
 
+bool matches_single_boot_ecam(uint64_t phys, uint16_t segment, uint8_t start_bus, uint8_t end_bus) {
+    // Boot builds this immutable registry before driver loading. No access
+    // to config space, BARs or ECAM pages is needed for this equality test.
+    return g_ecam_inventory_valid && g_ecam_count == 1 &&
+           g_ecam[0].phys == phys && g_ecam[0].segment == segment &&
+           g_ecam[0].start_bus == start_bus && g_ecam[0].end_bus == end_bus;
+}
 bool uses_ecam() { return g_ecam_count > 0; }
 uint32_t count() { return g_count; }
 bool inventory_complete() { return g_inventory_valid; }

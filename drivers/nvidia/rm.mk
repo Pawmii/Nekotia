@@ -25,15 +25,20 @@ $(OUTPUTDIR)/kernel-gsp-native.o: $(OUTPUTDIR)/kernel-gsp-keep.o $(NEKO_NV)/rm.m
 	llvm-nm --defined-only $@ | grep -Eq ' T _kgspFwContainerGetSection$$'
 	llvm-nm --defined-only $@ | grep -Eq ' T _kgspFwContainerVerifyVersion$$'
 
-# Exactly the version-pinned open vendor startup-library derivatives.
+# Exactly the version-pinned open vendor startup-library and table derivatives.
 # Generate into selected output only, never modify the verified source.
 NEKO_INIT_SRC := $(OUTPUTDIR)/native-init-src
-$(NEKO_INIT_SRC)/tls.c $(NEKO_INIT_SRC)/thread_state.c $(NEKO_INIT_SRC)/nvlog.c $(NEKO_INIT_SRC)/nvlog_printf.c $(NEKO_INIT_SRC)/manifest.json &: $(NEKO_NV)/native_init_patch.py $(NEKO_NV)/native_init_patch.h src/libraries/tls/tls.c src/kernel/core/thread_state.c src/kernel/diagnostics/nvlog.c src/kernel/diagnostics/nvlog_printf.c
+$(NEKO_INIT_SRC)/tls.c $(NEKO_INIT_SRC)/thread_state.c $(NEKO_INIT_SRC)/nvlog.c $(NEKO_INIT_SRC)/nvlog_printf.c $(NEKO_INIT_SRC)/os_stubs.c $(NEKO_INIT_SRC)/manifest.json &: $(NEKO_NV)/native_init_patch.py $(NEKO_NV)/native_init_patch.h $(NEKO_NV)/mcfg_os.h src/libraries/tls/tls.c src/kernel/core/thread_state.c src/kernel/diagnostics/nvlog.c src/kernel/diagnostics/nvlog_printf.c src/kernel/os/os_stubs.c
 	python3 -I $(NEKO_NV)/native_init_patch.py --source $(CURDIR) --out $(NEKO_INIT_SRC)
 
 $(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_INIT_SRC)/nvlog.c,$(OUTPUTDIR)/nvlog-native.o))
 $(OUTPUTDIR)/nvlog-native.o: CFLAGS += -I$(NEKO_NV)
 $(OUTPUTDIR)/nvlog-native.o: $(NEKO_INIT_SRC)/manifest.json $(NEKO_NV)/native_init_patch.h
+$(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_INIT_SRC)/os_stubs.c,$(OUTPUTDIR)/os-stubs-native.o))
+$(OUTPUTDIR)/os-stubs-native.o: CFLAGS += -I$(NEKO_NV)
+$(OUTPUTDIR)/os-stubs-native.o: $(NEKO_INIT_SRC)/manifest.json $(NEKO_NV)/mcfg_os.h
+$(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/mcfg_os.c))
+$(OUTPUTDIR)/mcfg_os.o: $(NEKO_NV)/mcfg_os.h
 $(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_INIT_SRC)/nvlog_printf.c,$(OUTPUTDIR)/nvlog-printf-keep.o))
 $(OUTPUTDIR)/nvlog-printf-keep.o: $(NEKO_INIT_SRC)/manifest.json $(NEKO_NV)/native_init_patch.h
 $(OUTPUTDIR)/nvlog-printf-keep.o: CFLAGS += -I$(NEKO_NV) -DnvDbg_Printf=neko_nv_vendor_dbg_printf -DnvDbg_vPrintf=neko_nv_vendor_dbg_vprintf
@@ -102,7 +107,7 @@ $(OUTPUTDIR)/user-pages-diag.o: $(NEKO_NV)/user_pages_os.h
 include $(NEKO_NV)/mbedtls.mk
 # coreInitializeRm -> sysConstruct -> threadStateGlobalAlloc. Retain only this
 # real prerequisite, not unresolved GPU/OBJSYS or full RM startup entry points.
-RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread-state-native.o tls-native.o map.o os_init.o system.o log_boot.o nvlog-printf-native.o nvlog-native.o registry_boot.o registry.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o process_os.o rm_start_hal.o runtime.o g_object_nvoc.o g_hal_mgr_nvoc.o g_hal_nvoc.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o optional_platform_os.o trace_os.o cache_os.o device_facts_os.o temp_file_os.o user-pages-diag.o)
+RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread-state-native.o tls-native.o map.o os_init.o system.o log_boot.o nvlog-printf-native.o nvlog-native.o os-stubs-native.o mcfg_os.o registry_boot.o registry.o os.o gpu_mgr.o nvlink_os.o nvlink_lib_mgmt.o nvlink_lock.o adapter_state.o process_os.o rm_start_hal.o runtime.o g_object_nvoc.o g_hal_mgr_nvoc.o g_hal_nvoc.o screen_os.o platform_os.o cc_platform.o caps_os.o sys_platform.o rng_os.o memory_stats_os.o acpi_namespace_os.o optional_platform_os.o trace_os.o cache_os.o device_facts_os.o temp_file_os.o user-pages-diag.o)
 PORT_OBJS := $(call BUILD_OBJECT_LIST,$(filter src/libraries/nvport/%.c,$(SRCS)))
 $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/gsp.o $(OUTPUTDIR)/kernel-gsp-native.o $(OUTPUTDIR)/nvassert-early.o $(OUTPUTDIR)/nvstatus.o $(OUTPUTDIR)/osapi-native.o $(OUTPUTDIR)/pci.o $(OUTPUTDIR)/mmio.o $(RM_THREAD_OBJS) $(PORT_OBJS) $(NEKO_SPDM_OBJS) $(NEKO_NV)/rm.mk
 	$(LD) -r --gc-sections $(NV_PROBE_ROOTS) -u neko_nv_port_start -u neko_nv_port_stop -u neko_nv_port_check \
@@ -148,6 +153,7 @@ $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)
 		-u neko_nv_sys_platform_check -u os_is_nvswitch_present -u nv_platform_supports_s0ix -u nv_is_chassis_notebook \
 		-u nv_acpi_is_battery_present -u nv_acpi_ddc_method -u nv_acpi_dod_method -u nv_acpi_dsm_method -u nv_acpi_mux_method -u nv_acpi_rom_method \
 		-u neko_nv_acpi_namespace_check -u neko_nv_acpi_static_config_ready -u neko_nv_acpi_static_config_check -u osInitSystemStaticConfig \
+		-u osInitGetAcpiTable -u osGetAcpiTable -u neko_nv_mcfg_check \
 		-u neko_nv_optional_platform_check -u os_cgroup_implementation -u os_cgroup_for_pid -u os_cgroup_get_from_fd -u os_cgroup_parent -u os_dmem_cgroup_state_evict_valuable \
 		-u os_is_grid_supported -u os_get_grid_csp_support -u os_call_vgpu_vfio -u os_device_vm_present -u os_inject_vgx_msi \
 		-u os_dma_buf_enabled -u os_imex_channel_is_supported -u os_imex_channel_count -u os_imex_channel_get \

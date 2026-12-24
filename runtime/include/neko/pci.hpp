@@ -34,6 +34,10 @@ constexpr uint32_t kMaxDevices = 64;
 
 // Configuration space access mechanisms, filled from the MCFG before init().
 void add_ecam(uint64_t phys, uint16_t segment, uint8_t start_bus, uint8_t end_bus);
+// Read-only exact comparison against the accepted boot ECAM descriptor.
+// This does not access PCI or grant ownership; only the single-window
+// native MCFG copy profile needs it.
+bool matches_single_boot_ecam(uint64_t phys, uint16_t segment, uint8_t start_bus, uint8_t end_bus);
 void init();  // scans every bus (needs the VMM for ECAM)
 
 bool uses_ecam();

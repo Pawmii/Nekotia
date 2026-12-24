@@ -7,6 +7,7 @@
 #include <neko/acpi_namespace.hpp>
 #include <neko/pci.hpp>
 #include <neko/dma_topology.hpp>
+#include <neko/acpi_mcfg.hpp>
 #include <neko/system_facts.hpp>
 
 namespace neko::acpi_namespace {
@@ -90,6 +91,13 @@ Topology topo{};
 bool root_complete = false, dmar_seen = false, ivrs_seen = false, topology_invalid = false;
 system_facts::Fact s0_idle = system_facts::Fact::Unknown;
 
+// Boot publishes at most one bounded, actual checksum-verified snapshot.
+// This is independent of AML availability and of DMA remapping policy.
+acpi_mcfg::Table mcfg_snapshot{};
+acpi_mcfg::State mcfg_state = acpi_mcfg::State::Unknown;
+bool mcfg_sealed = false;
+
+
 uint16_t u16(const uint8_t* p) { uint16_t v; mem::copy(&v, p, 2); return v; }
 uint32_t u32(const uint8_t* p) { uint32_t v; mem::copy(&v, p, 4); return v; }
 uint64_t u64(const uint8_t* p) { uint64_t v; mem::copy(&v, p, 8); return v; }
@@ -163,6 +171,103 @@ bool parse_madt(const Madt* madt, MadtInfo& out) {
     }
     return true;
 }
+acpi_mcfg::State classify_mcfg(const uint8_t* p, uint32_t n) {
+    using State = acpi_mcfg::State;
+    constexpr uint32_t header = sizeof(SdtHeader) + 8;
+    if (!p || n < header || n > kMaxTable || !sig(reinterpret_cast<const char*>(p), "MCFG") ||
+        u32(p + 4) != n || !checksum_ok(p, n) || (n - header) % 16 || n == header)
+        return State::Invalid;
+    for (uint32_t i = sizeof(SdtHeader); i < header; ++i)
+        if (p[i]) return State::Invalid;
+    // Do not infer vendor support from broader native PCI syntax. The
+    // pinned consumer expands start>=end to bus255 and collapses entries
+    // for an existing segment. Only the proven single segment0/start0
+    // compatible window is offered through the copied-table interface.
+    if (n != acpi_mcfg::kBytes || p[8] != 1) return State::UnsupportedLayout;
+    const uint8_t* a = p + header;
+    const uint64_t base = u64(a);
+    const uint16_t segment = u16(a + 8);
+    const uint8_t start = a[10], end = a[11];
+    if (!base || (base & ((1ull << 20) - 1)) || end < start || u32(a + 12))
+        return State::Invalid;
+    const uint64_t span = (uint64_t(end) - start + 1) << 20;
+    if (base >= kPhysLimit || span > kPhysLimit - base) return State::Invalid;
+    return segment == 0 && start == 0 && end > 0 ? State::Ready : State::UnsupportedLayout;
+}
+
+bool mcfg_matches_boot() {
+    const uint8_t* p = mcfg_snapshot.bytes;
+    if (classify_mcfg(p, sizeof(mcfg_snapshot.bytes)) != acpi_mcfg::State::Ready) return false;
+    constexpr uint32_t header = sizeof(SdtHeader) + 8;
+    const uint8_t* a = p + header;
+    return pci::matches_single_boot_ecam(u64(a), u16(a + 8), a[10], a[11]);
+}
+
+void seal_mcfg(bool seen, bool duplicate) {
+    using State = acpi_mcfg::State;
+    // Completeness is necessary to rule out an unseen/conflicting MCFG.
+    // Known malformed/duplicate evidence remains Invalid; otherwise a
+    // partial root never publishes a copy or an apparent absence.
+    if (duplicate || mcfg_state == State::Invalid) mcfg_state = State::Invalid;
+    else if (!root_complete) mcfg_state = State::Unknown;
+    else if (!seen) mcfg_state = State::Absent;
+    else if (mcfg_state == State::Ready && !mcfg_matches_boot()) mcfg_state = State::Invalid;
+    if (mcfg_state != State::Ready) mem::set(mcfg_snapshot.bytes, 0, sizeof(mcfg_snapshot.bytes));
+    mcfg_sealed = true;
+}
+
+// Pure source-format fixtures only. No input fixture is ever installed as
+// an ECAM window or returned from the actual firmware snapshot.
+bool mcfg_classifier_check() {
+    using State = acpi_mcfg::State;
+    uint8_t p[76]{};
+    constexpr uint32_t header = sizeof(SdtHeader) + 8;
+    auto put32 = [&](uint32_t offset, uint32_t v) { mem::copy(p + offset, &v, sizeof(v)); };
+    auto put64 = [&](uint32_t offset, uint64_t v) { mem::copy(p + offset, &v, sizeof(v)); };
+    auto fixsum = [&](uint32_t bytes) {
+        put32(4, bytes);
+        p[9] = 0;
+        uint8_t sum = 0;
+        for (uint32_t i = 0; i < bytes; ++i) sum = uint8_t(sum + p[i]);
+        p[9] = uint8_t(0 - sum);
+    };
+    auto make = [&]() {
+        mem::set(p, 0, sizeof(p));
+        mem::copy(p, "MCFG", 4);
+        p[8] = 1;
+        put64(header, 0xe0000000ull);
+        p[header + 11] = 255;
+        fixsum(acpi_mcfg::kBytes);
+    };
+    auto expect = [&](State expected) { return classify_mcfg(p, acpi_mcfg::kBytes) == expected; };
+    make();
+    if (!expect(State::Ready)) return false;
+    p[10] ^= 1;
+    if (!expect(State::Invalid)) return false;
+    make(); p[0] = 'X'; fixsum(acpi_mcfg::kBytes);
+    if (!expect(State::Invalid)) return false;
+    make(); p[36] = 1; fixsum(acpi_mcfg::kBytes);
+    if (!expect(State::Invalid)) return false;
+    make(); p[header + 12] = 1; fixsum(acpi_mcfg::kBytes);
+    if (!expect(State::Invalid)) return false;
+    make(); put64(header, 0xe0000001ull); fixsum(acpi_mcfg::kBytes);
+    if (!expect(State::Invalid)) return false;
+    make(); put64(header, kPhysLimit - (1ull << 20)); fixsum(acpi_mcfg::kBytes);
+    if (!expect(State::Invalid)) return false;
+    make(); p[header + 10] = 1; p[header + 11] = 0; fixsum(acpi_mcfg::kBytes);
+    if (!expect(State::Invalid)) return false;
+    make(); p[header + 11] = 0; fixsum(acpi_mcfg::kBytes);
+    if (!expect(State::UnsupportedLayout)) return false;
+    make(); p[header + 8] = 1; fixsum(acpi_mcfg::kBytes);
+    if (!expect(State::UnsupportedLayout)) return false;
+    make(); p[header + 10] = 1; fixsum(acpi_mcfg::kBytes);
+    if (!expect(State::UnsupportedLayout)) return false;
+    make(); fixsum(61);
+    if (classify_mcfg(p, 61) != State::Invalid) return false;
+    make(); mem::copy(p + acpi_mcfg::kBytes, p + header, 16); fixsum(sizeof(p));
+    return classify_mcfg(p, sizeof(p)) == State::UnsupportedLayout;
+}
+
 bool parse_mcfg(const SdtHeader* h) {
     if (h->length < sizeof(SdtHeader) + 8 || (h->length - sizeof(SdtHeader) - 8) % 16) return false;
     auto* p = reinterpret_cast<const uint8_t*>(h) + sizeof(SdtHeader) + 8;
@@ -557,10 +662,15 @@ bool parser_selftest() {
 } // namespace
 
 bool acpi_init(void* rsdp_ptr, uint64_t hhdm, MadtInfo& out) {
+    // A successfully parsed boot inventory is never replaced while trusted
+    // kernel consumers might hold its copy contract.
+    if (mcfg_sealed) return false;
     deadline::arch::publish_hpet({}, false);
     root_complete = dmar_seen = ivrs_seen = topology_invalid = false;
     topo = {};
     s0_idle = system_facts::Fact::Unknown;
+    mcfg_state = acpi_mcfg::State::Unknown;
+    mem::set(mcfg_snapshot.bytes, 0, sizeof(mcfg_snapshot.bytes));
     if (!rsdp_ptr) return false;
     // Limine base revision 3 hands over a physical address; older ones a virtual one.
     uint64_t addr = reinterpret_cast<uint64_t>(rsdp_ptr);
@@ -590,6 +700,7 @@ bool acpi_init(void* rsdp_ptr, uint64_t hhdm, MadtInfo& out) {
     if (entries > kMaxRootEntries) entries = kMaxRootEntries;
     auto* list = reinterpret_cast<const uint8_t*>(root) + sizeof(SdtHeader);
     bool madt = false, fadt_seen = false, hpet_seen = false, hpet_valid = true;
+    bool mcfg_seen = false, mcfg_duplicate = false;
     deadline::arch::HpetDescription hpet{};
     uint32_t child_bytes = 0;
     for (size_t i = 0; i < entries; ++i) {
@@ -597,6 +708,11 @@ bool acpi_init(void* rsdp_ptr, uint64_t hhdm, MadtInfo& out) {
         const SdtHeader* head = map_header(table_phys, hhdm);
         if (!head) { root_complete = false; continue; }
         bool dmar = sig(head->signature, "DMAR"), ivrs = sig(head->signature, "IVRS");
+        const bool mcfg = sig(head->signature, "MCFG");
+        if (mcfg) {
+            mcfg_duplicate |= mcfg_seen;
+            mcfg_seen = true;
+        }
         if ((dmar && dmar_seen) || (ivrs && ivrs_seen)) topology_invalid = true;
         dmar_seen |= dmar; ivrs_seen |= ivrs;
         // Limit the aggregate work on unneeded optional firmware tables; never
@@ -612,12 +728,26 @@ bool acpi_init(void* rsdp_ptr, uint64_t hhdm, MadtInfo& out) {
         if (!h) {
             root_complete = false;
             topology_invalid |= dmar || ivrs;
+            if (mcfg) mcfg_state = acpi_mcfg::State::Invalid;
             continue;
         }
+        if (mcfg && !sig(h->signature, "MCFG")) mcfg_state = acpi_mcfg::State::Invalid;
         if (sig(h->signature, "APIC") && !madt) {
             MadtInfo parsed{};
             if (parse_madt(reinterpret_cast<const Madt*>(h), parsed)) { out = parsed; madt = true; }
         } else if (sig(h->signature, "MCFG")) {
+            // Keep ordinary PCI parsing unchanged. Copy only the actual
+            // checked compatible table, before firmware/boot reclamation.
+            if (!mcfg || !mcfg_seen) {
+                // Inconsistent header/full-table observation cannot
+                // establish uniqueness or a stable vendor snapshot.
+                mcfg_state = acpi_mcfg::State::Invalid;
+            } else if (!mcfg_duplicate && mcfg_state != acpi_mcfg::State::Invalid) {
+                auto* data = reinterpret_cast<const uint8_t*>(h);
+                mcfg_state = classify_mcfg(data, h->length);
+                if (mcfg_state == acpi_mcfg::State::Ready)
+                    mem::copy(mcfg_snapshot.bytes, data, sizeof(mcfg_snapshot.bytes));
+            }
             if (!parse_mcfg(h)) root_complete = false;
         } else if (sig(h->signature,"FACP")) {
             s0_idle = fadt_seen ? system_facts::Fact::Unknown :
@@ -637,10 +767,36 @@ bool acpi_init(void* rsdp_ptr, uint64_t hhdm, MadtInfo& out) {
             }
         }
     }
+    seal_mcfg(mcfg_seen, mcfg_duplicate);
     deadline::arch::publish_hpet(hpet, root_complete && hpet_valid);
     return madt && out.ioapic_count > 0;
 }
 } // namespace neko::arch
+
+namespace neko::acpi_mcfg {
+State state() {
+    if (!arch::mcfg_sealed) return State::Unknown;
+    State result = arch::mcfg_state;
+    if (result == State::Ready && !arch::mcfg_matches_boot()) return State::Invalid;
+    return result;
+}
+bool copy(Table& out) {
+    if (state() != State::Ready) return false;
+    mem::copy(out.bytes, arch::mcfg_snapshot.bytes, sizeof(out.bytes));
+    return true;
+}
+bool selftest() {
+    if (!arch::mcfg_classifier_check()) return false;
+    Table actual{};
+    mem::set(actual.bytes, 0x5a, sizeof(actual.bytes));
+    if (state() == State::Ready)
+        return copy(actual) && arch::classify_mcfg(actual.bytes, sizeof(actual.bytes)) == State::Ready &&
+               mem::compare(actual.bytes, arch::mcfg_snapshot.bytes, sizeof(actual.bytes)) == 0;
+    if (copy(actual)) return false;
+    for (auto byte : actual.bytes) if (byte != 0x5a) return false;
+    return true;
+}
+} // namespace neko::acpi_mcfg
 
 namespace neko::dma_topology {
 FirmwareInfo firmware() { return arch::firmware_info(); }

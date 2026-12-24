@@ -220,6 +220,8 @@ COMPILED_REPLACEMENTS = {
               ("tlsInitialize", "tlsShutdown", "neko_nv_tls_native_refs", "neko_nv_tls_native_idle")),
     "thread_state.o": ("thread-state-native.o", "thread_state.c",
                        ("threadStateGlobalAlloc", "threadStateGlobalFree", "neko_nv_thread_native_idle")),
+    "os_stubs.o": ("os-stubs-native.o", "os_stubs.c",
+                   ("osInitGetAcpiTable", "osGetAcpiTable")),
 }
 
 # Exact verified input and generated source provenance for the native
@@ -234,6 +236,8 @@ NATIVE_INIT_HASHES = {
         "03c9b5a1d79ded64b53f2fd069d2e20a9ecb889ec6f89f1d18ff851482c1c624"),
     "nvlog-printf-native.o": ("nvlog_printf.c", "src/kernel/diagnostics/nvlog_printf.c",
         "9dc3b7e985b9979c00338c5f764fee6fccb688d97252d3ae18142b911b9f63b6"),
+    "os-stubs-native.o": ("os_stubs.c", "src/kernel/os/os_stubs.c",
+        "f2a170a49b0d78e2d5e7f2362a02067b83fadaf9887ee4b320f5bf947fb4e432"),
 }
 
 
@@ -244,7 +248,7 @@ def native_init_provenance(manifest, source_dir, raw_by_name):
             raise RuntimeError("pinned derivative manifest without derivative providers")
         return {}
     if selected != set(NATIVE_INIT_HASHES) or not manifest:
-        raise RuntimeError("all verified native startup-library derivatives and provenance required")
+        raise RuntimeError("all verified native startup-library and platform-table derivatives and provenance required")
     data = json.loads(manifest.read_text())
     if data.get("vendor_version") != "620.73.04" or data.get("generator_sha256") != hashlib.sha256(
             (source_dir / "native_init_patch.py").read_bytes()).hexdigest():

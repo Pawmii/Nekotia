@@ -37,6 +37,7 @@
 #include "device_facts_os.h"
 #include "temp_file_os.h"
 #include "user_pages_os.h"
+#include "mcfg_os.h"
 
 using namespace neko;
 
@@ -571,6 +572,14 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             // Completed private NvLog/DBG fault/retry fixture and actual
             // live ownership. No failure injection after publication.
             return neko_nv_log_init_failure_status() ? 1 : proc::kErrIo;
+        case 0xd054: {
+            if (arg) return proc::kErrBadArgument;
+            if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
+            // Actual trusted MCFG copy or explicit unavailable. Never
+            // disclose firmware bytes, ECAM addresses or map config space.
+            const int result = neko_nv_mcfg_check();
+            return result < 0 ? proc::kErrIo : result;
+        }
         default: return proc::kErrNotSupported;
     }
 }
