@@ -32,19 +32,6 @@ uint32_t neko_nv_gsp_image_size(const void *data, uint32_t size)
     return (uint32_t)imageSize;
 }
 
-// Before the complete RM logger exists, emit the originating function and line
-// for NV_CHECK diagnostics, without interpreting untrusted formatting arguments.
-void nvDbg_Printf(const char *file, int line, const char *function, int level, const char *fmt, ...)
-{
-    neko_nv_log("[nvidia] ");
-    neko_nv_log(function);
-    neko_nv_log(" at ");
-    neko_nv_log(file);
-    neko_nv_log(":");
-    neko_nv_log_number(line);
-    neko_nv_log("\n");
-}
-
 // Native counterpart of the regular-page layout in kgspCreateRadix3_IMPL.
 // Each level is a region of 4 KiB pages and each table entry is a full 64-bit
 // address. The upstream implementation uses AT_GPU addresses; at this stage
