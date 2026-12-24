@@ -1379,6 +1379,235 @@ done:
     if (target>=0) close(target);
 }
 
+// Real ordinary event/timer counters, with bounded thread lifetime.
+// All descriptors and buffers are owned by this test process.
+struct counter_task {
+    int fd,writing,error;
+    uint64_t value;
+    ssize_t result;
+    atomic_uint started;
+    atomic_uint *go;
+};
+static void *counter_operation(void *arg) {
+    struct counter_task *t=arg;
+    atomic_store_explicit(&t->started,1,memory_order_release);
+    if (t->go) while (!atomic_load_explicit(t->go,memory_order_acquire)) sched_yield();
+    errno=0;
+    t->result=t->writing?write(t->fd,&t->value,sizeof(t->value)):read(t->fd,&t->value,sizeof(t->value));
+    t->error=t->result<0?errno:0;
+    return NULL;
+}
+static int counter_started(struct counter_task *t) {
+    for (unsigned ms=0;ms<1000;ms+=10) {
+        if (atomic_load_explicit(&t->started,memory_order_acquire)) return 1;
+        usleep(10000);
+    }
+    return 0;
+}
+static void counter_join(pthread_t thread,const char *stage) {
+    struct timespec deadline;
+    int e=clock_gettime(CLOCK_REALTIME,&deadline);
+    if (e) e=errno;
+    else {
+        deadline.tv_sec+=4;
+        e=pthread_timedjoin_np(thread,NULL,&deadline);
+    }
+    if (e) {
+        printf("  FAIL counter %s join: %d\n",stage,e);fflush(stdout);_Exit(1);
+    }
+}
+static int counter_poll_read(int fd,int timeout,uint64_t value) {
+    struct pollfd p={fd,POLLIN,0};
+    return poll(&p,1,timeout)==1 && (p.revents&POLLIN) && eventfd_value(fd,value);
+}
+static int counter_poll_ready(int fd,int timeout) {
+    struct pollfd p={fd,POLLIN,0};
+    return poll(&p,1,timeout)==1 && (p.revents&POLLIN);
+}
+
+static void event_counter_transactions(void) {
+    int fd=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK),sem=-1,blocking=-1,alias=-1;
+    const uint64_t max=UINT64_MAX-1;
+    uint64_t in[2]={3,0x7319},out[2]={0,0x9813};
+    int ok=fd>=0;
+    if (ok) {
+        ok=pair_flags(fd) && read(fd,out,sizeof(uint64_t))==-1 && errno==EAGAIN &&
+           write(fd,in,sizeof(uint64_t)-1)==-1 && errno==EINVAL &&
+           read(fd,out,sizeof(uint64_t)-1)==-1 && errno==EINVAL;
+        check(ok,"eventfd nonblocking empty and short-size rejection");
+        ok=write(fd,in,sizeof(in))==8 && read(fd,out,sizeof(out))==8 &&
+           out[0]==3 && out[1]==0x9813;
+        check(ok,"eventfd larger own buffers consume exactly one uint64 value");
+        uint64_t invalid=UINT64_MAX,one=1,zero=0;
+        ok=write(fd,&invalid,8)==-1 && errno==EINVAL && write(fd,&max,8)==8;
+        struct pollfd p={fd,POLLIN|POLLOUT,0};
+        ok=ok && poll(&p,1,0)==1 && (p.revents&POLLIN) && !(p.revents&POLLOUT) &&
+           write(fd,&one,8)==-1 && errno==EAGAIN && eventfd_value(fd,max);
+        p.revents=0;
+        ok=ok && poll(&p,1,0)==1 && (p.revents&POLLOUT) && !(p.revents&POLLIN) &&
+           write(fd,&zero,8)==8 && read(fd,out,8)==-1 && errno==EAGAIN;
+        check(ok,"eventfd bounded nonblocking overflow and real drain/capacity");
+    } else check(0,"eventfd fixture create");
+
+    sem=eventfd(2,EFD_CLOEXEC|EFD_NONBLOCK|EFD_SEMAPHORE);
+    ok=sem>=0 && eventfd_value(sem,1) && eventfd_value(sem,1) &&
+       read(sem,out,8)==-1 && errno==EAGAIN;
+    check(ok,"eventfd semaphore consumes exactly one real credit");
+    if (sem>=0) close(sem);
+
+    // Two synchronized ordinary nonblocking readers contend for just
+    // one actual credit. Exactly one may take it, the other gets EAGAIN.
+    if (fd>=0) {
+        uint64_t one=1;
+        atomic_uint go=0;
+        struct counter_task tasks[2]={{.fd=fd,.started=0,.go=&go},{.fd=fd,.started=0,.go=&go}};
+        pthread_t readers[2];
+        unsigned count=0;
+        ok=write(fd,&one,8)==8;
+        if (ok) for (;count<2;++count) if (pthread_create(&readers[count],NULL,counter_operation,&tasks[count])) break;
+        ok=ok && count==2;
+        for (unsigned i=0;i<count;++i) if (!counter_started(&tasks[i])) ok=0;
+        atomic_store_explicit(&go,1,memory_order_release);
+        for (unsigned i=0;i<count;++i) counter_join(readers[i],"competing eventfd reader");
+        unsigned taken=0,empty=0;
+        for (unsigned i=0;i<count;++i) {
+            if (tasks[i].result==8 && tasks[i].value==1) ++taken;
+            if (tasks[i].result==-1 && tasks[i].error==EAGAIN) ++empty;
+        }
+        check(ok && taken==1 && empty==1 && read(fd,out,8)==-1 && errno==EAGAIN,
+              "eventfd two nonblocking readers atomically take only one actual credit");
+        close(fd);
+    }
+
+    blocking=eventfd(0,EFD_CLOEXEC);
+    alias=blocking>=0?dup(blocking):-1;
+    ok=alias>=0 && fcntl(alias,F_GETFD)==0 && !(fcntl(alias,F_GETFL)&O_NONBLOCK) &&
+       write(blocking,&max,8)==8;
+    if (ok) {
+        struct counter_task writer={.fd=blocking,.writing=1,.value=1,.started=0};
+        pthread_t thread;
+        if (pthread_create(&thread,NULL,counter_operation,&writer)) ok=0;
+        else {
+            ok=counter_started(&writer);
+            usleep(20000); // opportunity for the actual full-counter wait
+            ok=counter_poll_read(alias,1000,max) && ok;
+            counter_join(thread,"blocking eventfd writer");
+            ok=ok && writer.result==8 && counter_poll_read(alias,1000,1);
+        }
+    }
+    check(ok,"eventfd blocking overflow writer wakes after actual capacity drain through own alias");
+    if (alias>=0) close(alias);
+    if (blocking>=0) close(blocking);
+}
+
+// Signal interruption includes a later genuine own event/expiration as a
+// bounded recovery of a broken wait, so the test never depends on a
+// synthetic wake or leaves a sleeping worker holding stack storage.
+struct counter_interrupt { int fd,timer,error; };
+static void *interrupt_counter(void *arg) {
+    struct counter_interrupt *t=arg;
+    sigset_t set;sigemptyset(&set);sigaddset(&set,SIGUSR1);
+    pthread_sigmask(SIG_BLOCK,&set,NULL);
+    usleep(50000);
+    if (kill(getpid(),SIGUSR1)<0) t->error=errno;
+    usleep(50000);
+    if (t->timer) {
+        struct itimerspec short_timer={.it_value={.tv_nsec=30000000}};
+        if (timerfd_settime(t->fd,0,&short_timer,NULL)<0) t->error=errno;
+    } else {
+        uint64_t value=7;
+        if (write(t->fd,&value,8)!=8) t->error=errno;
+    }
+    return NULL;
+}
+static int counter_interrupt_check(int fd,int timer) {
+    struct sigaction sa={0},before;
+    sa.sa_handler=on_usr1;sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGUSR1,&sa,&before)<0) return 0;
+    got_signal=0;
+    struct counter_interrupt fixture={.fd=fd,.timer=timer,.error=0};
+    pthread_t worker;
+    int ok=pthread_create(&worker,NULL,interrupt_counter,&fixture)==0;
+    if (ok) {
+        // Read from the actual empty/disarmed counter with a worker that
+        // delivers a real signal and then a real event to allow recovery.
+        uint64_t sentinel=0x9a31;
+        errno=0;
+        ssize_t result=read(fd,&sentinel,8);
+        int error=errno;
+        counter_join(worker,timer?"timerfd interrupt":"eventfd interrupt");
+        ok=result==-1 && error==EINTR && sentinel==0x9a31 &&
+           got_signal==SIGUSR1 && !fixture.error &&
+           counter_poll_read(fd,1000,timer?1:7);
+    }
+    sigaction(SIGUSR1,&before,NULL);
+    return ok;
+}
+
+// Isolate the blocking signal fixture in our own child as well: if a
+// broken counter neither handles EINTR nor wakes on the later real event,
+// the parent's existing five-second child watchdog records failure.
+static int counter_interrupt_bounded(int fd,int timer) {
+    pid_t child=fork();
+    if (!child) _exit(counter_interrupt_check(fd,timer)?0:82);
+    return wait_fixture(child,0);
+}
+
+static int timer_reader_rearm(int tfd,int old_armed) {
+    struct itimerspec old={.it_value={.tv_sec=old_armed?3:0}},short_timer={.it_value={.tv_nsec=30000000}};
+    if (timerfd_settime(tfd,0,&old,NULL)<0) return 0;
+    struct counter_task reader={.fd=tfd,.started=0};
+    pthread_t thread;
+    if (pthread_create(&thread,NULL,counter_operation,&reader)) return 0;
+    int ok=counter_started(&reader);
+    usleep(20000);
+    struct timespec before,after;
+    int timed=clock_gettime(CLOCK_MONOTONIC,&before)==0;
+    ok=timerfd_settime(tfd,0,&short_timer,NULL)==0 && ok;
+    counter_join(thread,old_armed?"long-deadline timerfd rearm":"disarmed timerfd rearm");
+    if (!timed || clock_gettime(CLOCK_MONOTONIC,&after)<0) return 0;
+    long elapsed=(after.tv_sec-before.tv_sec)*1000+(after.tv_nsec-before.tv_nsec)/1000000;
+    return ok && reader.result==8 && reader.value==1 && elapsed>=20 && elapsed<1500;
+}
+
+static void timer_counter_transactions(void) {
+    int nonblock=timerfd_create(CLOCK_MONOTONIC,TFD_CLOEXEC|TFD_NONBLOCK);
+    uint64_t value=0x5a31;
+    int ok=nonblock>=0 && pair_flags(nonblock) && read(nonblock,&value,8)==-1 && errno==EAGAIN &&
+           value==0x5a31 && read(nonblock,&value,7)==-1 && errno==EINVAL;
+    check(ok,"timerfd disarmed nonblocking and short-size rejection");
+    if (nonblock>=0) {
+        struct itimerspec invalid={.it_value={.tv_nsec=1000000000}};
+        ok=timerfd_settime(nonblock,0,&invalid,NULL)==-1 && errno==EINVAL;
+        invalid.it_value.tv_nsec=0;invalid.it_value.tv_sec=-1;
+        ok=ok && timerfd_settime(nonblock,0,&invalid,NULL)==-1 && errno==EINVAL;
+        check(ok,"timerfd invalid timespec rejected before state change");
+        struct itimerspec periodic={.it_value={.tv_nsec=20000000},.it_interval={.tv_nsec=20000000}};
+        ok=timerfd_settime(nonblock,0,&periodic,NULL)==0;
+        if (ok) usleep(75000);
+        uint64_t out[2]={0,0x7319};
+        ok=ok && counter_poll_ready(nonblock,500) &&
+           read(nonblock,out,sizeof(out))==8 && out[0]>=2 && out[1]==0x7319;
+        struct itimerspec disarmed={0};
+        int clear=timerfd_settime(nonblock,0,&disarmed,NULL)==0 &&
+                  read(nonblock,&value,8)==-1 && errno==EAGAIN;
+        check(ok && clear,"timerfd actual periodic count, exact uint64 copy and disarm");
+        close(nonblock);
+    }
+
+    int timer=timerfd_create(CLOCK_MONOTONIC,TFD_CLOEXEC);
+    if (timer>=0) {
+        check(timer_reader_rearm(timer,0),"blocking disarmed timerfd reader wakes after real settime");
+        check(timer_reader_rearm(timer,1),"blocking long-deadline timerfd reader observes earlier real rearm");
+        check(counter_interrupt_bounded(timer,1),"blocking timerfd read EINTR then real expiration recovery");
+        close(timer);
+    } else check(0,"blocking timerfd fixture");
+
+    int event=eventfd(0,EFD_CLOEXEC);
+    check(event>=0 && counter_interrupt_bounded(event,0),"blocking eventfd read EINTR then actual credit recovery");
+    if (event>=0) close(event);
+}
+
 static void processes(void) {
     int global = 5;
     pid_t pid = fork();
@@ -1476,6 +1705,10 @@ int main(int argc, char** argv) {
     epoll_file_identity();
     epoll_live_wait();
     if (failed==epoll_before) puts("linuxtest: native epoll own File identity, weak last-close, fork, oneshot and real wait notifications verified");
+    int counter_before=failed;
+    event_counter_transactions();
+    timer_counter_transactions();
+    if (failed==counter_before) puts("linuxtest: actual eventfd/timerfd atomic credits, bounded waits, rearm and interrupt recovery verified");
     shared_map_rejections();
     shared_map_inheritance();
     shared_map_exit();
