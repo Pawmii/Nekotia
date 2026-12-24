@@ -48,6 +48,10 @@ struct Adapter {
 };
 Adapter adapters[pci::kMaxDevices];
 uint32_t count, verified_firmware;
+// This is only the actually published control/probe lifecycle. Per-device
+// probe results and firmware verification have separate diagnostics.
+enum class PublishedStage : uint32_t { NotPublished = 0, ProbeControlOnly = 1 };
+PublishedStage published_stage = PublishedStage::NotPublished;
 
 bool stop_prerequisites() {
     bool ok = neko_nv_caps_stop();
@@ -211,6 +215,7 @@ int64_t driver_load() {
         stop_prerequisites();
         neko_nv_port_stop();
     }
+    if (result == 0) published_stage = PublishedStage::ProbeControlOnly;
     return result;
 }
 
@@ -302,6 +307,9 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             }
             return proc::kErrBadArgument;
         }
+        case 0xd040:
+            if (arg) return proc::kErrBadArgument;
+            return static_cast<uint32_t>(published_stage);
         default: return proc::kErrNotSupported;
     }
 }
