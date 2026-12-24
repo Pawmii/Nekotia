@@ -119,6 +119,8 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             int result = neko_nv_gsp_stage_check();
             return result < 0 ? proc::kErrIo : result;
         }
+        case 0xd027: return neko_nv_firmware_boot();
+        case 0xd028: return neko_nv_user_copy_check(reinterpret_cast<void*>(arg)) ? 1 : proc::kErrBadAddress;
         default: return proc::kErrNotSupported;
     }
 }

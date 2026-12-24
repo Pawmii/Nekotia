@@ -31,5 +31,7 @@ $(OUTPUTDIR)/neko-runtime.o: $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDI
 		-u os_alloc_wait_queue -u os_free_wait_queue -u os_wait_interruptible -u os_wait_uninterruptible -u os_wake_up \
 		-u os_alloc_rwlock -u os_free_rwlock -u os_acquire_rwlock_read -u os_acquire_rwlock_write \
 		-u os_cond_acquire_rwlock_read -u os_cond_acquire_rwlock_write -u os_release_rwlock_read -u os_release_rwlock_write \
+		-u os_get_cpu_count -u os_get_cpu_number -u os_get_cpu_frequency -u os_is_efi_enabled \
+		-u os_memcpy_from_user -u os_memcpy_to_user -u neko_nv_user_copy_check \
 		-u neko_nv_gsp_stage -u neko_nv_gsp_stage_release -u neko_nv_gsp_stage_check -o $@ $(filter %.o,$^)
 	llvm-objcopy --strip-unneeded $@
