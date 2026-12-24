@@ -270,6 +270,47 @@ test-nvidia-intel-iommu:
 	$(MAKE) BUILD=build/nvidia-intel-iommu NVIDIA=1 NVIDIA_FW_DIR= NV_DMAR_SMOKE=1 build/nvidia-intel-iommu/drivers/nvidia.sys check-nvidia test
 	@for mode in bios uefi; do grep -aFq 'nvtest: verified DMA topology profile 1' "build/nvidia-intel-iommu/test-$$mode.log" || exit 1; done
 
+# Optional rejection regressions. Never change the ordinary NVIDIA image or its expected mask.
+.PHONY: test-nvidia-fw-rejection test-nvidia-reject-gsp test-nvidia-reject-ucodes
+test-nvidia-fw-rejection:
+	$(MAKE) test-nvidia-reject-gsp
+	$(MAKE) test-nvidia-reject-ucodes
+
+test-nvidia-reject-gsp test-nvidia-reject-ucodes:
+	@test -n "$(NVIDIA_FW_DIR)" || { echo "Provide project-local original verified NVIDIA_FW_DIR" >&2; exit 1; }
+	@test -n "$(OVMF)" || { echo "Firmware-rejection tests require OVMF (BIOS + UEFI)" >&2; exit 1; }
+	python3 -I tests/drivers/nvidia/fw-rejection-fixture.py $(patsubst test-nvidia-reject-%,%,$@) "$(NVIDIA_FW_DIR)"
+	$(MAKE) NVIDIA=1 BUILD=$(patsubst test-%,build/%,$@) NV_FW_REJECTION=$(if $(filter test-nvidia-reject-gsp,$@),1,2) \
+	    NVIDIA_FW_DIR=$(abspath build/nvidia-fw-rejection-fixtures/$(patsubst test-nvidia-reject-%,%,$@)) \
+	    $(patsubst test-%,build/%,$@)/drivers/nvidia.sys check-nvidia test
+	@for mode in bios uefi; do log="$(patsubst test-%,build/%,$@)/test-$$mode.log"; \
+	    grep -aFq 'nvtest: verified firmware rejection $(if $(filter test-nvidia-reject-gsp,$@),gsp mask=2 gsp=0 ucodes=1,ucodes mask=1 gsp=1 ucodes=0)' "$$log" && \
+	    grep -aFq "nvtest: firmware boot type $$(if [ $$mode = bios ]; then echo 0; else echo 2; fi)" "$$log" || exit 1; done
+
+ifneq ($(strip $(NV_FW_REJECTION)),)
+ifneq ($(NV_FW_REJECTION),1)
+ifneq ($(NV_FW_REJECTION),2)
+$(error invalid NV_FW_REJECTION)
+endif
+endif
+NV_REJECT_LABEL := $(if $(filter 1,$(NV_FW_REJECTION)),gsp,ucodes)
+ifneq ($(NVIDIA):$(BUILD):$(abspath $(NVIDIA_FW_DIR)),1:build/nvidia-reject-$(NV_REJECT_LABEL):$(abspath build/nvidia-fw-rejection-fixtures/$(NV_REJECT_LABEL)))
+$(error NV_FW_REJECTION is restricted to its isolated, expendable test fixture)
+endif
+ifeq ($(strip $(OVMF)),)
+$(error test-nvidia-fw-rejection requires both BIOS and UEFI)
+endif
+ifeq ($(filter test,$(MAKECMDGOALS)),)
+$(error NV_FW_REJECTION can only build and run the dedicated test ISO)
+endif
+ifneq ($(filter-out test check-nvidia $(BUILD)/drivers/nvidia.sys,$(MAKECMDGOALS)),)
+$(error NV_FW_REJECTION cannot build an ordinary ISO or unrelated target)
+endif
+ifneq ($(filter 1,$(NV_PRIVATE_STACK) $(NV_DMAR_SMOKE) $(NV_LOADER_SMOKE)),)
+$(error NV_FW_REJECTION cannot be mixed with another special boot profile)
+endif
+endif
+
 ifeq ($(NV_DMAR_SMOKE),1)
 ifneq ($(NVIDIA):$(BUILD),1:build/nvidia-intel-iommu)
 $(error NV_DMAR_SMOKE requires the isolated test-nvidia-intel-iommu build)
@@ -311,6 +352,7 @@ $(BUILD)/initrd.tar: $(DRIVER_FILES) $(DRIVER_LICENSES) $(NV_FIRMWARE) $(USER_BI
 	$(if $(PORT_CERTS),mkdir -p $(BUILD)/initrd_root/etc/ssl && cp $(PORT_CERTS) $(BUILD)/initrd_root/etc/ssl/cert.pem)
 	$(if $(PORT_NETSURF_RES),mkdir -p $(BUILD)/initrd_root/usr/share && cp -r $(PORT_NETSURF_RES) $(BUILD)/initrd_root/usr/share/netsurf)
 	$(if $(filter 1,$(NV_DMAR_SMOKE)),mkdir -p $(BUILD)/initrd_root/etc && printf 'Intel DMAR integration fixture only\n' > $(BUILD)/initrd_root/etc/nvidia-intel-dmar-test)
+	$(if $(NV_REJECT_LABEL),mkdir -p $(BUILD)/initrd_root/etc && printf 'NVIDIA rejection fixture only\n' > $(BUILD)/initrd_root/etc/nvidia-fw-reject-$(NV_REJECT_LABEL)-test)
 	tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf $@ -C $(BUILD)/initrd_root .
 	$(if $(filter 1,$(NV_PRIVATE_STACK)),tar --concatenate --file=$@ build/nvidia-userspace-overlay.tar)
 	$(if $(filter 1,$(NV_LOADER_SMOKE)),tar --concatenate --file=$@ build/vkprobe-oss/guest-overlay.tar)

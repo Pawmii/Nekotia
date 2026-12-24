@@ -25,7 +25,27 @@ struct version { unsigned cmd, reply; char string[64]; };
 int main(int argc, char **argv) {
     int intel_dmar = argc == 2 && !strcmp(argv[1], "--intel-dmar");
     int no_gpu = intel_dmar || (argc == 2 && !strcmp(argv[1], "--no-gpu"));
+    int expected_fw = EXPECT_FW_MASK;
+#ifndef NEKO_NV_FW_REJECTION
+#define NEKO_NV_FW_REJECTION 0
+#endif
+#if NEKO_NV_FW_REJECTION == 1 || NEKO_NV_FW_REJECTION == 2
+    _Static_assert(EXPECT_FW_MASK==3, "rejection profile must contain both input firmware files");
+    const char *label = NEKO_NV_FW_REJECTION==1 ? "gsp" : "ucodes";
+    const char *marker = NEKO_NV_FW_REJECTION==1 ? "/etc/nvidia-fw-reject-gsp-test" : "/etc/nvidia-fw-reject-ucodes-test";
+    CHECK(argc==2 && !strncmp(argv[1],"--reject-",9) && !strcmp(argv[1]+9,label));
+    int fixture = open(marker,O_RDONLY);
+    const char expected_marker[]="NVIDIA rejection fixture only\n";
+    char marker_buf[sizeof(expected_marker)];
+    CHECK(fixture>=0 && read(fixture,marker_buf,sizeof(marker_buf)) == (ssize_t)(sizeof(expected_marker)-1) &&
+          !memcmp(marker_buf,expected_marker,sizeof(expected_marker)-1) && close(fixture)==0);
+    expected_fw = NEKO_NV_FW_REJECTION==1 ? 2 : 1;
+    no_gpu = 1;
+#elif NEKO_NV_FW_REJECTION != 0
+#error invalid firmware rejection profile
+#else
     CHECK(argc == 1 || no_gpu);
+#endif
     int control = open("/dev/drivers/nvidia", O_RDONLY);
     CHECK(control >= 0);
     int fd = open("/dev/nvidiactl", O_RDWR);
@@ -128,9 +148,11 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, 0xd034, 0UL) == 1); // actual NVOC private probe catalog, not full RM/engine init
     CHECK(ioctl(fd, 0xd035, 0UL) == 1); // real native RM platform/time/barrier and checked debug registry callbacks
     CHECK(ioctl(fd, 0xd02e, 0UL) == 1);  // public fixed-vector interoperability only
-    CHECK(ioctl(fd, 0xd021, 0UL) == EXPECT_FW_MASK);
+    int fw_mask = ioctl(fd, 0xd021, 0UL);
+    CHECK(fw_mask == expected_fw);
     CHECK(ioctl(fd, 0xd024, 0UL) == 1);
-    CHECK(ioctl(fd, 0xd026, 0UL) == !!(EXPECT_FW_MASK & 1));
+    int gsp_stage = ioctl(fd, 0xd026, 0UL);
+    CHECK(gsp_stage == !!(expected_fw & 1));
     int boot = ioctl(fd, 0xd027, 0UL);
     printf("nvtest: firmware boot type %u\n", (unsigned)boot);
     if (no_gpu) CHECK(boot == 0 || boot == 2);  // compare with expected BIOS/UEFI in host logs
@@ -142,7 +164,12 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, 0xd028, &readonly) == -1 && errno == EFAULT);
     CHECK(ioctl(fd, 0xd029, no_gpu ? 1UL : 0UL) == 1);
     if (no_gpu) puts("nvtest: QEMU pci-testdev BAR mapping and teardown passed");
-    CHECK(ioctl(fd, 0xd02a, 0UL) == !!(EXPECT_FW_MASK & 2));
+    int ucodes_stage = ioctl(fd, 0xd02a, 0UL);
+    CHECK(ucodes_stage == !!(expected_fw & 2));
+#if NEKO_NV_FW_REJECTION != 0
+    printf("nvtest: verified firmware rejection %s mask=%d gsp=%d ucodes=%d\n",
+           label,fw_mask,gsp_stage,ucodes_stage);
+#endif
     CHECK(ioctl(fd, 0xd02b, 0UL) == 1);
     CHECK(ioctl(fd, 0xd02c, 0UL) == 1);
     for (int i = 0; i < 16; ++i) {
