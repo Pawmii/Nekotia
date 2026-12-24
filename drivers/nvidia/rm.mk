@@ -35,6 +35,6 @@ $(OUTPUTDIR)/neko-runtime.o: $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDI
 		-u os_get_cpu_count -u os_get_cpu_number -u os_get_cpu_frequency -u os_is_efi_enabled \
 		-u os_memcpy_from_user -u os_memcpy_to_user -u neko_nv_user_copy_check \
 		-u neko_nv_mmio_check_abi -u os_map_kernel_space -u os_unmap_kernel_space \
-		-u neko_nv_gsp_stage -u neko_nv_gsp_stage_release -u neko_nv_gsp_stage_check \
-		-u neko_nv_bindata_stage -u neko_nv_bindata_stage_release -u neko_nv_bindata_stage_size -u neko_nv_bindata_stage_check -o $@ $(filter %.o,$^)
+		-u neko_nv_gsp_stage -u neko_nv_gsp_stage_release -u neko_nv_gsp_stage_check -u neko_nv_gsp_stage_sizes \
+		-u neko_nv_bindata_stage -u neko_nv_bindata_stage_release -u neko_nv_bindata_stage_size -u neko_nv_bindata_stage_data -u neko_nv_bindata_stage_check -o $@ $(filter %.o,$^)
 	llvm-objcopy --strip-unneeded $@

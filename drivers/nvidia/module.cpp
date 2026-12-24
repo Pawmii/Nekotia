@@ -1,5 +1,6 @@
 // Native transport for the portable RM code. No hardware DMA, display takeover or register writes.
 #include "../module.hpp"
+#include <neko/firmware_boot.hpp>
 #include "bridge.h"
 #include "port.h"
 #include "pages.h"
@@ -88,6 +89,26 @@ int64_t driver_load() {
         return proc::kErrNoMemory;
     }
     term::write("[nvidia] upstream RM thread-state database and TLS allocated (full RM not initialized)\n");
+    // The test ISO uses an exact "test" boot argument. Exercise destruction
+    // and recreation only before publication, when no RM callback can run.
+    if (sysinfo::integration_test_requested()) {
+        if (!neko_nv_thread_state_check()) {
+            neko_nv_thread_state_stop();
+            neko_nv_port_stop();
+            return proc::kErrIo;
+        }
+        neko_nv_thread_state_stop();
+        if (!neko_nv_thread_state_start()) {
+            neko_nv_port_stop();
+            return proc::kErrNoMemory;
+        }
+        if (!neko_nv_thread_state_check()) {
+            neko_nv_thread_state_stop();
+            neko_nv_port_stop();
+            return proc::kErrIo;
+        }
+        term::write("[nvidia] upstream thread-state/TLS shutdown and restart passed\n");
+    }
     for (uint32_t i = 0; i < pci::count(); ++i) {
         const auto* d = pci::get(i);
         if (!neko_nv_match(d->class_code, d->subclass, d->vendor_id, d->device_id,
