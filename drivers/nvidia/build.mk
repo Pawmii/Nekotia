@@ -16,6 +16,8 @@ DRIVER_NAMES += nvidia
 KERNEL_LDFLAGS += -u crypto_sha512 -u _ZN4neko7display13boot_snapshotERNS0_23BootFramebufferSnapshotE
 KERNEL_LDFLAGS += -u _ZN4neko11cc_platform16classifier_checkEv -u _ZN4neko11cc_platform30permits_nonconfidential_configERKNS0_6ReportE -u _ZN4neko11cc_platform7inspectEv
 KERNEL_LDFLAGS += -u _ZN4neko3vfs11check_ownedEPKcPKvj -u _ZN4neko3vfs11mkdir_ownedEPKcPKvRj -u _ZN4neko3vfs12remove_ownedEPKcPKvj -u _ZN4neko3vfs21owned_namespace_checkEv -u _ZN4neko3vfs21create_owned_metadataEPKcPKvmS4_Rj -u _ZN4neko3vfs23check_owned_metadata_fdEmPKv
+# Actual anonymous control fixture and exact final owned node publication.
+KERNEL_LDFLAGS += -u _ZN4neko3vfs20check_owned_per_openEPNS0_4FileEPKcPKNS0_16PerOpenDeviceOpsEPKvj -u _ZN4neko3vfs20open_per_open_objectEPKNS0_16PerOpenDeviceOpsEPvjRPNS0_4FileE -u _ZN4neko3vfs28create_owned_per_open_deviceEPKcPKNS0_16PerOpenDeviceOpsEPvPKvRj
 KERNEL_LDFLAGS += -u _ZN4neko12system_facts12low_power_s0Ev -u _ZN4neko12system_facts15parser_selftestEv -u _ZN4neko12system_facts16notebook_chassisEv -u _ZN4neko12system_facts23acpi_inventory_completeEv -u _ZN4neko3pci18inventory_completeEv
 KERNEL_LDFLAGS += -u _ZN4neko14acpi_namespace6reportEv
 # Native harmless File/ref fixture only; no vendor cap fd or issuer exports.

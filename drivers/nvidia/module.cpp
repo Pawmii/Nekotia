@@ -554,6 +554,10 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             // Harmless ordinary /dev/null reservations, no authority.
             // Native entry enforces the integration-only and owner/image gates.
             return proc::fd_reservation_diagnostic(arg);
+        case 0xd052:
+            if (arg) return proc::kErrBadArgument;
+            if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
+            return neko_nv_control_publication_check();
         case 0xd053:
             if (arg) return proc::kErrBadArgument;
             if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
