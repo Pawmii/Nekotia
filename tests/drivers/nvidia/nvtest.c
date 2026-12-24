@@ -739,6 +739,13 @@ int main(int argc, char **argv) {
         // unavailable. Test exact no-service status, not hardware power state.
         CHECK(ioctl(fd,0xd056,0UL)==1);
         CHECK(ioctl(fd,0xd056,1UL)==-1 && errno==EINVAL);
+        // These are actual below-4GiB CPU allocation checks and measured
+        // usable high RAM inventory, not a device address or DMA mapping.
+        int low_ram=ioctl(fd,0xd055,0UL);
+        CHECK(low_ram==1 || low_ram==2);
+        CHECK(ioctl(fd,0xd055,1UL)==-1 && errno==EINVAL);
+        printf("nvtest: native below-4GiB CPU RAM status %d (usable high RAM %s; no DMA grant)\n",
+               low_ram,low_ram==2?"present":"absent");
         printf("nvtest: immutable native MCFG contract %s (discovery only, no DMA grant)\n",
                mcfg==1?"verified":"unavailable");
     }
