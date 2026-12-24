@@ -14,9 +14,22 @@ CFLAGS += -fcf-protection=none -mindirect-branch=thunk-inline
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/port.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/pages.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/gsp.c))
+$(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/rm_start.c))
+$(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/pci.c))
+# coreInitializeRm -> sysConstruct -> threadStateGlobalAlloc. Retain only this
+# real prerequisite, not unresolved GPU/OBJSYS or full RM startup entry points.
+RM_THREAD_OBJS := $(addprefix $(OUTPUTDIR)/,rm_start.o thread_state.o tls.o map.o os_init.o system.o)
 PORT_OBJS := $(call BUILD_OBJECT_LIST,$(filter src/libraries/nvport/%.c,$(SRCS)))
-$(OUTPUTDIR)/neko-runtime.o: $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/gsp.o $(OUTPUTDIR)/nvassert.o $(OUTPUTDIR)/nvstatus.o $(OUTPUTDIR)/osapi.o $(PORT_OBJS) $(NEKO_NV)/rm.mk
+$(OUTPUTDIR)/neko-runtime.o: $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/gsp.o $(OUTPUTDIR)/nvassert.o $(OUTPUTDIR)/nvstatus.o $(OUTPUTDIR)/osapi.o $(OUTPUTDIR)/pci.o $(RM_THREAD_OBJS) $(PORT_OBJS) $(NEKO_NV)/rm.mk
 	$(LD) -r --gc-sections -u neko_nv_port_start -u neko_nv_port_stop -u neko_nv_port_check \
 		-u neko_nv_gsp_image_size -u nv_get_ctl_state -u neko_nv_pages_check -u nv_alloc_pages -u nv_free_pages \
-		-u nv_dma_map_alloc -u nv_dma_unmap_alloc -u nv_alloc_kernel_mapping -u nv_free_kernel_mapping -o $@ $(filter %.o,$^)
+		-u nv_dma_map_alloc -u nv_dma_unmap_alloc -u nv_alloc_kernel_mapping -u nv_free_kernel_mapping \
+		-u nv_inc_alloc_refcount -u nv_dec_alloc_refcount -u nv_get_num_phys_pages -u nv_get_phys_pages \
+		-u neko_nv_thread_state_start -u neko_nv_thread_state_stop -u neko_nv_thread_state_check \
+		-u neko_nv_pci_check_abi -u os_pci_remove_supported -u os_pci_remove -u os_pci_trigger_flr -u os_enable_pci_req_atomics \
+		-u os_delay -u os_delay_us -u os_schedule -u os_get_system_time \
+		-u os_alloc_wait_queue -u os_free_wait_queue -u os_wait_interruptible -u os_wait_uninterruptible -u os_wake_up \
+		-u os_alloc_rwlock -u os_free_rwlock -u os_acquire_rwlock_read -u os_acquire_rwlock_write \
+		-u os_cond_acquire_rwlock_read -u os_cond_acquire_rwlock_write -u os_release_rwlock_read -u os_release_rwlock_write \
+		-u neko_nv_gsp_stage -u neko_nv_gsp_stage_release -u neko_nv_gsp_stage_check -o $@ $(filter %.o,$^)
 	llvm-objcopy --strip-unneeded $@

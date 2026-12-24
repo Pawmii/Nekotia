@@ -56,10 +56,13 @@ audit-rm: $(NV_ROOT)/.ready $(MOD)/nvidia.port.o
 		llvm-nm -u -j "$$obj" > "$$out"; LC_ALL=C sort -u -o "$$out" "$$out"; wc -l "$$out"; \
 	done
 	@set -e; export LC_ALL=C; out=$(BUILD)/audit; \
-		llvm-nm -g -j --defined-only $(addprefix $(NV_RM)/_out/neko/,port.o pages.o bridge.o) > "$$out/adapter.symbols"; \
+		for obj in $(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o; do llvm-nm -g -j --defined-only "$$obj"; done > "$$out/adapter.symbols"; \
 		sort -u -o "$$out/adapter.symbols" "$$out/adapter.symbols"; \
 		comm -23 "$$out/startup.o.imports" "$$out/adapter.symbols" > "$$out/startup.remaining"; \
-		wc -l "$$out/startup.remaining"
+		wc -l "$$out/startup.remaining"; \
+		for obj in $(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o; do llvm-nm -u -j "$$obj"; done | sort -u > "$$out/adapter.imports"; \
+		comm -23 "$$out/adapter.imports" "$$out/adapter.symbols" > "$$out/adapter.remaining"; \
+		wc -l "$$out/adapter.remaining"
 
 $(MOD)/NVIDIA.COPYING: $(NV_ROOT)/.ready
 	@mkdir -p $(@D)
@@ -67,7 +70,8 @@ $(MOD)/NVIDIA.COPYING: $(NV_ROOT)/.ready
 
 $(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o &: $(NV_ROOT)/.ready drivers/nvidia/rm.mk \
         drivers/nvidia/bridge.c drivers/nvidia/bridge.h drivers/nvidia/port.c drivers/nvidia/port.h \
-        drivers/nvidia/gsp.c drivers/nvidia/pages.c drivers/nvidia/pages.h
+        drivers/nvidia/gsp.c drivers/nvidia/pages.c drivers/nvidia/pages.h \
+        drivers/nvidia/rm_start.c drivers/nvidia/rm_start.h drivers/nvidia/pci.c drivers/nvidia/pci.h drivers/nvidia/gsp_stage.h
 	@mkdir -p $(@D)
 	$(MAKE) -C $(NV_RM) -f Makefile -f $(NV_LOCAL)/rm.mk NV_BUILD_HOST=nekotia \
 		NEKO_NV=$(NV_LOCAL) OUTPUTDIR=_out/neko _out/neko/probe.o _out/neko/neko-runtime.o
@@ -82,7 +86,15 @@ $(MOD)/nvidia.pages.o: drivers/nvidia/pages.cpp drivers/nvidia/pages.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
-$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/bridge.h
+$(MOD)/nvidia.pci.o: drivers/nvidia/pci.cpp drivers/nvidia/pci.h
+	@mkdir -p $(@D)
+	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
+
+$(MOD)/nvidia.irq.o: drivers/nvidia/irq.cpp drivers/nvidia/irq.h
+	@mkdir -p $(@D)
+	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
+
+$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
@@ -90,7 +102,7 @@ $(MOD)/nvidia.fw.o: drivers/nvidia/firmware.cpp drivers/nvidia/bridge.h drivers/
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -I$(MONO) -c $< -o $@
 
-$(MOD)/nvidia.prelink $(MOD)/nvidia.drv: $(MOD)/nvidia.o $(MOD)/nvidia.fw.o $(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o $(MOD)/nvidia.os.o $(MOD)/nvidia.pages.o
+$(MOD)/nvidia.prelink $(MOD)/nvidia.drv: $(MOD)/nvidia.o $(MOD)/nvidia.fw.o $(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o $(MOD)/nvidia.os.o $(MOD)/nvidia.pages.o $(MOD)/nvidia.pci.o $(MOD)/nvidia.irq.o
 
 # Both artifacts are signed NEKOSYS1 modules. The boot catalog uses the Unix .drv name.
 $(MOD)/nvidia.sys: $(MOD)/nvidia.drv $(MOD)/NVIDIA.COPYING

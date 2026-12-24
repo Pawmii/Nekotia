@@ -3,8 +3,17 @@
 #include "bridge.h"
 #include "port.h"
 #include "pages.h"
+#include "rm_start.h"
+#include "pci.h"
+#include "irq.h"
+#include "gsp_stage.h"
 
 using namespace neko;
+
+// Distinguish interrupt dispatch from ordinary code with interrupts masked.
+// The scheduler adopts the boot thread before driver load; exc::state also
+// has a pre-scheduler fallback. Fatal NMI/CPU exceptions do not call the RM.
+extern "C" int neko_nv_in_irq() { return exc::state()->irq_depth != 0; }
 
 extern "C" uint32_t neko_nv_pid() { return proc::current_pid(); }
 extern "C" void neko_nv_process_name(char* dest, uint32_t size) {
@@ -59,9 +68,14 @@ void probe(Adapter& adapter, const pci::Device& d) {
 int64_t driver_load() {
     term::write("[nvidia] Open RM ");
     term::write(neko_nv_version());
-    term::write(" (probe only)\n");
+    term::write(" (probe and native startup prerequisites only)\n");
     if (!neko_nv_port_start()) return proc::kErrNoMemory;
     term::write("[nvidia] NVPort and RM control event lock initialized\n");
+    if (!neko_nv_thread_state_start()) {
+        neko_nv_port_stop();
+        return proc::kErrNoMemory;
+    }
+    term::write("[nvidia] upstream RM thread-state database and TLS allocated (full RM not initialized)\n");
     for (uint32_t i = 0; i < pci::count(); ++i) {
         const auto* d = pci::get(i);
         if (!neko_nv_match(d->class_code, d->subclass, d->vendor_id, d->device_id,
@@ -75,7 +89,10 @@ int64_t driver_load() {
     verified_firmware = neko_nv_verify_ga10x();
     // Clients can negotiate the ABI even when no GPU is installed.
     auto result = vfs::create_device("/dev/nvidiactl", &ops, nullptr);
-    if (result < 0) neko_nv_port_stop();
+    if (result < 0) {
+        neko_nv_thread_state_stop();
+        neko_nv_port_stop();
+    }
     return result;
 }
 
@@ -96,6 +113,12 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
         case 0xd021: return verified_firmware;
         case 0xd022: return neko_nv_port_check() ? 1 : proc::kErrIo;
         case 0xd023: return neko_nv_pages_check() ? 1 : proc::kErrIo;
+        case 0xd024: return neko_nv_pci_check() ? 1 : proc::kErrIo;
+        case 0xd025: return neko_nv_thread_state_check() ? 1 : proc::kErrIo;
+        case 0xd026: {
+            int result = neko_nv_gsp_stage_check();
+            return result < 0 ? proc::kErrIo : result;
+        }
         default: return proc::kErrNotSupported;
     }
 }
