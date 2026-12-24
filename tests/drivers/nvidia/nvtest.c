@@ -3,14 +3,17 @@
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 struct process_info {
@@ -569,6 +572,27 @@ static int reservation_checks(int control) {
     return 0;
 }
 
+// The actual own version-only control File is not an event channel.
+// No implicit readiness or epoll capability until a real per-open
+// GPU event provider is present. This fixture is integration-only.
+static int version_only_readiness(int ctl) {
+    struct pollfd p={ctl,POLLIN|POLLOUT,0};
+    CHECK(poll(&p,1,0)==0 && p.revents==0);
+    struct timespec before,after;
+    CHECK(clock_gettime(CLOCK_MONOTONIC,&before)==0);
+    CHECK(poll(&p,1,40)==0 && p.revents==0);
+    CHECK(clock_gettime(CLOCK_MONOTONIC,&after)==0);
+    long elapsed=(after.tv_sec-before.tv_sec)*1000+(after.tv_nsec-before.tv_nsec)/1000000;
+    CHECK(elapsed>=30 && elapsed<1000);
+    int ep=epoll_create1(EPOLL_CLOEXEC);
+    CHECK(ep>=0);
+    struct epoll_event wanted={.events=EPOLLIN|EPOLLOUT,.data.u64=1};
+    int denied=epoll_ctl(ep,EPOLL_CTL_ADD,ctl,&wanted)==-1 && errno==EPERM;
+    CHECK(close(ep)==0 && denied);
+    puts("nvtest: actual version-only control File has no implicit poll readiness or epoll events");
+    return 0;
+}
+
 // Only the integration ISO with the stock QEMU machine promises no NVIDIA adapter.
 // Manual invocations on real hardware still check the PCI query bounds.
 int main(int argc, char **argv) {
@@ -630,6 +654,7 @@ int main(int argc, char **argv) {
     CHECK(ioctl(fd, CHECK_VERSION, NULL) == -1 && errno == EFAULT);
     CHECK(ioctl(fd, _IOWR('F', 210, int), &v) == -1 && errno == EOPNOTSUPP);
     CHECK(ioctl(fd, _IOWR('F', 200, struct version), &v) == -1 && errno == EOPNOTSUPP);
+    if (no_gpu) CHECK(version_only_readiness(fd)==0);
     // Three successful negotiations above. Bad/malformed/copy-failed requests don't increment.
     CHECK(ioctl(control, 0xd02f, (unsigned long)fd) == 3);
     CHECK(ioctl(control, 0xd02f, (unsigned long)independent) == 0);
