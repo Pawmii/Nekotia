@@ -1747,9 +1747,12 @@ int64_t fd_reservation_diagnostic(uint64_t operation) {
         return !p->fd_reservation_fixture ? 1 : kErrIo;
     }
     if (!operation) {
+        uint64_t subject, image;
         {
             sync::ScopedLock guard(p->lock);
             if (p->fd_reservation_fixture) return kErrBusy;
+            subject = p->fd_subject;
+            image = p->fd_image;
         }
         void* storage = heap::alloc(sizeof(FdReservationFixture));
         if (!storage) return kErrNoMemory;
@@ -1763,15 +1766,19 @@ int64_t fd_reservation_diagnostic(uint64_t operation) {
             fresh->fds[0] = fresh->reservation.fd(0);
             fresh->fds[1] = fresh->reservation.fd(1);
             sync::ScopedLock guard(p->lock);
-            if (!p->fd_reservation_fixture) {
-                fresh->subject = p->fd_subject;
-                fresh->image = p->fd_image;
+            const bool same = p->fd_subject == subject && p->fd_image == image &&
+                fresh->fds[0] >= 0 && fresh->fds[1] >= 0 &&
+                uint32_t(fresh->fds[0]) < kMaxFiles && uint32_t(fresh->fds[1]) < kMaxFiles &&
+                p->fd_pending[fresh->fds[0]] == files[0] && p->fd_pending[fresh->fds[1]] == files[1];
+            if (!p->fd_reservation_fixture && same) {
+                fresh->subject = subject;
+                fresh->image = image;
                 p->fd_reservation_fixture = fresh;
                 // Only ordinary reserved numbers; still invisible to every
                 // live fd lookup. No generation, pointer or authority leaks.
                 return fresh->fds[0] | (fresh->fds[1] << 8);
             }
-            result = kErrBusy;
+            result = same ? kErrBusy : kErrBadFd;
         }
         fresh->~FdReservationFixture(); // exact cancellation of only this failed fixture
         heap::free(fresh);

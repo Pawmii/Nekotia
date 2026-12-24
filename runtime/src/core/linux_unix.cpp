@@ -185,6 +185,15 @@ uint32_t readable(End* e, uint64_t want) {
 // Reads into kernel memory; `files` (when not null) gets the files of the message the read starts at.
 int64_t receive(End* e, uint8_t* out, uint64_t length, bool block, Passed* files, bool peek,
                 bool* peek_passed = nullptr) {
+    if (files) files->count = 0;
+    if (peek_passed) *peek_passed = false;
+    if (!length) return 0; // no wait or attached-File dequeue on a zero-byte read
+    // Direct ordinary VFS read discards ancillary Files. Detach under the
+    // UNIX lock, but let their last-close callbacks run after unlocking.
+    struct DeferredDrop {
+        Passed value{};
+        ~DeferredDrop() { drop_passed(value); }
+    } detached;
     sync::ScopedLock guard(g_lock);
     for (;;) {
         if (used(e)) break;
@@ -193,7 +202,6 @@ int64_t receive(End* e, uint8_t* out, uint64_t length, bool block, Passed* files
         if (!block) return kErrBusy;
         if (!wait(e)) return kErrInterrupted;
     }
-    if (files) files->count = 0;
     if (e->passed_count) {
         Passed& p = e->passed[e->passed_head];
         if (p.at == e->read_pos) {
@@ -203,7 +211,7 @@ int64_t receive(End* e, uint8_t* out, uint64_t length, bool block, Passed* files
                 if (peek_passed) *peek_passed = p.count != 0;
             } else {
                 if (files) *files = p;
-                else drop_passed(p);
+                else detached.value = p;
                 p.count = 0;
                 e->passed_head = (e->passed_head + 1) % kMaxPassed;
                 --e->passed_count;
@@ -228,6 +236,13 @@ int64_t receive(End* e, uint8_t* out, uint64_t length, bool block, Passed* files
 
 // Writes to the peer of `e`; `files` go along with this message.
 int64_t send(End* e, const uint8_t* data, uint64_t length, bool block, Passed* files) {
+    if (!length) {
+        if (files && files->count) return kErrBadArgument;
+        // A stream zero-write is no operation. Zero-byte records in this
+        // native record transport cannot be represented by its byte-ring
+        // readiness contract; don't wait or pretend delivery to the peer.
+        return e->type == 1 ? 0 : kErrNotSupported;
+    }
     sync::ScopedLock guard(g_lock);
     if (e->type != 1 && length > kRing / 2) return kErrBadArgument;  // EMSGSIZE
     uint64_t done = 0;
