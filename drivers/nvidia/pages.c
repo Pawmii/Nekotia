@@ -194,6 +194,35 @@ typedef struct Allocation {
 
 static Allocation *allocations;
 
+// The pinned Linux OS query sums its cached, UNUSED NVIDIA system-memory
+// page pools. Our native allocator instead sends every retired backing block
+// straight to PMM. Count referenced backing separately, using actual buddy
+// geometry, never as reclaimable. Even a final-reference return in progress
+// is not reusable from an NVIDIA-private pool.
+int neko_nv_page_usage(NekoNvPageUsage *out)
+{
+    if (!out) return 0;
+    NekoNvPageUsage stats = {0};
+    int ok = 1;
+    neko_nv_page_registry_lock();
+    for (Allocation *a = allocations; a; a = a->next) {
+        NvU64 frames = a->contiguous ? a->compoundPages : a->count;
+        NvU64 bytes = frames * NEKO_NV_PAGE_SIZE;
+        if (!a->refs || !frames || stats.live_backing_bytes > ~(NvU64)0 - bytes) {
+            ok = 0;
+            break;
+        }
+        stats.live_backing_bytes += bytes;
+        if (a->pagePins) stats.physically_pinned_bytes += bytes;
+    }
+    // No cached free-list: retire_locked unpublishes, destroy_allocation
+    // releases the backing to PMM. Live or pinned blocks are not a pool.
+    stats.unused_pool_bytes = 0;
+    neko_nv_page_registry_unlock();
+    *out = ok ? stats : (NekoNvPageUsage){0};
+    return ok;
+}
+
 // Distinct temporary host-only domain for the signed self-test. It validates
 // actual CPU frames and exercises pins, but is not an nv_dma_device_t and
 // cannot be supplied to the real RM mapping API.

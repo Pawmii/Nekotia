@@ -22,6 +22,16 @@ uint32_t neko_nv_compound_pages(uint32_t count, int contiguous);
 // allocate/free PMM backing or call VMM while holding this lock.
 void neko_nv_page_registry_lock(void);
 void neko_nv_page_registry_unlock(void);
+// Snapshot of published allocator-backed system RAM, not GPU VRAM or a
+// general system memory-availability report. In-flight returns to PMM are
+// not a reusable page pool. The direct-release allocator retains no idle
+// private backing after the final reference.
+typedef struct {
+    uint64_t live_backing_bytes;
+    uint64_t physically_pinned_bytes; // whole backing retained by >=1 physical-page pin
+    uint64_t unused_pool_bytes;
+} NekoNvPageUsage;
+int neko_nv_page_usage(NekoNvPageUsage *out);
 int neko_nv_pages_check(void);
 int neko_nv_phys_refs_check(void);
 

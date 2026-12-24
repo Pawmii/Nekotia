@@ -328,9 +328,9 @@ bool libspdm_aead_aes_gcm_decrypt_prealloc(void *context,
     return r == 0;
 }
 
-// libspdm_random_bytes deliberately remains unresolved. The kernel's normal
-// random path presently permits a timing fallback and is not a validated
-// cryptographic entropy service for this use.
+// libspdm_random_bytes is supplied by the separate rng_os provider, whose
+// native CPU source policy fails closed on ineligible or unavailable entropy.
+// These interoperable crypto primitives never supply a timing/PRNG fallback.
 
 // Fixed public known-answer vectors only, not device/session data. The
 // expected values are independent of the module's Mbed TLS implementation.
