@@ -1351,8 +1351,8 @@ EMFILE, firmware mode, selftests и FAT32 также пройдены.
 ровно один итог 243/0, с порядком actual receipt и guest markers;
 `07edd36` снова выполнен с нуля и оба строгих gate прошли.
 GitHub CI run 32 (51803581064, опубликованный `5411be6`)
-действительно завершился успешно; новый hosted GitHub run этого
-среза ещё не подтверждён.
+действительно завершился успешно. Следующий GitHub CI run 33
+(51807403473, опубликованный `0881b03`) также завершился успешно.
 
 Native raw audit добавил только уже kernel-resolved импорт
 `neko::drivers::current_load_epoch`: 203/205/262 − 146 =
@@ -1362,6 +1362,47 @@ Native raw audit добавил только уже kernel-resolved импорт
 status неизменны, 24 source replacements. Нерешённый
 `neko_nv_full_rm_startup_exclusive` не объявлен исполненным.
 Нового device owner/DMA/GSP/3D или аппаратной готовности нет.
+
+
+**Actual committed named control publication.** На `b220492`
+реальная linked owned Device `/dev/nvidiactl` имеет candidate epoch
+самого authenticated loader; открыть named File можно только после
+отдельного фактического committed publication receipt ядра.
+Пока ещё активен initializer, настоящий named open отказывает,
+нулевое число native File owners проверено; после retirement callback,
+но до commit, kernel повторно получает отказ named open того же
+Device. Лишь после фактического commit проверено настоящее открытие
+того же Device как живого File и нормальное закрытие. Existing private
+anonymous fixture остаётся отдельным ограниченным initializer путём.
+Это корректный порядок публикации version-only control File, а не
+права RM client, capability или GPU operation; не утверждение о
+всех возможных конкурентных сценариях.
+
+Повторная полная последовательная проверка `b220492` действительно
+status 0: host **127/0** (ASan/UBSan сохранены, прежнее custom-stack
+warning без sanitizer errors), native build/audit и **26/26** свежих
+BIOS/UEFI (24 прежних профиля плюс два strict rollback). В каждом
+обычном 14 signed NVIDIA госте ровно по одному маркеру
+`actual active load epoch denied named control open; zero native File owners verified`
+перед authenticated callback retirement и
+`actual retired-precommit NVIDIA control open denied, committed same Device and File verified; no RM admission`
+после него, до verified-and-loaded. В двух dedicated rollback гостях
+сохранились оба настоящих prepub/invocation цикла и -10/image-unmapped;
+оба новых положительных marker появились ровно один раз, только
+на успешном втором callback, до fresh retry/final publication.
+Все прежние guest/firmware/typed backing/root/UART gates подтверждены,
+полные 243/0 в 16 signed, 239/0 в четырёх ordinary/MMIO, 240/0
+в шести OSS loader/IPC. Никакого failed publication diagnostic
+или дополнительного допущенного RM клиента не наблюдалось.
+
+Raw добавил только разрешённый kernel импорт
+`neko::drivers::published_load_epoch`: 204/206/263 − 147 =
+**57/59/116** (56/56/113 ABI + 1/3/3 явно будущих gate).
+Missing rows, future gates, прежние resolved names, roots/retained
+providers/combined link status точно равны `07edd36`,
+24 source replacements. Нерешённый full startup exclusive owner
+gate остаётся. Новый hosted GitHub run `b220492` ещё не подтверждён.
+Нет full RM/IRQ/GSP/VRAM/3D readiness.
 
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
@@ -1604,17 +1645,17 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `07edd36`, actual authenticated loader receipt import; missing ABI/future gates
-  совпадают с `5698ff7`). В
+  `b220492`, actual committed-loader receipt import; missing ABI/future gates
+  совпадают с `07edd36`). В
   `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
-  | Область аудита | Внешних имён до учёта ядра | После 146 экспортов ядра |
+  | Область аудита | Внешних имён до учёта ядра | После 147 экспортов ядра |
   |---|---:|---:|
-  | `raw_combined_link`: глобальные startup/driver roots | 203 | **57** |
-  | `raw_runtime_extended_link`: расширенный runtime/очередь | 205 | **59** |
-  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 262 | **116** |
+  | `raw_combined_link`: глобальные startup/driver roots | 204 | **57** |
+  | `raw_runtime_extended_link`: расширенный runtime/очередь | 206 | **59** |
+  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 263 | **116** |
 
   Глобальная компоновка требует одно новое **явное будущее условие
   интеграции** `neko_nv_full_rm_startup_exclusive`; расширенный набор
@@ -1623,6 +1664,8 @@ read-only/uncached отображение и снятие отдельного *
   Во всех трёх срезах `5698ff7` добавил к `8821992` только
   нерешённый startup-exclusive gate; `07edd36` добавил к этому
   ровно один разрешённый импорт `neko::drivers::current_load_epoch`.
+  `b220492` добавил только разрешённый
+  `neko::drivers::published_load_epoch`.
   Прежние missing ABI/gates и разрешённые имена сохранены. Число реальных отсутствующих vendor/native ABI
   осталось 56 для global/extended: 38 device ownership/runtime, 11 desktop/client,
   7 optional feature contracts. Путь устройства требует ещё 57 имён сверх
