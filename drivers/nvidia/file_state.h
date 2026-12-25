@@ -4,9 +4,15 @@
 extern "C" {
 #endif
 
-// Publish the version-negotiation control node with its genuine empty native
-// file-private owner. No RM admission, event channel or mapping.
-int64_t neko_nv_create_control_device(void);
+// Link the version-only control node with its exact active loader epoch.
+// The named open remains closed until the kernel commits that same epoch.
+// No RM admission, event channel or mapping.
+int64_t neko_nv_create_control_device(uint64_t load_epoch);
+// Internal committed-epoch query qualified by the actual probe-only stage.
+uint64_t neko_nv_control_published_epoch(void);
+// Actual linked node, but still active/uncommitted initializer: named open
+// must deny admission, with no native File owner created.
+int neko_nv_control_precommit_check(uint64_t load_epoch);
 // Serialized unpublished retirement only: no named node or live owner.
 int neko_nv_control_file_idle(void);
 // Integration-only: unpublished actual File fixture completed; exact named

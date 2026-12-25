@@ -552,6 +552,13 @@ int64_t fail_unpublished_probe(int64_t status) {
 }
 } // namespace
 
+extern "C" uint64_t neko_nv_control_published_epoch() {
+    const uint64_t committed = drivers::published_load_epoch(&driver_load);
+    // False before kernel commit: do not inspect mutable module load state.
+    // After the commit lock's release/acquire, this stage is immutable.
+    return committed && published_stage == PublishedStage::ProbeControlOnly ? committed : 0;
+}
+
 extern "C" int neko_nv_adapter_boot_owner_context() {
     // Actual current prepublication boot owner; not an integration-only
     // fake device or a published/hotplug/unload entry.
@@ -634,7 +641,7 @@ static int64_t load_unpublished_probe() {
     if ((verified_firmware & ~3u) || !neko_nv_firmware_snapshot_idle())
         return fail_unpublished_probe(proc::kErrIo);
     // Clients can negotiate the ABI even when no GPU is installed.
-    auto result = neko_nv_create_control_device();
+    auto result = neko_nv_create_control_device(probe_load_epoch);
     if (result < 0) return fail_unpublished_probe(result);
     if (result == 0) published_stage = PublishedStage::ProbeControlOnly;
     return result;
@@ -683,6 +690,14 @@ int64_t driver_load() {
         // otherwise return with actual module-owned state still live.
         if (!neko_nv_port_base_idle())
             panic("nvidia: NVPort/native child ownership still live at failed module load");
+    } else {
+        if (status || published_stage != PublishedStage::ProbeControlOnly)
+            panic("nvidia: unverified successful control load");
+        if (sysinfo::integration_test_requested()) {
+            if (!neko_nv_control_precommit_check(epoch))
+                panic("nvidia: active load unexpectedly admitted a named File");
+            term::write("\n[nvidia] actual active load epoch denied named control open; zero native File owners verified\n");
+        }
     }
     if (!probe_load_owned()) panic("nvidia: native initialization owner lost");
     probe_load_epoch = 0;

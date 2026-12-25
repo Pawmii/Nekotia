@@ -57,9 +57,30 @@ struct LoadInvocation {
     LoadEntry entry;
     sched::Thread* thread;
 };
+struct PublishedInvocation {
+    uint64_t epoch;
+    Module* module;
+    LoadEntry entry;
+};
 sync::SpinLock invocation_lock{};
 LoadInvocation invocation{};
+PublishedInvocation published_invocation{};
 uint64_t next_invocation = 1;
+uint64_t verified_publication_epoch;
+
+bool invocation_empty_locked() {
+    return !invocation.epoch && !invocation.module && !invocation.entry && !invocation.thread;
+}
+
+bool publication_empty_locked() {
+    return !published_invocation.epoch && !published_invocation.module &&
+        !published_invocation.entry && !verified_publication_epoch;
+}
+
+bool publication_empty() {
+    sync::ScopedLock guard(invocation_lock);
+    return publication_empty_locked();
+}
 
 // Interrupts disabled by the caller. An active synchronous call owns its
 // live native Thread until return; the scheduler's numeric IDs can wrap.
@@ -74,8 +95,8 @@ sched::Thread* initializer_thread() {
 int64_t begin_invocation(Module& module, LoadEntry entry, uint64_t& epoch) {
     cpu::InterruptGuard irq;
     sync::ScopedLock guard(invocation_lock);
-    if (invocation.epoch || invocation.module || invocation.entry || invocation.thread)
-        panic("drivers: unexpected nested NVIDIA load invocation");
+    if (!invocation_empty_locked() || !publication_empty_locked())
+        panic("drivers: unexpected existing NVIDIA load or publication owner");
     auto* thread = initializer_thread();
     if (!(irq.flags & (1u << 9)) || !thread || !entry) return kErrAccess;
     if (!next_invocation || next_invocation == ~uint64_t(0)) return kErrLimit;
@@ -84,16 +105,92 @@ int64_t begin_invocation(Module& module, LoadEntry entry, uint64_t& epoch) {
     return 0;
 }
 
-void end_invocation(Module& module, LoadEntry entry, uint64_t epoch) {
+LoadInvocation end_invocation(Module& module, LoadEntry entry, uint64_t epoch) {
     cpu::InterruptGuard irq;
     sync::ScopedLock guard(invocation_lock);
     // Do not publish or unmap the module if the actual invocation owner is
     // unexpectedly lost. No new owner may overwrite a live receipt.
     if (!(irq.flags & (1u << 9)) || !epoch || invocation.epoch != epoch ||
         invocation.module != &module || invocation.entry != entry ||
-        !invocation.thread || initializer_thread() != invocation.thread)
+        !invocation.thread || initializer_thread() != invocation.thread || !publication_empty_locked())
         panic("drivers: NVIDIA load invocation owner lost");
+    const LoadInvocation completed = invocation;
     invocation = {};
+    return completed; // never derive a new receipt from an untrusted scalar
+}
+
+void commit_invocation(const LoadInvocation& completed, Module& module, LoadEntry entry) {
+    cpu::InterruptGuard irq;
+    sync::ScopedLock guard(invocation_lock);
+    if (!(irq.flags & (1u << 9)) || !completed.epoch || completed.epoch == ~uint64_t(0) ||
+        next_invocation != completed.epoch + 1 || completed.module != &module || completed.entry != entry ||
+        !completed.thread || completed.thread != initializer_thread() || !module.size || !module.ioctl || !module.unload ||
+        !invocation_empty_locked() || !publication_empty_locked())
+        panic("drivers: NVIDIA committed load owner not established");
+    // Only after actual successful callback return AND dispatcher publication.
+    // SpinLock release/acquire orders the initializer's candidate/stage and
+    // VFS generation stores before any admitted named open. This is not a
+    // revocable operation lease: this module's unload remains Busy.
+    published_invocation = {completed.epoch, &module, entry};
+}
+
+#if defined(NEKO_NV_LOAD_ROLLBACK_FIXTURE) && NEKO_NV_LOAD_ROLLBACK_FIXTURE
+bool verified_publication(const Module& module, uint64_t epoch) {
+    sync::ScopedLock guard(invocation_lock);
+    return epoch && published_invocation.epoch == epoch && published_invocation.module == &module &&
+        published_invocation.entry && verified_publication_epoch == epoch;
+}
+#endif
+
+bool publication_selftest_complete() {
+    if (!sysinfo::integration_test_requested()) return true;
+    sync::ScopedLock guard(invocation_lock);
+    for (const auto& m : modules)
+        if (str::equals(m.name, "nvidia"))
+            return published_invocation.module == &m && published_invocation.entry &&
+                published_invocation.epoch && verified_publication_epoch == published_invocation.epoch;
+    return true;
+}
+
+constexpr const char* nvidia_control_path = "/dev/nvidiactl";
+
+uint32_t check_uncommitted_control(LoadEntry entry, LoadEntry other) {
+    // Actual successful module callback linked its final owned Device. The
+    // active invocation has retired, but the kernel has not committed it.
+    // Denial must not just be caused by trying to open from atomic context.
+    {
+        cpu::InterruptGuard irq;
+        if (!(irq.flags & (1u << 9)) || !initializer_thread())
+            panic("drivers: NVIDIA precommit test outside native initializer context");
+    }
+    if (!publication_empty() || published_load_epoch(entry) || published_load_epoch(nullptr) ||
+        other == entry || published_load_epoch(other))
+        panic("drivers: unexpected NVIDIA publication before commit");
+    vfs::Stat before{}, after{};
+    if (vfs::stat(nvidia_control_path, before) || before.type != vfs::Type::Device || !before.id)
+        panic("drivers: successful NVIDIA load did not link its control Device");
+    vfs::File* denied = nullptr;
+    if (vfs::open(nvidia_control_path, vfs::kRead, denied) != kErrAccess || denied ||
+        vfs::stat(nvidia_control_path, after) || after.type != vfs::Type::Device || after.id != before.id)
+        panic("drivers: retired, uncommitted NVIDIA load admitted or changed its control Device");
+    return before.id;
+}
+
+bool check_committed_control(const LoadInvocation& completed, LoadEntry other, uint32_t node_id) {
+    if (!node_id || published_load_epoch(completed.entry) != completed.epoch ||
+        published_load_epoch(nullptr) || other == completed.entry || published_load_epoch(other)) return false;
+    vfs::File* held = nullptr;
+    if (vfs::open(nvidia_control_path, vfs::kRead, held) || !held) return false;
+    vfs::Stat st{};
+    const bool exact = !vfs::fstat(held, st) && st.type == vfs::Type::Device && st.id == node_id &&
+        !vfs::supports_poll_events(held) && !vfs::poll(held, vfs::kPollIn | vfs::kPollOut);
+    vfs::close(held);
+    if (!exact) return false;
+    sync::ScopedLock guard(invocation_lock);
+    if (published_invocation.epoch != completed.epoch || published_invocation.module != completed.module ||
+        published_invocation.entry != completed.entry || verified_publication_epoch) return false;
+    verified_publication_epoch = completed.epoch;
+    return true;
 }
 
 struct Image {
@@ -170,18 +267,21 @@ int64_t load(size_t i) {
         }
     }
     const auto entry = reinterpret_cast<LoadEntry>(base + h.load);
-    if (str::equals(m.name, "nvidia")) {
+    const auto wrong_entry = reinterpret_cast<LoadEntry>(base + h.unload);
+    const bool nvidia = str::equals(m.name, "nvidia");
+    LoadInvocation completed{};
+    uint32_t precommit_node = 0;
+    if (nvidia) {
         uint64_t epoch = 0;
         r = begin_invocation(m, entry, epoch);
         if (r == 0) {
-            const auto wrong_entry = reinterpret_cast<LoadEntry>(base + h.unload);
             if (current_load_epoch(entry) != epoch || current_load_epoch(nullptr) ||
                 (wrong_entry != entry && current_load_epoch(wrong_entry)))
                 panic("drivers: NVIDIA load invocation query invariant failed");
             r = entry();
             // Every returning path, including a real negative load, retires
             // the same owner before the existing unmap or publication.
-            end_invocation(m, entry, epoch);
+            completed = end_invocation(m, entry, epoch);
             if (current_load_epoch(entry))
                 panic("drivers: NVIDIA load invocation still live after return");
             if (sysinfo::integration_test_requested())
@@ -191,12 +291,29 @@ int64_t load(size_t i) {
         r = entry();
     }
     if (r < 0) {
+        if (nvidia && !publication_empty()) panic("drivers: NVIDIA negative load has a committed owner");
         release(base, h.size);
         return r;
+    }
+    if (nvidia) {
+        // A successful module callback cannot be turned into a negative
+        // result after the final named node has been linked.
+        if (r || !completed.epoch) panic("drivers: invalid successful NVIDIA load receipt");
+        if (sysinfo::integration_test_requested()) precommit_node = check_uncommitted_control(entry, wrong_entry);
     }
     m.unload = reinterpret_cast<decltype(m.unload)>(base + h.unload);
     m.ioctl = reinterpret_cast<decltype(m.ioctl)>(base + h.ioctl);
     m.size = h.size;
+    if (nvidia) {
+        commit_invocation(completed, m, entry);
+        if (sysinfo::integration_test_requested()) {
+            const bool ok = check_committed_control(completed, wrong_entry, precommit_node);
+            term::write(ok ? "\n[drivers] actual retired-precommit NVIDIA control open denied, committed same Device and File verified; no RM admission\n" :
+                             "\n[drivers] NVIDIA committed control publication check FAILED\n");
+            // A diagnostic failure is a failed selftest, not permission to
+            // unmap the already committed module or withdraw its callbacks.
+        }
+    }
     return 0;
 }
 
@@ -283,7 +400,7 @@ int64_t load_rollback_fixture(size_t i) {
     sync::MutexGuard guard(lock);
     auto& m = modules[i];
     const uint64_t before = cold_next_invocation();
-    if (m.size || m.ioctl || m.unload || !before || before > ~uint64_t(0) - 2 ||
+    if (m.size || m.ioctl || m.unload || !publication_empty() || !before || before > ~uint64_t(0) - 2 ||
         !rollback_image_pages(i, false) || !path_absent(rollback_control_path) ||
         !path_absent(rollback_caps_parent) || !path_absent(rollback_caps_path))
         return rollback_fixture_failed("module, invocation or namespace not cold");
@@ -302,7 +419,7 @@ int64_t load_rollback_fixture(size_t i) {
     const int64_t rejected = load(i);
     const uint64_t after_rejection = cold_next_invocation();
     const bool unpublished = !m.size && !m.ioctl && !m.unload && after_rejection &&
-        rollback_image_pages(i, false);
+        publication_empty() && rollback_image_pages(i, false);
     const bool same_dir = rollback_dir(generation, remaining) && remaining.id == original.id;
     if (!unpublished || !same_dir)
         return rollback_fixture_failed("first load did not leave an unmapped image and exact conflict owner");
@@ -325,8 +442,8 @@ int64_t load_rollback_fixture(size_t i) {
         return loaded < 0 ? loaded : kErrIo;
     }
     vfs::Stat fresh{};
-    if (cold_next_invocation() != after_rejection + 1 || m.size != image_size(i) ||
-        !m.ioctl || !m.unload || !rollback_image_pages(i, true) ||
+    if (cold_next_invocation() != after_rejection + 1 || !verified_publication(m, after_rejection) ||
+        m.size != image_size(i) || !m.ioctl || !m.unload || !rollback_image_pages(i, true) ||
         vfs::stat(rollback_control_path, fresh) != 0 || fresh.type != vfs::Type::Device || !fresh.id || fresh.id == original.id ||
         vfs::check_owned(rollback_control_path, &rollback_owner, generation) != kErrAccess ||
         m.ioctl(0xd000, 0) != 1 || m.ioctl(0xd001, 0) != 0 || m.ioctl(0xd040, 0) != 1)
@@ -342,6 +459,11 @@ int64_t unload(size_t i) {
     if (!m.size) return kErrNotFound;
     auto r = m.unload();
     if (r < 0) return r;
+    // NVIDIA currently returns Busy. A future successful unload must
+    // first close/drain admitted operations and retire the real receipt;
+    // do not mistake a live committed owner for an unloadable mapping.
+    if (str::equals(m.name, "nvidia") && !publication_empty())
+        panic("drivers: NVIDIA published admission still live on unload");
     m.ioctl = nullptr;
     m.unload = nullptr;
     release(kBases[i], m.size);
@@ -375,6 +497,17 @@ uint64_t current_load_epoch(int64_t (*entry)()) {
     auto* thread = initializer_thread();
     return entry && invocation.module && invocation.epoch && thread &&
            entry == invocation.entry && thread == invocation.thread ? invocation.epoch : 0;
+}
+
+uint64_t published_load_epoch(int64_t (*entry)()) {
+    sync::ScopedLock guard(invocation_lock);
+    if (!entry || !sched::running()) return 0;
+    auto* t = sched::current();
+    // Unlike the active initializer query, an ordinary admitted open can
+    // run on a user thread. An IRQ's interrupted identity is not a caller.
+    if (!t || t == smp::this_cpu()->idle || exc::state()->irq_depth) return 0;
+    return invocation_empty_locked() && published_invocation.module && published_invocation.epoch &&
+        entry == published_invocation.entry ? published_invocation.epoch : 0;
 }
 
 void early_init() {
@@ -459,6 +592,7 @@ bool selftest() {
             unload(i) != kErrNotFound || load(i) || load(i) != kErrExists || m.ioctl(0xd011, 0) ||
             m.ioctl(0xd010, 0) < 0 || m.ioctl(0xffff, 0) != kErrNotSupported) return false;
     }
+    if (!publication_selftest_complete()) return false;
 #if defined(NEKO_NV_LOAD_ROLLBACK_FIXTURE) && NEKO_NV_LOAD_ROLLBACK_FIXTURE
     // The dedicated profile must also prove the actual negative and fresh
     // load, even if the ordinary driver checks all succeeded.

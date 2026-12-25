@@ -24,6 +24,9 @@ struct ControlState {
 uint64_t live_states;
 uint8_t control_owner; // private cookie, not a user authority
 uint32_t control_generation;
+// Bound to the final actual node before linking it. A genuine negative
+// creation clears it; a successful committed control is immutable.
+uint64_t control_candidate_epoch;
 bool unpublished_fixture_passed;
 uint8_t control_fixture_cookie;
 bool control_fixture_running;
@@ -55,12 +58,19 @@ bool owner_empty(const ControlState* s) {
 
 int64_t open_control(void* node, uint32_t, void*& state) {
     state = nullptr;
-    // Named opens arrive only from the protected node's publication, which
-    // binds control_generation under the VFS namespace lock. The exact
-    // integration boot fixture uses a private, unreachable anonymous node.
-    const bool admitted = !node ? control_generation != 0 :
-        node == &control_fixture_cookie && control_fixture_running &&
-        !control_generation && sysinfo::integration_test_requested() && !proc::current();
+    // Namespace linking is not the authenticated kernel load commit. Check
+    // the actual committed receipt FIRST; before publication a named open
+    // never reads the initializer's mutable candidate or generation.
+    bool admitted;
+    if (!node) {
+        const uint64_t committed = neko_nv_control_published_epoch();
+        admitted = committed && committed == control_candidate_epoch && control_generation;
+    } else {
+        // The existing unpublished fixture has only its private anonymous node.
+        admitted = node == &control_fixture_cookie && control_fixture_running &&
+            !control_candidate_epoch && !control_generation &&
+            sysinfo::integration_test_requested() && !proc::current();
+    }
     if (!admitted || neko_nv_in_irq() || !neko_nv_can_sleep()) return proc::kErrAccess;
     auto* s = static_cast<ControlState*>(heap::alloc_zeroed(sizeof(ControlState)));
     if (!s) return proc::kErrNoMemory;
@@ -154,7 +164,7 @@ bool check_lifetime() {
     // The actual same open/close ops run through an unpublished native
     // File before any user can reach the path. Only this private cookie
     // admits construction while the actual named node is still absent.
-    if (control_generation || control_fixture_running || proc::current() ||
+    if (control_candidate_epoch || control_generation || control_fixture_running || proc::current() ||
         !sysinfo::integration_test_requested() || !neko_nv_empty_file_idle() || !named_counts_match(0))
         return false;
     NekoNvPrincipalReceipt kernel_receipt{1, 1, 1, 1}; // verify actual unavailable output is cleared
@@ -207,10 +217,11 @@ bool check_lifetime() {
 } // namespace
 
 extern "C" int neko_nv_control_file_idle() {
-    return !control_generation && !control_fixture_running && named_counts_match(0);
+    return !control_candidate_epoch && !control_generation && !control_fixture_running && named_counts_match(0);
 }
 
-extern "C" int64_t neko_nv_create_control_device() {
+extern "C" int64_t neko_nv_create_control_device(uint64_t load_epoch) {
+    if (!load_epoch || drivers::current_load_epoch(&driver_load) != load_epoch) return proc::kErrAccess;
     if (control_generation) return proc::kErrExists;
     if (!neko_nv_control_file_idle() || !neko_nv_empty_file_idle() ||
         neko_nv_in_irq() || !neko_nv_can_sleep() || !neko_nv_control_events_check()) return proc::kErrIo;
@@ -218,10 +229,43 @@ extern "C" int64_t neko_nv_create_control_device() {
         unpublished_fixture_passed = check_lifetime();
         if (!unpublished_fixture_passed) return proc::kErrIo;
     }
-    // The final fallible step is atomic owned publication. No fixture or
-    // operation after linking is allowed to return a load failure. On any
-    // earlier failure no user path has ever referred to our callbacks.
-    return vfs::create_owned_per_open_device(path, &ops, nullptr, &control_owner, control_generation);
+    // The final fallible step links the owned node. Its candidate is bound
+    // before VFS makes the name reachable; only the kernel can subsequently
+    // commit the actual authenticated load. On a genuine negative creation
+    // VFS publishes no node and leaves the generation zero.
+    if (drivers::current_load_epoch(&driver_load) != load_epoch) return proc::kErrAccess;
+    control_candidate_epoch = load_epoch;
+    const int64_t result = vfs::create_owned_per_open_device(path, &ops, nullptr, &control_owner, control_generation);
+    if (result < 0) {
+        if (control_generation) panic("nvidia: contradictory negative control publication");
+        control_candidate_epoch = 0;
+    } else if (result || !control_generation) {
+        panic("nvidia: unverified linked control publication");
+    }
+    return result;
+}
+
+extern "C" int neko_nv_control_precommit_check(uint64_t load_epoch) {
+    // The real initializer is still active, so absence of both receipts or
+    // an anonymous test object cannot stand in for this named denial.
+    if (!sysinfo::integration_test_requested() || !load_epoch || !neko_nv_can_sleep() ||
+        drivers::current_load_epoch(&driver_load) != load_epoch ||
+        neko_nv_control_published_epoch() || control_candidate_epoch != load_epoch ||
+        !control_generation || control_fixture_running || !named_counts_match(0) ||
+        !neko_nv_empty_file_idle()) return 0;
+    const uint32_t generation = control_generation;
+    vfs::Stat before{}, after{};
+    if (vfs::check_owned(path, &control_owner, generation) || vfs::stat(path, before) ||
+        before.type != vfs::Type::Device || !before.id) return 0;
+    vfs::File* denied = nullptr;
+    // A contrary result after the final node link is an invariant failure,
+    // not a recoverable load error. The caller will preserve the image.
+    if (vfs::open(path, vfs::kRead, denied) != proc::kErrAccess || denied) return 0;
+    return drivers::current_load_epoch(&driver_load) == load_epoch &&
+        !neko_nv_control_published_epoch() && control_candidate_epoch == load_epoch &&
+        control_generation == generation && vfs::check_owned(path, &control_owner, generation) == 0 &&
+        vfs::stat(path, after) == 0 && after.type == vfs::Type::Device && after.id == before.id &&
+        named_counts_match(0) && neko_nv_empty_file_idle();
 }
 
 extern "C" int64_t neko_nv_control_publication_check() {
