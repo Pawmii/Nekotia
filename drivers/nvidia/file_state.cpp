@@ -66,8 +66,11 @@ int64_t open_control(void* node, uint32_t, void*& state) {
         const uint64_t committed = neko_nv_control_published_epoch();
         admitted = committed && committed == control_candidate_epoch && control_generation;
     } else {
-        // The existing unpublished fixture has only its private anonymous node.
-        admitted = node == &control_fixture_cookie && control_fixture_running &&
+        // The private fixture opens synchronously on the one actual load
+        // initializer, before final linking. Check that owner before its
+        // mutable fixture state, even for the unreachable anonymous cookie.
+        admitted = node == &control_fixture_cookie && drivers::current_load_epoch(&driver_load) &&
+            control_fixture_running &&
             !control_candidate_epoch && !control_generation &&
             sysinfo::integration_test_requested() && !proc::current();
     }
