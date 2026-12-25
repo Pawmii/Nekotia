@@ -1190,6 +1190,33 @@ status 0; исходный CI grep и точный `selftest: ok — 127 passed,
 прогона `ee97342` остаются отдельным историческим результатом. Новый
 успешный GitHub CI run ещё не подтверждён, аппаратной вехи нет.
 
+
+**Полная повторная проверка после исправлений CI/SMP.** В GitHub CI run 28
+hosted selftests прошли **127/0**, сборка musl и BIOS — **239/0**;
+UEFI VM не запустилась из-за отсутствия старого пути
+`/usr/share/OVMF/OVMF_CODE.fd`. В `cfd4096` CI использует пакетный
+combined 4 MiB образ Noble `/usr/share/ovmf/OVMF.fd` с обязательной
+проверкой принадлежности пакету, наличия, читаемости и ненулевого размера.
+BIOS и UEFI по-прежнему обязательны; новый полный GitHub run ещё не
+подтверждён. Отдельное локальное двухпроцессорное GUI испытание сначала
+получило 128/1 на BIOS (SMP busy-thread observation). В `883efc7`
+наблюдения CPU стали локальными у каждого probe и сливаются под lock,
+при прежнем критерии нескольких CPU; повтор отдельного испытания дал
+129/0 в обеих firmware. Это подтверждает улучшение результата, но не
+доказывает причину любой SMP ошибки или работу GPU (GUI опыт вне этой ветки).
+
+На собственно NVIDIA срезе `cfd4096` локально вновь выполнены настоящий
+host `127/0` (status 0, ASan/UBSan сохранены; то же предупреждение
+`__asan_handle_no_return`, без sanitizer errors) и **все 24** свежих
+native BIOS/UEFI прогона: 14 NVIDIA по 243/0, 4 ordinary/MMIO по 239/0,
+6 OSS loader/IPC по 240/0. Во всех NVIDIA прогонах проверены прежний
+порядок root-only и named-control/EMFILE маркеров, а также исключительные
+pair/partial/absent firmware markers; в каждом госте прежние UART
+probe/drain и ordinary wait проверки. Native raw audit совпал побайтно
+с `ee97342`: 24 source replacements, 200/202/259 минус 144 экспортов
+= 56/58/115 (113 ABI + 2 будущих gate для device path). Это повторная
+проверка прежних NVIDIA возможностей, не новая RM/GSP/DMA/3D веха.
+
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
 `build/nvidia-owned-mmio/`; код fixture присутствует только с
@@ -1431,7 +1458,7 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `ee97342`). В `build/nvidia/audit/native/native.json` сравнивайте именно
+  `cfd4096`, побайтно совпадает с `ee97342`). В `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
