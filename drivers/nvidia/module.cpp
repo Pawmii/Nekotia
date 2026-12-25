@@ -850,6 +850,11 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             const int r = neko_nv_tdisp_fixture_check();
             return (r == 1 || r == 2) ? r : proc::kErrIo;
         }
+        case 0xd05c:
+            // Historical relation to the actual held readable control File,
+            // never an opener ID, credential, permission or operation lease.
+            if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
+            return neko_nv_ctl_principal_check(static_cast<int64_t>(arg));
         default: return proc::kErrNotSupported;
     }
 }

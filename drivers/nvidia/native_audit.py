@@ -1394,9 +1394,20 @@ def main():
         if (not named_required <= named_imports or ordinary_node not in named_imports or poll_node in named_imports or
                 not all(nm(empty_file_units[0]).get(n) == "T" for n in named_required)):
             raise RuntimeError("named control File does not use the actual opaque empty owner or preserves an event-enabled node instead")
+        principal_units = [p for p in providers if p.name == "nvidia.process_os.o"]
+        dispatch_units = [p for p in providers if p.name == "nvidia.o"]
+        principal_observer = "neko_nv_current_principal"
+        principal_relation = "neko_nv_ctl_principal_check"
+        if (len(principal_units) != 1 or len(dispatch_units) != 1 or
+                principal_observer not in named_imports or
+                nm(principal_units[0]).get(principal_observer) != "T" or
+                nm(named_file_units[0]).get(principal_relation) != "T" or
+                principal_relation not in nm(dispatch_units[0], undefined=True)):
+            raise RuntimeError("named control File does not retain the actual process identity observation and relation dispatch")
         named_roots = named_required | {"neko_nv_empty_file_all_cold", "neko_nv_empty_file_counts",
             "neko_nv_empty_file_fixture_status", "neko_nv_empty_file_idle", "neko_nv_control_file_idle",
-            "neko_nv_create_control_device", "neko_nv_control_publication_check", "neko_nv_ctl_checks", "neko_nv_ctl_pid_ref"}
+            "neko_nv_create_control_device", "neko_nv_control_publication_check", "neko_nv_ctl_checks", "neko_nv_ctl_pid_ref",
+            principal_observer, principal_relation}
         retained = sorted(named_roots & set(prelink) & set(final))
         if set(retained) != named_roots:
             raise RuntimeError("actual named control native owner/anonymous history/retirement roots incomplete")
@@ -1408,7 +1419,8 @@ def main():
             "facility": "native-named-version-only-control-empty-nvfp-ownership",
             "retained_private_lifecycle_symbols": retained,
             "named_node_has_event_subscription": False,
-            "limitation": "genuine permanently empty pinned nvfp and native locks per actual named File, nonrecycled role-bound lifetime and last-close; version/PID only, poll0/epoll unsupported, no raw vendor getter, full RM cleanup, client, device, mapping, authorization or event grant"})
+            "historical_opener_relation_symbols": [principal_observer, principal_relation],
+            "limitation": "genuine permanently empty pinned nvfp and native locks per actual named File, nonrecycled role-bound lifetime and last-close; version/PID and integration-only scalar historical opener relation, not caller authority or raw identity; poll0/epoll unsupported, no raw vendor getter, full RM cleanup, client, device, mapping, authorization or event grant"})
     if any(p.name == "port-core-native.o" for p in a.raw_provider):
         port_observers = {"portInitialize", "portShutdown", "portIsInitialized",
                           "neko_nv_port_native_refs", "neko_nv_log_vendor_start_status"}
