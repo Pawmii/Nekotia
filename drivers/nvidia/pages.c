@@ -842,7 +842,12 @@ NV_STATUS NV_API_CALL nv_dma_map_alloc(nv_dma_device_t *dev, NvU64 count, NvU64 
     if (!valid) return NV_ERR_INVALID_ARGUMENT;
     // A valid requested width or PCI probe is not a DMA grant. No device
     // mapping may overwrite the page array or original allocation handle.
-    if (dev) return pending_dma_status(dev);
+    if (dev) {
+        NV_STATUS status = pending_dma_status(dev);
+        // Preserve the read-only refusal for valid pending devices without
+        // hiding an unknown or invalid descriptor behind that status.
+        return status == NV_ERR_NOT_READY && readOnly ? NV_ERR_NOT_SUPPORTED : status;
+    }
     return readOnly ? NV_ERR_NOT_SUPPORTED : NV_ERR_NOT_READY;
 }
 
@@ -1035,7 +1040,11 @@ static int check_pages(NvBool contiguous)
     nv_dma_device_t nonmember = {0};
     if (nv_dma_map_alloc(NULL, 3, addresses, contiguous, NV_FALSE, &candidate) !=
             NV_ERR_NOT_READY ||
+        nv_dma_map_alloc(NULL, 3, addresses, contiguous, NV_TRUE, &candidate) !=
+            NV_ERR_NOT_SUPPORTED ||
         nv_dma_map_alloc(&nonmember, 3, addresses, contiguous, NV_FALSE, &candidate) !=
+            NV_ERR_INVALID_DEVICE ||
+        nv_dma_map_alloc(&nonmember, 3, addresses, contiguous, NV_TRUE, &candidate) !=
             NV_ERR_INVALID_DEVICE ||
         nv_dma_unmap_alloc(&nonmember, 3, addresses, &candidate) != NV_ERR_INVALID_DEVICE ||
         nv_dma_unmap_alloc(NULL, 3, addresses, &candidate) != NV_ERR_NOT_READY ||
