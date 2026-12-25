@@ -181,9 +181,9 @@ static NV_STATUS native_read(void *handle, NvU32 offset, NvU32 *value)
     return config_status(neko_nv_pci_read(handle, offset, 4, value));
 }
 
-static NV_STATUS provenance(const nv_state_t *nv, void **handle)
+static NV_STATUS provenance(const NekoNvAdapterRef *ref, void **handle)
 {
-    enum NekoNvPciResult result = neko_nv_adapter_pci_provenance(nv, handle);
+    enum NekoNvPciResult result = neko_nv_adapter_ref_pci(ref, handle);
     // An unsupported/incomplete live PCI resource snapshot is not proof
     // of missing extended capability. Reserve NOT_SUPPORTED for a checked
     // device with no usable PDI/extended config.
@@ -193,20 +193,27 @@ static NV_STATUS provenance(const nv_state_t *nv, void **handle)
 NV_STATUS NV_API_CALL nv_pci_read_gpu_pdi_from_dvsec(nv_state_t *nv, NvU64 *pdi)
 {
     if (!nv || !pdi) return NV_ERR_INVALID_ARGUMENT;
+    NekoNvAdapterRef ref = {0};
+    // Only address equality against actual published native records is
+    // performed before the held reference. Never dereference foreign nv.
+    if (!neko_nv_adapter_hold_native(nv, &ref)) return NV_ERR_INVALID_ARGUMENT;
     void *handle = NULL;
-    // No reading a fabricated nv_state_t, arbitrary BDF, or unregistered
-    // native pointer. This is an internal RM output, not a user pointer.
-    NV_STATUS status = provenance(nv, &handle);
-    if (status != NV_OK) return status;
-    NvU64 candidate;
-    status = read_pdi_chain(native_read, handle, &candidate);
-    if (status == NV_OK || status == NV_ERR_NOT_SUPPORTED) {
-        void *current = NULL;
-        NV_STATUS live = provenance(nv, &current);
-        if (live != NV_OK) return live;
-        if (current != handle) return NV_ERR_GPU_IS_LOST;
+    NvU64 candidate = 0;
+    NV_STATUS status = provenance(&ref, &handle);
+    if (status == NV_OK) {
+        status = read_pdi_chain(native_read, handle, &candidate);
+        if (status == NV_OK || status == NV_ERR_NOT_SUPPORTED) {
+            void *current = NULL;
+            NV_STATUS live = provenance(&ref, &current);
+            if (live != NV_OK) status = live;
+            else if (current != handle) status = NV_ERR_GPU_IS_LOST;
+        }
     }
+    // The actual held receipt spans the complete PCI walk/recheck and output.
+    // Already admitted operations may finish while terminal closure denies
+    // new holds; their storage cannot retire until exact release.
     if (status == NV_OK) *pdi = candidate;
+    if (!neko_nv_adapter_ref_release(&ref)) neko_nv_adapter_lifetime_fault();
     return status;
 }
 
@@ -393,13 +400,17 @@ int neko_nv_device_facts_check(void)
 
 int neko_nv_device_facts_check_adapter(struct NekoNvAdapterState *adapter)
 {
-    nv_state_t *native = neko_nv_adapter_native(adapter);
-    if (!neko_nv_adapter_soc_irq_idle(native)) return -1;
+    NekoNvAdapterRef ref = {0};
+    NekoNvAdapterView view = {0};
+    if (!neko_nv_adapter_hold_state(adapter, &ref)) return -1;
+    int result = -1;
+    if (!neko_nv_adapter_ref_view(&ref, &view) || !view.native ||
+        !neko_nv_adapter_ref_soc_irq_idle(&ref)) goto done;
+    nv_state_t *native = view.native;
     NvU32 irq_data = 0x55;
     if (nv_get_current_irq_type(native) != NV_SOC_IRQ_INVALID_TYPE ||
         nv_get_current_irq_priv_data(native, &irq_data) != NV_ERR_GENERIC || irq_data != 0x55)
-        return -1;
-
+        goto done;
     NvU64 candidate = 0x55;
     NV_STATUS status = nv_pci_read_gpu_pdi_from_dvsec(native, &candidate);
     int untouched = candidate == 0x55;
@@ -407,11 +418,12 @@ int neko_nv_device_facts_check_adapter(struct NekoNvAdapterState *adapter)
     *(volatile NvU64 *)&candidate = 0;
     if (status == NV_OK) {
         neko_nv_log("[nvidia] checked native PDI present; no SoC IRQ source or device ownership granted\n");
-        return 1;
-    }
-    if (status == NV_ERR_NOT_SUPPORTED && untouched) {
+        result = 1;
+    } else if (status == NV_ERR_NOT_SUPPORTED && untouched) {
         neko_nv_log("[nvidia] no usable PDI via checked native config; no SoC IRQ source or device ownership granted\n");
-        return 0;
+        result = 0;
     }
-    return -1;
+done:
+    if (!neko_nv_adapter_ref_release(&ref)) neko_nv_adapter_lifetime_fault();
+    return result;
 }

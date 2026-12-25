@@ -24,17 +24,16 @@ struct NekoNvAdapterState {
     NvU32 chip_id;
 };
 
-// Serialized by module load/failure cleanup and its private diagnostic path.
-// No RM worker/IRQ/user context can see this table; real ownership is absent.
-static struct NekoNvAdapterState *adapters[NEKO_NV_ADAPTER_MAX];
-
-static int member(const struct NekoNvAdapterState *state)
-{
-    if (!state) return 0;
-    for (NvU32 i = 0; i < NEKO_NV_ADAPTER_MAX; ++i)
-        if (adapters[i] == state) return 1;
-    return 0;
-}
+// The actual separate pending CPU metadata owner is prepared and detached
+// only through private exact construction/closing tickets. W5's native
+// implementation binds the allocated descriptor before assigning dma_dev;
+// detach clears metadata but the stored backing is freed here only at
+// actual private rollback or terminal all-owner retirement.
+extern int neko_nv_adapter_boot_owner_context(void);
+extern NV_STATUS neko_nv_dma_prepare_pending(const NekoNvAdapterBuild *, NvU32);
+extern int neko_nv_dma_prepared_request(const NekoNvAdapterBuild *, uint32_t *, uint64_t *);
+extern int neko_nv_dma_detach_build(const NekoNvAdapterBuild *);
+extern int neko_nv_dma_detach_close(const NekoNvAdapterClose *);
 
 static int valid_bar(const struct NekoNvPciSnapshot *p, NvU32 n)
 {
@@ -151,9 +150,29 @@ static int metadata_matches(const nv_state_t *nv, const struct NekoNvPciSnapshot
     return 1;
 }
 
+static void abort_build(NekoNvAdapterBuild *build, struct NekoNvAdapterState *state)
+{
+    NekoNvAdapterView view = {0}, reclaim_view = {0};
+    NekoNvAdapterReclaim reclaim = {0};
+    if (!neko_nv_adapter_construct_view(build, &view) || view.owner != state ||
+        view.native != &state->native || state->reservation_token ||
+        (view.pending && (!neko_nv_dma_detach_build(build) || state->native.dma_dev)) ||
+        state->native.dma_dev)
+        neko_nv_adapter_lifetime_fault();
+    // The actual never-Live private owner has no ticket or external raw
+    // pointer. Return storage only after registry confirms the exact owner.
+    if (!neko_nv_adapter_lifetime_abort(build, &reclaim, &reclaim_view) ||
+        reclaim_view.owner != view.owner || reclaim_view.native != view.native ||
+        reclaim_view.pending != view.pending || reclaim_view.index != view.index)
+        neko_nv_adapter_lifetime_fault();
+    if (reclaim_view.pending) portMemFree(reclaim_view.pending);
+    neko_nv_free(reclaim_view.owner);
+    if (!neko_nv_adapter_lifetime_finish_reclaim(&reclaim)) neko_nv_adapter_lifetime_fault();
+}
+
 struct NekoNvAdapterState *neko_nv_adapter_create(uint32_t index, uint32_t boot42)
 {
-    if (index >= NEKO_NV_ADAPTER_MAX || adapters[index]) return NULL;
+    if (!neko_nv_adapter_boot_owner_context() || !neko_nv_can_sleep() || index >= NEKO_NV_ADAPTER_MAX) return NULL;
     struct NvChip chip = {0};
     struct NekoNvPciSnapshot p = {0};
     if (!neko_nv_chip(boot42, &chip) || chip.id != NEKO_NV_GA106_CHIP ||
@@ -162,9 +181,17 @@ struct NekoNvAdapterState *neko_nv_adapter_create(uint32_t index, uint32_t boot4
     struct NekoNvAdapterState *state = neko_nv_alloc(sizeof(*state));
     if (!state) return NULL;
     __builtin_memset(state, 0, sizeof(*state));
+    NekoNvAdapterBuild build = {0};
+    // Track the actual allocated owner before any fallible conversion,
+    // topology, pending descriptor or cooperative PCI reservation action.
+    if (!neko_nv_adapter_lifetime_begin(index, state, &state->native, &build))
+    {
+        neko_nv_free(state); // never admitted or exposed
+        return NULL;
+    }
     if (!convert(&p, &state->native))
     {
-        neko_nv_free(state);
+        abort_build(&build, state);
         return NULL;
     }
     state->pci = p;
@@ -172,32 +199,23 @@ struct NekoNvAdapterState *neko_nv_adapter_create(uint32_t index, uint32_t boot4
     state->chip_id = chip.id;
     state->native.handle = p.handle;
     state->native.os_state = state;
-    // Firmware topology is context, never a DMA grant. Unknown/invalid/absent
-    // topology all leave the independently negotiated pending DMA state unbound.
-    if (!neko_nv_dma_topology_for_adapter(index, p.handle, &state->topology))
+    if (!neko_nv_dma_topology_for_adapter(index, p.handle, &state->topology) ||
+        neko_nv_dma_prepare_pending(&build, chip.id) != NV_OK || state->native.dma_mask)
     {
-        neko_nv_free(state);
-        return NULL;
-    }
-    // Worker #18 records the vendor-reported DMA width on this genuine
-    // native nv_state_t, domain-unbound. This must not activate a usable mask.
-    if (neko_nv_dma_attach_pending(&state->native, chip.id) != NV_OK ||
-        state->native.dma_mask != 0)
-    {
-        if (state->native.dma_dev) neko_nv_dma_detach_pending(&state->native);
-        if (!state->native.dma_dev) neko_nv_free(state);
-        else neko_nv_log("[nvidia] failed pending DMA state quarantined\n");
+        abort_build(&build, state);
         return NULL;
     }
     uint32_t bits;
     uint64_t ceiling;
+    NekoNvAdapterView prepared = {0};
+    if (!neko_nv_adapter_construct_view(&build, &prepared) || prepared.owner != state ||
+        prepared.native != &state->native || !prepared.pending || prepared.pending != state->native.dma_dev)
+        neko_nv_adapter_lifetime_fault();
     if (!metadata_matches(&state->native, &p) ||
-        !neko_nv_dma_pending_request(&state->native, &bits, &ceiling) ||
+        !neko_nv_dma_prepared_request(&build, &bits, &ceiling) ||
         bits != 47 || ceiling != ((1ull << 47) - 1))
     {
-        neko_nv_dma_detach_pending(&state->native);
-        if (!state->native.dma_dev) neko_nv_free(state);
-        else neko_nv_log("[nvidia] failed pending DMA state quarantined\n");
+        abort_build(&build, state);
         return NULL;
     }
     // Try a cooperative software reservation after the actual read-only probe
@@ -220,36 +238,37 @@ struct NekoNvAdapterState *neko_nv_adapter_create(uint32_t index, uint32_t boot4
         default:
             neko_nv_log("[nvidia] PCI preattach unavailable: device/ resource validation failed\n"); break;
     }
-    adapters[index] = state;
+    if ((state->reservation_status == NEKO_NV_RES_RESERVED) != !!state->reservation_token ||
+        !neko_nv_adapter_lifetime_publish(&build))
+        neko_nv_adapter_lifetime_fault();
     return state;
 }
 
-nv_state_t *neko_nv_adapter_native(struct NekoNvAdapterState *state)
+static struct NekoNvAdapterState *held_state(const NekoNvAdapterRef *ref)
 {
-    return member(state) ? &state->native : NULL;
+    NekoNvAdapterView view = {0};
+    if (!neko_nv_adapter_ref_view(ref, &view) || !view.owner || !view.native || !view.pending)
+        return NULL;
+    // These pointers come only from an exact retained actual Live registry
+    // entry. The reference keeps the storage alive, even if terminal close
+    // begins during a slow operation. No pointer from the raw caller is read.
+    struct NekoNvAdapterState *state = view.owner;
+    if (view.native != &state->native || view.index != state->pci.index ||
+        view.pending != state->native.dma_dev || state->native.os_state != state)
+        return NULL;
+    return state;
 }
 
-static struct NekoNvAdapterState *from_native(const nv_state_t *native)
-{
-    if (!native) return NULL;
-    // Do not read arbitrary nv->os_state/handle before native identity.
-    for (NvU32 i = 0; i < NEKO_NV_ADAPTER_MAX; ++i)
-        if (adapters[i] && &adapters[i]->native == native)
-            return adapters[i];
-    return NULL;
-}
-
-enum NekoNvPciResult neko_nv_adapter_pci_provenance(const nv_state_t *native, void **handle)
+enum NekoNvPciResult neko_nv_adapter_ref_pci(const NekoNvAdapterRef *ref, void **handle)
 {
     if (!handle) return NEKO_NV_PCI_INVALID_ARGUMENT;
-    struct NekoNvAdapterState *state = from_native(native);
+    struct NekoNvAdapterState *state = held_state(ref);
     if (!state) return NEKO_NV_PCI_INVALID_DEVICE;
-    // This is identity-only, not the stronger preattach invariant: the
-    // upstream UUID reader may run after real RM private state is created.
-    // Do not require priv == NULL or an unbound DMA mask just to read
-    // identity; neither can authorize another function or a DMA operation.
+    const nv_state_t *native = &state->native;
     const struct NekoNvPciSnapshot *saved = &state->pci;
-    if (!saved->handle || native->os_state != state || native->handle != saved->handle ||
+    // Identity only; neither matching PCI nor a software reference grants
+    // a hardware owner or a new private RM/DMA/IRQ state.
+    if (!saved->handle || native->handle != saved->handle ||
         native->pci_info.domain != saved->domain || native->pci_info.bus != saved->bus ||
         native->pci_info.slot != saved->slot || native->pci_info.function != saved->function ||
         native->pci_info.vendor_id != saved->vendor || native->pci_info.device_id != saved->device ||
@@ -266,67 +285,117 @@ enum NekoNvPciResult neko_nv_adapter_pci_provenance(const nv_state_t *native, vo
         live.class_code != saved->class_code || live.subclass != saved->subclass ||
         live.prog_if != saved->prog_if || live.revision != saved->revision)
         return NEKO_NV_PCI_GONE;
-    // The full RM/hotplug owner must replace this serialized lifetime gate
-    // with a real held adapter lease before introducing such concurrency.
+    if (!neko_nv_adapter_ref_current(ref)) return NEKO_NV_PCI_NOT_READY;
     *handle = saved->handle;
     return NEKO_NV_PCI_OK;
 }
 
-int neko_nv_adapter_soc_irq_idle(const nv_state_t *native)
+int neko_nv_adapter_ref_soc_irq_idle(const NekoNvAdapterRef *ref)
 {
-    struct NekoNvAdapterState *state = from_native(native);
-    // An idle SoC source is not a live/non-live PCI INTx/MSI assertion.
-    // Only read state already known to be our native PCI preattach object.
-    return state && state->native.os_state == state && state->native.handle == state->pci.handle &&
+    struct NekoNvAdapterState *state = held_state(ref);
+    // Read only the actual native preattach sentinel/count, not a PCI/MSI
+    // assertion or a hardware interrupt owner. Recheck terminal admission.
+    return state && state->native.handle == state->pci.handle &&
            state->native.num_soc_irqs == 0 && state->native.current_soc_irq == -1 &&
-           !NV_IS_SOC_DISPLAY_DEVICE(&state->native);
+           !NV_IS_SOC_DISPLAY_DEVICE(&state->native) && neko_nv_adapter_ref_current(ref);
 }
 
-void neko_nv_adapter_destroy(struct NekoNvAdapterState *state)
+int neko_nv_adapter_soc_irq_idle(const nv_state_t *native)
 {
-    if (!member(state)) return;
-    // This teardown only applies to software-only preattach state.
-    if (!metadata_matches(&state->native, &state->pci) || state->native.os_state != state ||
-        state->native.handle != state->pci.handle)
+    NekoNvAdapterRef ref = {0};
+    if (!neko_nv_adapter_hold_native(native, &ref)) return 0;
+    int ok = neko_nv_adapter_ref_soc_irq_idle(&ref);
+    if (!neko_nv_adapter_ref_release(&ref)) neko_nv_adapter_lifetime_fault();
+    return ok;
+}
+
+int neko_nv_adapter_seal(uint32_t expected_live)
+{
+    return neko_nv_adapter_boot_owner_context() && neko_nv_can_sleep() && neko_nv_adapter_lifetime_seal(expected_live);
+}
+
+int neko_nv_adapter_unpublished_retire_all(void)
+{
+    // Only the module's verified unpublished failure path calls this. Close
+    // new admission before checking the actual outstanding owner references.
+    // No waiting/forcing/draining: a live ticket is a real retained owner.
+    if (!neko_nv_adapter_boot_owner_context() || !neko_nv_can_sleep()) return 0;
+    if (!neko_nv_adapter_lifetime_close_all() || !neko_nv_firmware_snapshot_idle()) return 0;
+    for (;;)
     {
-        neko_nv_log("[nvidia] refusing preattach state destruction after ownership change\n");
-        return;
-    }
-    if (state->reservation_token)
-    {
-        if (!neko_nv_pci_release_preattach(state->pci.index, state, state->reservation_token))
-        {
-            neko_nv_log("[nvidia] refusing to free live software PCI reservation\n");
-            return;
-        }
+        NekoNvAdapterClose close = {0}; NekoNvAdapterView view = {0};
+        int next = neko_nv_adapter_lifetime_next_close(&close, &view);
+        if (next < 0) return 0;
+        if (!next) break;
+        struct NekoNvAdapterState *state = view.owner;
+        if (!state || view.native != &state->native || view.index != state->pci.index ||
+            !view.pending || view.pending != state->native.dma_dev ||
+            !metadata_matches(&state->native, &state->pci) || state->native.os_state != state ||
+            state->native.handle != state->pci.handle ||
+            (state->reservation_status == NEKO_NV_RES_RESERVED) != !!state->reservation_token)
+            return 0;
+        if (state->reservation_token &&
+            !neko_nv_pci_release_preattach(state->pci.index, state, state->reservation_token))
+            return 0; // Detaching remains retained; do not guess a release.
         state->reservation_token = 0;
         state->reservation_status = NEKO_NV_RES_NONE;
+        if (!neko_nv_dma_detach_close(&close) || state->native.dma_dev)
+            return 0;
+        state->native.handle = NULL;
+        state->native.os_state = NULL;
+        // Store exact original raw addresses in Retired tombstones. Do not
+        // recycle any actual backing before the entire registry is retired.
+        if (!neko_nv_adapter_lifetime_closed(&close)) return 0;
     }
-    neko_nv_dma_detach_pending(&state->native);
-    if (state->native.dma_dev)
+    for (;;)
     {
-        neko_nv_log("[nvidia] preattach DMA descriptor could not be detached\n");
-        return;
+        NekoNvAdapterReclaim reclaim = {0}; NekoNvAdapterView view = {0};
+        int next = neko_nv_adapter_lifetime_next_reclaim(&reclaim, &view);
+        if (next < 0) return 0;
+        if (!next) break;
+        struct NekoNvAdapterState *state = view.owner;
+        if (!state || view.native != &state->native || view.index != state->pci.index ||
+            !view.pending || state->native.dma_dev || state->native.handle || state->native.os_state ||
+            state->reservation_token || state->reservation_status != NEKO_NV_RES_NONE)
+            return 0;
+        // All actual records lost admission, all tickets absent, every
+        // cooperative reservation and pending descriptor detached. This is
+        // the final unpublished teardown, never a published/hotplug reclaim.
+        portMemFree(view.pending);
+        neko_nv_free(view.owner);
+        if (!neko_nv_adapter_lifetime_finish_reclaim(&reclaim)) neko_nv_adapter_lifetime_fault();
     }
-    adapters[state->pci.index] = NULL;
-    state->native.handle = NULL;
-    state->native.os_state = NULL;
-    neko_nv_free(state);
+    return neko_nv_adapter_boot_clean();
+}
+
+int neko_nv_adapter_boot_clean(void)
+{
+    return neko_nv_adapter_lifetime_cold() && neko_nv_firmware_snapshot_idle();
+}
+
+static uint32_t reservation_status_held(const NekoNvAdapterRef *ref)
+{
+    struct NekoNvAdapterState *state = held_state(ref);
+    if (!state) return NEKO_NV_RES_INVALID;
+    if (state->reservation_status == NEKO_NV_RES_RESERVED &&
+        !neko_nv_pci_reservation_current(state->pci.index, state, state->reservation_token))
+        return NEKO_NV_RES_STALE;
+    return neko_nv_adapter_ref_current(ref) ? state->reservation_status : NEKO_NV_RES_STALE;
 }
 
 uint32_t neko_nv_adapter_reservation_status(const struct NekoNvAdapterState *state)
 {
-    if (!member(state)) return NEKO_NV_RES_INVALID;
-    if (state->reservation_status == NEKO_NV_RES_RESERVED &&
-        !neko_nv_pci_reservation_current(state->pci.index, state, state->reservation_token))
-        return NEKO_NV_RES_STALE;
-    return state->reservation_status;
+    NekoNvAdapterRef ref = {0};
+    if (!neko_nv_adapter_hold_state(state, &ref)) return NEKO_NV_RES_INVALID;
+    uint32_t status = reservation_status_held(&ref);
+    if (!neko_nv_adapter_ref_release(&ref)) neko_nv_adapter_lifetime_fault();
+    return status;
 }
 
-int neko_nv_adapter_state_check(const struct NekoNvAdapterState *state)
+int neko_nv_adapter_ref_state_check(const NekoNvAdapterRef *ref)
 {
-    if (!member(state) || state->chip_id != NEKO_NV_GA106_CHIP ||
-        state->native.os_state != state || !state->native.dma_dev ||
+    struct NekoNvAdapterState *state = held_state(ref);
+    if (!state || state->chip_id != NEKO_NV_GA106_CHIP ||
         state->native.handle != state->pci.handle || !state->native.handle)
         return 0;
     struct NekoNvPciSnapshot live = {0};
@@ -347,17 +416,22 @@ int neko_nv_adapter_state_check(const struct NekoNvAdapterState *state)
         current.reserved_constraints != state->topology.reserved_constraints ||
         current.constraints_unknown != state->topology.constraints_unknown)
         return 0;
-    // Reservation is a live software exclusion, never sufficient hardware
-    // authority. If initially blocked, no token exists; if held it must remain
-    // current under fresh quiescence and display checks.
     if ((state->reservation_status == NEKO_NV_RES_RESERVED) != !!state->reservation_token ||
-        (state->reservation_token && neko_nv_adapter_reservation_status(state) != NEKO_NV_RES_RESERVED))
+        (state->reservation_token && reservation_status_held(ref) != NEKO_NV_RES_RESERVED))
         return 0;
-    // The pending width remains a *requirement*, not a DMA grant.
     uint32_t bits;
     uint64_t ceiling;
     return neko_nv_dma_pending_request(&state->native, &bits, &ceiling) &&
-           bits == 47 && ceiling == ((1ull << 47) - 1);
+           bits == 47 && ceiling == ((1ull << 47) - 1) && neko_nv_adapter_ref_current(ref);
+}
+
+int neko_nv_adapter_state_check(const struct NekoNvAdapterState *state)
+{
+    NekoNvAdapterRef ref = {0};
+    if (!neko_nv_adapter_hold_state(state, &ref)) return 0;
+    int ok = neko_nv_adapter_ref_state_check(&ref);
+    if (!neko_nv_adapter_ref_release(&ref)) neko_nv_adapter_lifetime_fault();
+    return ok;
 }
 
 int neko_nv_adapter_conversion_check(void)
