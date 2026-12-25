@@ -1,6 +1,9 @@
 // Authenticated kernel modules from the initial RAM disk.
 #include <neko/runtime.hpp>
 #include <neko/firmware_boot.hpp>
+#if defined(NEKO_NV_LOAD_ROLLBACK_FIXTURE) && NEKO_NV_LOAD_ROLLBACK_FIXTURE
+#include <neko/cc_platform.hpp>
+#endif
 #include <optional/monocypher-ed25519.h>
 #include "public.hpp"
 
@@ -197,6 +200,143 @@ int64_t load(size_t i) {
     return 0;
 }
 
+#if defined(NEKO_NV_LOAD_ROLLBACK_FIXTURE) && NEKO_NV_LOAD_ROLLBACK_FIXTURE
+// Only the dedicated boot integration image exercises this actual failure.
+// The protected directory is native VFS storage, not a module callback.
+constexpr const char* rollback_control_path = "/dev/nvidiactl";
+constexpr const char* rollback_caps_parent = "/proc/driver/nvidia";
+constexpr const char* rollback_caps_path = "/proc/driver/nvidia/capabilities";
+uint8_t rollback_owner;
+bool load_rollback_verified;
+
+uint64_t cold_next_invocation() {
+    sync::ScopedLock guard(invocation_lock);
+    if (invocation.epoch || invocation.module || invocation.entry || invocation.thread) return 0;
+    return next_invocation;
+}
+
+bool path_absent(const char* path) {
+    vfs::Stat st{};
+    return vfs::stat(path, st) == kErrNotFound;
+}
+
+bool rollback_image_pages(size_t i, bool mapped) {
+    const uint64_t base = kBases[i], bytes = image_size(i);
+    if (!bytes || bytes % kPage || vmm::translate(base - kPage) != ~uint64_t(0) ||
+        vmm::translate(base + bytes) != ~uint64_t(0)) return false;
+    // Observe every actual image PTE and both guard pages; this is not a
+    // separate strict SMP TLB acknowledgement or global PMM leak test.
+    for (uint64_t offset = 0; offset < bytes; offset += kPage)
+        if ((vmm::translate(base + offset) != ~uint64_t(0)) != mapped) return false;
+    return true;
+}
+
+bool rollback_dir(uint32_t generation, vfs::Stat& st) {
+    return generation && vfs::check_owned(rollback_control_path, &rollback_owner, generation) == 0 &&
+        vfs::stat(rollback_control_path, st) == 0 && st.type == vfs::Type::Directory && st.id && !st.size;
+}
+
+int64_t rollback_fixture_failed(const char* why) {
+    term::write("\n[drivers] NVIDIA negative-load fixture REFUSED/FAILED: ");
+    term::write(why);
+    term::write("\n");
+    return kErrIo;
+}
+
+bool rollback_lab_profile() {
+    // The isolated runner fixes TCG and does not accept passthrough or extra
+    // devices. CPUID alone is NOT a proof of physical hardware absence.
+    const auto cc = cc_platform::inspect();
+    if (cc.hypervisor != cc_platform::Hypervisor::Tcg || !cc_platform::permits_nonconfidential_config(cc) ||
+        !pci::count() || pci::find(0x10de, 0xffff) >= 0) return false;
+    const int32_t endpoint = pci::find(0x1b36, 0x0005);
+    if (endpoint < 0 || pci::find(0x1b36, 0x0005, uint32_t(endpoint) + 1) >= 0) return false;
+    const auto* child = pci::get(uint32_t(endpoint));
+    if (!child || child->header_type || child->class_code || child->subclass != 0xff) return false;
+    for (uint32_t i = 0; i < pci::count(); ++i) {
+        const auto* d = pci::get(i);
+        if (!d || d->segment || d->bus || d->header_type || d->vendor_id == 0x10de) return false;
+    }
+    // Validate the actual boot-recursed flat fixture and every enumerated
+    // function's current identity via the existing mediated route API.
+    // Unscanned advertised ECAM buses remain unknown; never change the
+    // global PCI inventory-complete fact or infer general hardware absence.
+    pci::UpstreamRoute route{};
+    if (pci::resolve_upstream(uint32_t(endpoint), route) != pci::RouteResult::Ok || route.bridge_count ||
+        route.root_port != pci::kNoRouteDevice || route.other_root_port != pci::kNoRouteDevice ||
+        route.root_pcie_cap || route.first_pcie_cap) return false;
+    const auto* host = pci::get(route.host);
+    return host && !host->header_type && host->class_code == 6 && !host->subclass;
+}
+
+int64_t load_rollback_fixture(size_t i) {
+    bool initializer = false;
+    {
+        cpu::InterruptGuard irq;
+        initializer = sysinfo::integration_test_requested() && (irq.flags & (1u << 9)) && initializer_thread();
+    }
+    if (!initializer) return rollback_fixture_failed("not the native integration initializer");
+    if (!rollback_lab_profile()) return rollback_fixture_failed("not the isolated TCG flat PCI test profile");
+    term::write("\n[drivers] isolated TCG flat PCI fixture and no enumerated NVIDIA function verified; no firmware-wide PCI absence claim\n");
+    if (!pci::inventory_complete())
+        term::write("[drivers] firmware-wide PCI inventory remains incomplete; using the closed emulated profile only\n");
+    sync::MutexGuard guard(lock);
+    auto& m = modules[i];
+    const uint64_t before = cold_next_invocation();
+    if (m.size || m.ioctl || m.unload || !before || before > ~uint64_t(0) - 2 ||
+        !rollback_image_pages(i, false) || !path_absent(rollback_control_path) ||
+        !path_absent(rollback_caps_parent) || !path_absent(rollback_caps_path))
+        return rollback_fixture_failed("module, invocation or namespace not cold");
+
+    uint32_t generation = 0;
+    vfs::Stat original{}, remaining{};
+    if (vfs::mkdir_owned(rollback_control_path, &rollback_owner, generation) != 0)
+        return rollback_fixture_failed("could not create the private conflict directory");
+    if (!rollback_dir(generation, original))
+        return rollback_fixture_failed("conflict directory ownership not established");
+
+    // The normal authenticated loader and actual module run unmodified.
+    // Its final owned per-open publication encounters our existing child
+    // and returns EEXIST; all real module-owned resources must retire via
+    // the module's existing negative return guards before image release.
+    const int64_t rejected = load(i);
+    const uint64_t after_rejection = cold_next_invocation();
+    const bool unpublished = !m.size && !m.ioctl && !m.unload && after_rejection &&
+        rollback_image_pages(i, false);
+    const bool same_dir = rollback_dir(generation, remaining) && remaining.id == original.id;
+    if (!unpublished || !same_dir)
+        return rollback_fixture_failed("first load did not leave an unmapped image and exact conflict owner");
+    // Only retire our actual directory, never anything published by the
+    // module or another owner. Unexpected clean failure is not retried.
+    if (vfs::remove_owned(rollback_control_path, &rollback_owner, generation) != 0 ||
+        !path_absent(rollback_control_path) ||
+        vfs::check_owned(rollback_control_path, &rollback_owner, generation) != kErrNotFound)
+        return rollback_fixture_failed("could not retire the exact conflict directory");
+    if (rejected != kErrExists || after_rejection != before + 1 ||
+        !path_absent(rollback_caps_parent) || !path_absent(rollback_caps_path))
+        return rollback_fixture_failed("expected real callback conflict and complete unpublished rollback");
+    term::write("\n[drivers] actual NVIDIA control namespace conflict returned -10; load receipt retired and image unmapped\n");
+
+    // Re-enter only after the exact conflict, owner and old mappings have
+    // retired. Authentication runs again; no module instance is adopted.
+    const int64_t loaded = load(i);
+    if (loaded != 0) {
+        rollback_fixture_failed("fresh authenticated load failed");
+        return loaded < 0 ? loaded : kErrIo;
+    }
+    vfs::Stat fresh{};
+    if (cold_next_invocation() != after_rejection + 1 || m.size != image_size(i) ||
+        !m.ioctl || !m.unload || !rollback_image_pages(i, true) ||
+        vfs::stat(rollback_control_path, fresh) != 0 || fresh.type != vfs::Type::Device || !fresh.id || fresh.id == original.id ||
+        vfs::check_owned(rollback_control_path, &rollback_owner, generation) != kErrAccess ||
+        m.ioctl(0xd000, 0) != 1 || m.ioctl(0xd001, 0) != 0 || m.ioctl(0xd040, 0) != 1)
+        return rollback_fixture_failed("fresh image, native receipt or probe-only control state not verified");
+    load_rollback_verified = true;
+    term::write("\n[drivers] actual NVIDIA control namespace collision, failed load image unmapped and fresh authenticated re-entry verified; no full RM admission\n");
+    return 0;
+}
+#endif
+
 int64_t unload(size_t i) {
     auto& m = modules[i];
     if (!m.size) return kErrNotFound;
@@ -248,7 +388,13 @@ void init() {
     vfs::mkdir("/dev/drivers");
     for (size_t i = 0; i < kCount; ++i) {
         auto& m = modules[i];
-        if (i) report(m, load(i));
+        if (i) {
+#if defined(NEKO_NV_LOAD_ROLLBACK_FIXTURE) && NEKO_NV_LOAD_ROLLBACK_FIXTURE
+            if (str::equals(m.name, "nvidia")) report(m, load_rollback_fixture(i));
+            else
+#endif
+            report(m, load(i));
+        }
         if (vfs::create_device(m.device, &ops, &m) < 0) panic("driver control device unavailable");
     }
 }
@@ -313,6 +459,12 @@ bool selftest() {
             unload(i) != kErrNotFound || load(i) || load(i) != kErrExists || m.ioctl(0xd011, 0) ||
             m.ioctl(0xd010, 0) < 0 || m.ioctl(0xffff, 0) != kErrNotSupported) return false;
     }
+#if defined(NEKO_NV_LOAD_ROLLBACK_FIXTURE) && NEKO_NV_LOAD_ROLLBACK_FIXTURE
+    // The dedicated profile must also prove the actual negative and fresh
+    // load, even if the ordinary driver checks all succeeded.
+    return load_rollback_verified;
+#else
     return true;
+#endif
 }
 }  // namespace neko::drivers
