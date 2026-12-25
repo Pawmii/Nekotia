@@ -496,6 +496,49 @@ $(error PCI route fixture requires only its own approved device chain and standa
 endif
 endif
 
+# Isolated real negative/successful signed NVIDIA load lifecycle on the
+# same standard no-GPU integration machine. No normal ISO/profile change.
+.PHONY: test-nvidia-load-rollback
+test-nvidia-load-rollback:
+	$(MAKE) BUILD=build/nvidia-load-rollback NVIDIA=1 NVIDIA_FW_DIR= NV_LOAD_ROLLBACK_FIXTURE=1 TEST_MACHINE=q35 TEST_MEMORY=256M build/nvidia-load-rollback/drivers/nvidia.sys check-nvidia test
+	@python3 -I scripts/check-nvidia-load-rollback.py build/nvidia-load-rollback/test-bios.log build/nvidia-load-rollback/test-uefi.log
+
+ifeq ($(BUILD),build/nvidia-load-rollback)
+ifneq ($(NV_LOAD_ROLLBACK_FIXTURE),1)
+$(error isolated loader rollback build requires NV_LOAD_ROLLBACK_FIXTURE=1)
+endif
+endif
+ifneq ($(strip $(NV_LOAD_ROLLBACK_FIXTURE)),)
+ifneq ($(NV_LOAD_ROLLBACK_FIXTURE):$(NVIDIA):$(BUILD):$(TEST_MACHINE):$(TEST_MEMORY),1:1:build/nvidia-load-rollback:q35:256M)
+$(error loader rollback fixture requires its isolated standard Q35 NVIDIA integration test)
+endif
+ifneq ($(MAKECMDGOALS),build/nvidia-load-rollback/drivers/nvidia.sys check-nvidia test)
+$(error loader rollback fixture requires module build/check and complete test, not an ordinary ISO)
+endif
+ifeq ($(strip $(OVMF)),)
+$(error loader rollback fixture requires both BIOS and UEFI)
+endif
+ifneq ($(filter 1,$(NV_PRIVATE_STACK) $(NV_PRIVATE_GL_STACK) $(NV_PRIVATE_COMPOSE_STACK) $(NV_DMAR_SMOKE) $(NV_HEADLESS_SMOKE) $(NV_LOADER_SMOKE) $(NV_COMPOSE_IPC_SMOKE) $(NV_EGL_LOADER_SMOKE) $(NV_MMIO_SMOKE) $(NV_DMA_PREFLIGHT) $(NV_MIXED_RAM_SMOKE) $(NV_PCI_ROUTE_SMOKE)),)
+$(error loader rollback fixture cannot combine with other special/private stacks)
+endif
+ifneq ($(strip $(DEADLINE_PROFILE) $(PANIC_EARLY_PROFILE) $(EDU_IRQ_PROFILE) $(NV_FW_REJECTION) $(NVIDIA_FW_DIR)),)
+$(error loader rollback fixture cannot include other diagnostic profiles or GPU firmware)
+endif
+ifneq ($(words $(QEMU)),1)
+$(error loader rollback fixture requires one QEMU executable, not additional flags)
+endif
+ifneq ($(filter-out undefined,$(foreach v,TEST_FLAGS TEST_DISK_FLAGS TEST_NV_BAR_FIXTURE TEST_DEADLINE_FLAGS TEST_MMIO_FLAGS TEST_NIC TEST_DISK TEST_FAT TEST_SATA TEST_NVME TEST_USB,$(origin $(v)))),)
+$(error loader rollback fixture requires default integration devices and scratch disks)
+endif
+ifneq ($(origin KERNEL_FLAGS),file)
+$(error loader rollback fixture requires project kernel compilation flags)
+endif
+$(BUILD)/kernel/runtime/src/arch/x86_64/drivers.cpp.o: private KERNEL_FLAGS += -DNEKO_NV_LOAD_ROLLBACK_FIXTURE=1
+# Keep all standard test devices and scratch disks, but force the dedicated
+# emulator invocation to be TCG and not inherit a user's QEMU configuration.
+test: private TEST_FLAGS += -accel tcg -no-user-config
+endif
+
 # Writable MMIO is enabled at compile time only for the tightly gated,
 # non-NVIDIA boot fixture. No real GPU, pass-through, or normal ISO target.
 .PHONY: test-owned-mmio
