@@ -1279,9 +1279,39 @@ pair/partial/absent firmware маркеры сохранены. Старые d02
 разрешениями операций над устройством. Raw missing rows и разрешённые
 имена всех трёх срезов точно совпадают с `e1a9e40`:
 201/203/260 минус 145 = 56/58/115, 24 source replacements.
-Новый hosted GitHub run этого среза ещё не измерен. Нет подтверждения
+Последующий GitHub CI run 31 для опубликованного среза `7f84c7d`
+успешно завершил все обязательные стадии. Нет подтверждения
 реального удержания работающего GPU, device IRQ, DMA-domain,
 GSP или 3D; новая аппаратная загрузка пока не требуется.
+
+
+**Raw-only late SYS/RMAPI rollback.** В `5698ff7` реально собраны
+производные закреплённых vendor source units для поздней startup
+ошибки после успешной RMAPI initialization: точные текущие SYS/owner
+receipts, проверка empty RMAPI storage, фактические pre-retirement
+обозреватели thread drain, пустых TLS intrusive entry maps и NvLog,
+ожидаемый TLS ref transition 2→1. Сохранены исходные пути pre-RMAPI
+отказа и обычного shutdown; новый exclusive-startup gate требует
+реального отсутствия допущенных внешних producers. Он намеренно
+**нерешён**: `neko_nv_full_rm_startup_exclusive` требует фактический
+current SYS, initializer thread и nonrecycled loader owner receipt.
+Это source/compile/raw audit, а не исполняемый full SYS/client startup
+или доказанное освобождение live RM. Manifest отмечает
+`raw_late_failure_runtime_proved: false` и `runtime_proved: false`
+для late rollback и drain observers.
+
+Локальная полная последовательная проверка `5698ff7` действительно
+завершилась status 0: host **127/0** с сохранёнными ASan/UBSan
+(31 sanitizer compile/link command, прежнее custom-stack warning,
+без sanitizer errors), native build/raw audit и все **24/24** свежих
+BIOS/UEFI с прежними root, named opener/RAM, adapter ticket,
+firmware и UART/ordinary markers (14 NVIDIA по 243/0, 4 ordinary/MMIO
+по 239/0, 6 OSS loader/IPC по 240/0). Raw totals теперь
+202/204/261 − 145 = **57/59/116**, реальные отсутствующие ABI
+по-прежнему **56/56/113**, плюс 1/3/3 явных будущих gate.
+Разрешённые имена, все прежние missing rows и signed-provider
+retained graph неизменны. Full RM combined link всё ещё blocked;
+нового real device authorization или аппаратного допуска нет.
 
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
@@ -1524,23 +1554,28 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `8821992`, missing/resolved sets совпадают с `e1a9e40`). В
+  `5698ff7`, один новый explicit future startup gate; ABI/resolved sets
+  совпадают с `8821992`). В
   `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
   | Область аудита | Внешних имён до учёта ядра | После 145 экспортов ядра |
   |---|---:|---:|
-  | `raw_combined_link`: глобальные startup/driver roots | 201 | **56** |
-  | `raw_runtime_extended_link`: расширенный runtime/очередь | 203 | **58** |
-  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 260 | **115** |
+  | `raw_combined_link`: глобальные startup/driver roots | 202 | **57** |
+  | `raw_runtime_extended_link`: расширенный runtime/очередь | 204 | **59** |
+  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 261 | **116** |
 
-  Расширенный набор добавляет два **явных будущих условия интеграции**
-  `neko_nv_full_rm_work_ready` и `neko_nv_full_rm_device_work_ready`, а не
-  два готовых обработчика; число реальных отсутствующих vendor/native ABI
-  осталось 56. Среди этих 56 — 38 device ownership/runtime, 11 desktop/client,
+  Глобальная компоновка требует одно новое **явное будущее условие
+  интеграции** `neko_nv_full_rm_startup_exclusive`; расширенный набор
+  и device path дополнительно требуют `neko_nv_full_rm_work_ready`
+  и `neko_nv_full_rm_device_work_ready`. Это условия, не обработчики.
+  Во всех трёх срезах все прежние missing rows и resolved imports точь-в-точь
+  совпадают с `8821992`; единственное добавление — нерешённый
+  startup-exclusive gate. Число реальных отсутствующих vendor/native ABI
+  осталось 56 для global/extended: 38 device ownership/runtime, 11 desktop/client,
   7 optional feature contracts. Путь устройства требует ещё 57 имён сверх
-  расширенного набора (113 vendor/native ABI + те же 2 будущих условия;
+  расширенного набора (113 vendor/native ABI + те же 3 будущих условия;
   дополнительные 57 требуют анализа мест вызова).
   Глобальная raw-компоновка проверяет 24 явно описанных замен закреплённых
   source units (`explicit_source_unit_replacements`); число unresolved
@@ -1562,7 +1597,9 @@ read-only/uncached отображение и снятие отдельного *
   Дополнительная raw-only проверка раннего owned child/capability rollback
   в настоящем `system.c` также явно имеет `runtime_proved: false`
   (`raw_early_child_failure_runtime_proved: false`); не выполнены полный
-  root entry, поздний unwind или активация.
+  root entry, поздний unwind или активация. Новый late SYS/raw-only
+  rollback и RMAPI startup guards также имеют `runtime_proved: false`:
+  source/compile observations не заменяют реальный exclusive owner.
   Это три разные области анализа; 56 нельзя выдавать за число недостающих
   функций всей RTX-инициализации. Все три промежуточных raw-объекта —
   **не поставляемые драйверы**, не подписываются и не исполняют эти вызовы.
