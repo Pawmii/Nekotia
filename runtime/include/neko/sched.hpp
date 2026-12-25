@@ -36,6 +36,7 @@ namespace neko::sched {
 enum class Priority : uint8_t { High = 0, Normal = 1, Low = 2 };
 enum class State : uint8_t { Ready = 0, Running = 1, Sleeping = 2, Blocked = 3, Dead = 4 };
 
+class WorkerJoin;
 struct Thread {
     uint64_t rsp;  // saved stack pointer (must stay first: used by switch.S callers)
     uint32_t id;
@@ -75,9 +76,47 @@ struct Thread {
     // Stack-owned private native request while a synchronous Linux socket
     // handler calls the C# network backend. Never inherited by other threads.
     proc::SocketInstallRequest* socket_install;
+    // Optional private native worker lifetime. Only the scheduler binds or
+    // retires this association under its lock; ordinary threads have none.
+    WorkerJoin* worker_join;
+    uint64_t worker_epoch;
 };
 
 using Entry = void (*)(uint64_t arg);
+
+// Stable caller-owned native receipt, zero-initialize before first use.
+// Its storage must outlive the accepted kernel worker until try_join()
+// consumes actual retirement. Private fields are changed only under the
+// scheduler lock; no raw Thread pointer, user handle or numeric TID lease.
+class WorkerJoin {
+    friend struct WorkerJoinAccess;
+    enum class Phase : uint8_t { Cold, Reserved, Live, Retired };
+    uint64_t epoch;
+    Thread* live;
+    uint32_t diagnostic_id;
+    Phase phase;
+public:
+    WorkerJoin() = default;
+    WorkerJoin(const WorkerJoin&) = delete;
+    WorkerJoin& operator=(const WorkerJoin&) = delete;
+};
+static_assert(__is_trivially_constructible(WorkerJoin) && __is_trivially_destructible(WorkerJoin));
+enum class WorkerJoinResult : uint8_t { Pending, Retired, Self, Invalid };
+
+// Starts a genuine kernel worker and binds its exact native Thread before
+// it is runnable. True means an actual accepted receipt, independent of
+// the existing wrapping numeric Thread id. False publishes no worker.
+// Owner serializes spawn/consume; different legitimate owner threads may
+// wait for the same stable object. The worker does not own the receipt.
+bool spawn_joinable(const char* name, Entry entry, uint64_t arg, WorkerJoin& receipt,
+                    Priority priority = Priority::Normal);
+bool worker_owned(const WorkerJoin& receipt);
+bool worker_is_current(const WorkerJoin& receipt);
+// Historical diagnostic value only. May wrap/zero; never a join identity.
+uint32_t worker_diagnostic_id(const WorkerJoin& receipt);
+// Retired means actual post-switch/unlink retirement, consumed exactly
+// once. Pending/Self/Invalid do not reset or force-retire an accepted worker.
+WorkerJoinResult try_join(WorkerJoin& receipt);
 
 // Adopts the current flow of execution as thread #1 ("kernel") and creates the idle thread.
 void init(uint64_t current_stack_top, uint64_t current_stack_size);

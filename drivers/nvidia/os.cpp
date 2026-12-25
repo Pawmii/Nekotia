@@ -5,6 +5,7 @@
 #include "../../runtime/src/core/linux_internal.hpp" // the kernel CLOCK_REALTIME service
 #include "port.h"
 #include "rm_work_os.hpp"
+#include "worker_join.h"
 
 using namespace neko;
 
@@ -155,8 +156,8 @@ void check_work_callback(void* arg) {
 }
 
 // Exercised by the in-guest 0xd022 diagnostic. Heap ownership is shared
-// with the two kernel threads: even a diagnostic timeout cannot leave them
-// with a dangling pointer to a returning ioctl frame.
+// with the real kernel workers. The caller retains its reference through
+// every actual post-switch join, including partial spawn/test timeout.
 struct ContentionCheck {
     RwLock rw;
     Completion q;
@@ -307,25 +308,35 @@ int neko_nv_contention_check() {
     auto* c = create<ContentionCheck>();
     if (!c) return false;
     c->refs = 1;
+    sched::WorkerJoin workers[3]{};
     c->rw.acquire(true, true);
     unsigned started = 0;
     for (; started < 2; ++started) {
         __atomic_add_fetch(&c->refs, 1u, __ATOMIC_RELAXED);
-        if (!sched::spawn("nv-rw-check", reader_check, reinterpret_cast<uint64_t>(c))) {
+        if (!sched::spawn_joinable("nv-rw-check", reader_check, reinterpret_cast<uint64_t>(c), workers[started])) {
             put_check(c);
             break;
         }
     }
+    // The parent still owns the write hold. Each accepted reader is
+    // demonstrably not joinable yet; a notification cannot fake retirement.
+    for (unsigned i = 0; i < started; ++i)
+        if (sched::try_join(workers[i]) != sched::WorkerJoinResult::Pending)
+            panic("nvidia: contention reader retired while blocked by parent");
     bool queued = started == 2 && await_check([&] { return queued_front(c, false); });
     c->rw.release(true);
     bool both_readers = queued && await_check([&] { return two_waiting(c); });
     c->q.wake();
     bool finished = await_check([&] { return __atomic_load_n(&c->finished, __ATOMIC_ACQUIRE) == started; });
     bool writer_ok = false;
+    bool writer_started = false;
     if (both_readers && finished) {
         c->rw.acquire(false, true);
         __atomic_add_fetch(&c->refs, 1u, __ATOMIC_RELAXED);
-        if (sched::spawn("nv-writer-check", writer_check, reinterpret_cast<uint64_t>(c))) {
+        if (sched::spawn_joinable("nv-writer-check", writer_check, reinterpret_cast<uint64_t>(c), workers[2])) {
+            writer_started = true;
+            if (sched::try_join(workers[2]) != sched::WorkerJoinResult::Pending)
+                panic("nvidia: contention writer retired while blocked by parent");
             bool pending = await_check([&] { return queued_front(c, true); });
             bool barged = c->rw.acquire(false, false);
             if (barged) c->rw.release(false);
@@ -337,7 +348,16 @@ int neko_nv_contention_check() {
             put_check(c);
         }
     }
+    // Every accepted reader can now pass the released RW lock and the
+    // sticky completion; every accepted writer can pass the released read
+    // hold. finished is only a test observation, not a lifetime receipt.
+    // Keep our c reference until all actual module callbacks have retired.
+    for (unsigned i = 0; i < started; ++i)
+        nv_worker::join(workers[i], "nvidia: contention reader did not retire");
+    if (writer_started)
+        nv_worker::join(workers[2], "nvidia: contention writer did not retire");
     put_check(c);
+    if (writer_ok) term::write("[nvidia] actual contention CPU workers joined before diagnostic owner release\n");
     return writer_ok;
 }
 
@@ -353,6 +373,7 @@ int neko_nv_work_check() {
     DeferredQueue::Item first{check_work_callback, &c->items[0]};
     bool ok = q.submit(first) == WorkResult::NotReady && q.flush() == WorkResult::NotReady;
     if (!q.start()) {
+        if (q.has_worker()) panic("nvidia: deferred diagnostic start left a worker");
         heap::free(c);
         return false;
     }
@@ -374,12 +395,15 @@ int neko_nv_work_check() {
     ok &= q.flush() == WorkResult::Ok;
     // Flush includes the running callback, not only queued items.
     ok &= c->valid && c->seen == q.capacity + 1;
-    ok &= q.stop() == WorkResult::Ok;
+    if (q.stop() != WorkResult::Ok)
+        panic("nvidia: accepted deferred diagnostic worker did not stop");
     ok &= q.submit(first) == WorkResult::NotReady && q.flush() == WorkResult::NotReady;
     // Start/stop can be repeated after a real join (and no stale tokens).
     if (q.start()) {
-        ok &= q.stop() == WorkResult::Ok;
+        if (q.stop() != WorkResult::Ok)
+            panic("nvidia: restarted deferred diagnostic worker did not stop");
     } else ok = false;
+    if (q.has_worker()) panic("nvidia: deferred diagnostic worker still owned");
     heap::free(c);
     return ok;
 }

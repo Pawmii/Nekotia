@@ -6,6 +6,7 @@
 #include <nekotia.gen.hpp> // actual Nekotia kernel version, not Linux uname
 #include "port.h"
 #include "platform_os.h"
+#include "worker_join.h"
 
 using namespace neko;
 namespace {
@@ -65,7 +66,8 @@ extern "C" int neko_nv_time_handoff_check() {
     auto* c = static_cast<TimeCheck*>(heap::alloc_zeroed(sizeof(TimeCheck)));
     if (!c) return 0;
     c->refs = 2;
-    if (!sched::spawn("nv-clock-check", time_reader, reinterpret_cast<uint64_t>(c))) {
+    sched::WorkerJoin worker{};
+    if (!sched::spawn_joinable("nv-clock-check", time_reader, reinterpret_cast<uint64_t>(c), worker)) {
         heap::free(c);
         return 0;
     }
@@ -79,7 +81,11 @@ extern "C" int neko_nv_time_handoff_check() {
         uint64_t second = __atomic_load_n(&c->second, __ATOMIC_ACQUIRE);
         ok &= first <= second && second <= neko_nv_platform_uptime();
     }
-    release_check(c); // worker owns its own ref through its final signal
+    // The last response precedes the worker's own final reference drop
+    // and return epilogue. Retain our reference until actual retirement.
+    nv_worker::join(worker, "nvidia: clock handoff worker did not retire");
+    release_check(c);
+    if (ok) term::write("[nvidia] actual clock handoff CPU worker joined before diagnostic owner release\n");
     return ok;
 }
 

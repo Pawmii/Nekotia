@@ -23,6 +23,121 @@ void neko_sched_idle();                      // wait for an interrupt (hardware)
 void neko_sched_switch_to(neko::sched::Thread* next);  // kernel stack for ring 3 entries, address space
 
 namespace neko::sched {
+
+// Only this native implementation accesses WorkerJoin's private state.
+// Every call is made with g_lock held and IRQs off. Validate the actual
+// list membership before dereferencing a live Thread (never a stale TID
+// or a caller-selected raw pointer).
+struct __attribute__((visibility("hidden"))) WorkerJoinAccess {
+    using Phase = WorkerJoin::Phase;
+
+    static void verify(const WorkerJoin& r, Thread* all) {
+        switch (r.phase) {
+            case Phase::Cold:
+                if (!r.epoch && !r.live && !r.diagnostic_id) return;
+                break;
+            case Phase::Reserved:
+                if (r.epoch && !r.live && !r.diagnostic_id) return;
+                break;
+            case Phase::Live: {
+                Thread* t = all;
+                while (t && t != r.live) t = t->all_next;
+                if (r.epoch && t && !t->process && t->state != State::Dead &&
+                    t->worker_join == &r && t->worker_epoch == r.epoch && t->id == r.diagnostic_id) return;
+                break;
+            }
+            case Phase::Retired:
+                if (r.epoch && !r.live) return;
+                break;
+        }
+        panic("sched: native worker receipt invariant");
+    }
+
+    static void reset(WorkerJoin& r) {
+        r.epoch = 0;
+        r.live = nullptr;
+        r.diagnostic_id = 0;
+        r.phase = Phase::Cold;
+    }
+
+    static bool reserve(WorkerJoin& r, Thread* all, uint64_t& next, uint64_t& epoch) {
+        verify(r, all);
+        if (r.phase != Phase::Cold || !next || next == ~uint64_t(0)) return false;
+        epoch = next++;
+        r.epoch = epoch;
+        r.phase = Phase::Reserved;
+        return true;
+    }
+
+    static void bind(WorkerJoin& r, uint64_t epoch, Thread* t, Thread* all) {
+        verify(r, all);
+        Thread* accepted = all;
+        while (accepted && accepted != t) accepted = accepted->all_next;
+        if (r.phase != Phase::Reserved || r.epoch != epoch || !accepted ||
+            t->process || t->worker_join || t->worker_epoch)
+            panic("sched: invalid native worker admission");
+        // The actual kernel Thread is not runnable yet. The same lock
+        // protects its insertion into the ready queue AND this receipt.
+        t->worker_join = &r;
+        t->worker_epoch = epoch;
+        r.live = t;
+        r.diagnostic_id = t->id;
+        r.phase = Phase::Live;
+    }
+
+    static bool finish_spawn(WorkerJoin& r, uint64_t epoch, uint32_t returned_id, Thread* all) {
+        verify(r, all);
+        if (r.epoch != epoch) panic("sched: native worker reservation lost");
+        if (r.phase == Phase::Reserved) {
+            if (returned_id) panic("sched: worker returned without binding receipt");
+            reset(r); // real pre-runnable failure, never a live worker
+            return false;
+        }
+        if ((r.phase != Phase::Live && r.phase != Phase::Retired) || r.diagnostic_id != returned_id)
+            panic("sched: native worker spawn receipt changed");
+        return true; // even if the actual diagnostic TID wrapped to zero
+    }
+
+    static void retire(Thread* z, bool removed, Thread* incoming) {
+        if (!z->worker_join) {
+            if (z->worker_epoch) panic("sched: worker retirement lost receipt");
+            return;
+        }
+        auto& r = *z->worker_join;
+        // Incoming flow, after the outgoing kernel callback returned to
+        // neko_thread_start/exit and actually switched off its stack.
+        if (!removed || !incoming || z == incoming || z->state != State::Dead || z->process ||
+            !z->worker_epoch || r.phase != Phase::Live || r.live != z ||
+            r.epoch != z->worker_epoch || r.diagnostic_id != z->id)
+            panic("sched: worker retirement identity invalid");
+        z->worker_join = nullptr;
+        z->worker_epoch = 0;
+        r.live = nullptr;
+        r.phase = Phase::Retired; // LAST receipt access; join may free its storage after g_lock release
+    }
+
+    static bool owned(const WorkerJoin& r, Thread* all) {
+        verify(r, all);
+        return r.phase != Phase::Cold;
+    }
+    static bool is_current(const WorkerJoin& r, Thread* all, Thread* current) {
+        verify(r, all);
+        return r.phase == Phase::Live && r.live == current;
+    }
+    static uint32_t diagnostic(const WorkerJoin& r, Thread* all) {
+        verify(r, all);
+        return r.diagnostic_id;
+    }
+    static WorkerJoinResult consume(WorkerJoin& r, Thread* all, Thread* current) {
+        verify(r, all);
+        if (r.phase == Phase::Live && r.live == current) return WorkerJoinResult::Self;
+        if (r.phase == Phase::Reserved || r.phase == Phase::Live) return WorkerJoinResult::Pending;
+        if (r.phase != Phase::Retired) return WorkerJoinResult::Invalid;
+        reset(r);
+        return WorkerJoinResult::Retired;
+    }
+};
+
 namespace {
 
 using smp::Cpu;
@@ -44,6 +159,7 @@ Thread* g_sleepers = nullptr;
 Thread* g_all = nullptr;
 bool g_running = false;
 uint32_t g_next_id = 1;
+uint64_t g_next_worker_epoch = 1; // nonrecycled independent native receipt
 uint32_t g_count = 0;
 uint64_t g_switches = 0;
 uint64_t g_free_stacks[kMaxFreeStacks];
@@ -132,12 +248,18 @@ void after_switch() {
     if (z && z != c->current) {
         c->zombie = nullptr;
         if (g_free_stack_count < kMaxFreeStacks && z->stack_size == kStackSize) g_free_stacks[g_free_stack_count++] = z->stack_top;
+        bool removed = false;
         for (Thread** p = &g_all; *p; p = &(*p)->all_next) {
             if (*p == z) {
                 *p = z->all_next;
+                removed = true;
                 break;
             }
         }
+        // Publish tracked retirement only after the actual context switch
+        // and list unlink. Descriptor/stack bookkeeping below retains no
+        // access to its former caller-owned join receipt.
+        WorkerJoinAccess::retire(z, removed, c->current);
         --g_count;
     } else {
         z = nullptr;
@@ -240,7 +362,8 @@ void run_idle() { idle_loop(0); }
 bool running() { return g_running; }
 
 namespace {
-uint32_t start_thread(proc::Process* process, const char* name, Entry entry, uint64_t arg, Priority priority);
+uint32_t start_thread(proc::Process* process, const char* name, Entry entry, uint64_t arg, Priority priority,
+                      WorkerJoin* join = nullptr, uint64_t epoch = 0);
 }
 
 uint32_t spawn(const char* name, Entry entry, uint64_t arg, Priority priority) {
@@ -252,7 +375,8 @@ uint32_t spawn_for(proc::Process* process, const char* name, Entry entry, uint64
 }
 
 namespace {
-uint32_t start_thread(proc::Process* process, const char* name, Entry entry, uint64_t arg, Priority priority) {
+uint32_t start_thread(proc::Process* process, const char* name, Entry entry, uint64_t arg, Priority priority,
+                      WorkerJoin* join, uint64_t epoch) {
     if (!g_running || !entry) return 0;
     uint64_t top = 0;
     {
@@ -271,12 +395,72 @@ uint32_t start_thread(proc::Process* process, const char* name, Entry entry, uin
     build_frame(t, top, reinterpret_cast<uint64_t>(entry), arg);
     cpu::InterruptGuard g;
     g_lock.acquire();
+    if (join) WorkerJoinAccess::bind(*join, epoch, t, g_all);
     make_ready(t);
     uint32_t id = t->id;  // The new thread can already exit once g_lock is released.
     g_lock.release();
     return id;
 }
 }  // namespace
+
+bool spawn_joinable(const char* name, Entry entry, uint64_t arg, WorkerJoin& receipt, Priority priority) {
+    uint64_t epoch = 0;
+    {
+        cpu::InterruptGuard irq;
+        auto* t = current();
+        if (!g_running || !entry || !(irq.flags & (1u << 9)) ||
+            !t || t == smp::this_cpu()->idle || exc::state()->irq_depth) return false;
+        g_lock.acquire();
+        const bool reserved = WorkerJoinAccess::reserve(receipt, g_all, g_next_worker_epoch, epoch);
+        g_lock.release();
+        if (!reserved) return false;
+    }
+    // Same native stack/thread creation as the ordinary scheduler API,
+    // preserving its existing stack cache and numeric-ID behavior.
+    const uint32_t id = start_thread(nullptr, name, entry, arg, priority, &receipt, epoch);
+    cpu::InterruptGuard irq;
+    g_lock.acquire();
+    const bool accepted = WorkerJoinAccess::finish_spawn(receipt, epoch, id, g_all);
+    g_lock.release();
+    return accepted;
+}
+
+bool worker_owned(const WorkerJoin& receipt) {
+    cpu::InterruptGuard irq;
+    g_lock.acquire();
+    const bool owned = WorkerJoinAccess::owned(receipt, g_all);
+    g_lock.release();
+    return owned;
+}
+
+bool worker_is_current(const WorkerJoin& receipt) {
+    cpu::InterruptGuard irq;
+    // IF may be masked by the queue's own lock, but an actual IRQ is
+    // never the interrupted worker's callback context.
+    if (exc::state()->irq_depth) return false;
+    g_lock.acquire();
+    const bool same = WorkerJoinAccess::is_current(receipt, g_all, current());
+    g_lock.release();
+    return same;
+}
+
+uint32_t worker_diagnostic_id(const WorkerJoin& receipt) {
+    cpu::InterruptGuard irq;
+    g_lock.acquire();
+    const uint32_t id = WorkerJoinAccess::diagnostic(receipt, g_all);
+    g_lock.release();
+    return id;
+}
+
+WorkerJoinResult try_join(WorkerJoin& receipt) {
+    cpu::InterruptGuard irq;
+    if (!g_running || !current() || current() == smp::this_cpu()->idle || exc::state()->irq_depth)
+        return WorkerJoinResult::Invalid;
+    g_lock.acquire();
+    const WorkerJoinResult result = WorkerJoinAccess::consume(receipt, g_all, current());
+    g_lock.release();
+    return result;
+}
 
 void yield() {
     if (!g_running) return;

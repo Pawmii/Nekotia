@@ -7,6 +7,7 @@
 #include <neko/runtime.hpp>
 #include <neko/sched.hpp>
 #include "port.h"
+#include "worker_join.h"
 
 namespace neko::nv_work {
 enum class WorkResult { Ok, NotReady, Full, InvalidContext, InvalidArgument };
@@ -21,7 +22,7 @@ struct DeferredQueue {
     Waiter* waiters;
     unsigned head, count;
     uint64_t submitted, completed;
-    uint32_t worker;
+    sched::WorkerJoin worker;
     bool accepting;
 
     static void entry(uint64_t arg) {
@@ -29,18 +30,13 @@ struct DeferredQueue {
         q->run();
     }
 
-    uint32_t worker_id() const { return __atomic_load_n(&worker, __ATOMIC_ACQUIRE); }
-    bool on_worker() const {
-        uint32_t id = worker_id();
-        return id && id == sched::current_id();
-    }
+    bool has_worker() const { return sched::worker_owned(worker); }
+    bool on_worker() const { return sched::worker_is_current(worker); }
 
     bool start() {
-        if (!neko_nv_can_sleep() || worker_id()) return false;
-        // No submissions can be accepted until spawn returns an actual id.
-        uint32_t id = sched::spawn("nv-deferred", entry, reinterpret_cast<uint64_t>(this));
-        if (!id) return false;
-        __atomic_store_n(&worker, id, __ATOMIC_RELEASE);
+        if (!neko_nv_can_sleep() || has_worker()) return false;
+        // No submissions until the actual kernel worker is admitted.
+        if (!sched::spawn_joinable("nv-deferred", entry, reinterpret_cast<uint64_t>(this), worker)) return false;
         cpu::InterruptGuard irq;
         guard.acquire();
         accepting = true;
@@ -94,8 +90,7 @@ struct DeferredQueue {
 
     WorkResult stop() {
         if (!neko_nv_can_sleep() || on_worker()) return WorkResult::InvalidContext;
-        uint32_t id = worker_id();
-        if (!id) return WorkResult::NotReady;
+        if (!has_worker()) return WorkResult::NotReady;
         {
             cpu::InterruptGuard irq;
             guard.acquire();
@@ -106,21 +101,10 @@ struct DeferredQueue {
             guard.release();
         }
         stopped.wait();
-        // stopped is raised at the end of our worker, but the thread can
-        // still be executing the module's return epilogue on another CPU.
-        // Inspect the live kernel-thread list under the scheduler lock before
-        // permitting the owner to destroy the queue or release module code.
-        struct Join { uint32_t id; bool live; } join{id, false};
-        sync::Semaphore tick{};
-        do {
-            join.live = false;
-            sched::for_each_thread(nullptr, [](sched::Thread* t, void* data) {
-                auto* j = static_cast<Join*>(data);
-                if (t->id == j->id) j->live = true;
-            }, &join);
-            if (join.live) tick.wait_for(1, false);
-        } while (join.live);
-        __atomic_store_n(&worker, 0u, __ATOMIC_RELEASE);
+        // The final notification precedes the module return epilogue.
+        // Never return an error or resurrect admission after closing:
+        // this exact worker must have really switched away and retired.
+        nv_worker::join(worker, "nvidia: deferred queue worker did not retire");
         return WorkResult::Ok;
     }
 

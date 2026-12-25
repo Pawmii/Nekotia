@@ -7,6 +7,7 @@
 #include <neko/sched.hpp>
 #include "port.h"
 #include "rm_timer_os.h"
+#include "worker_join.h"
 
 using namespace neko;
 namespace {
@@ -36,25 +37,6 @@ bool deadline_after(uint64_t delay, uint64_t& out) {
     return true;
 }
 
-// Join actual scheduler thread retirement, not just its final notification.
-// On failure we must not let a stack-owned callback context or module code
-// escape a still-running worker. Private fixture callbacks are bounded.
-void join_worker(uint32_t id) {
-    struct Join { uint32_t id; bool live; } join{id, false};
-    sync::Semaphore pause{};
-    const uint64_t start = time::uptime_ms();
-    for (;;) {
-        join.live = false;
-        sched::for_each_thread(nullptr, [](sched::Thread* t, void* data) {
-            auto* j = static_cast<Join*>(data);
-            if (t->id == j->id) j->live = true;
-        }, &join);
-        if (!join.live) return;
-        if (time::uptime_ms() - start > kTestWaitMs) panic("nvidia: timer worker did not retire");
-        pause.wait_for(1, false);
-    }
-}
-
 enum class Result : uint8_t { Ok, NotReady, Invalid, Busy, Exhausted, Context };
 struct Token { uint64_t generation; uint32_t slot; };
 struct Snapshot { uint64_t deadline, revision; bool armed, inflight, closing, fault; };
@@ -74,16 +56,19 @@ public:
             cpu::InterruptGuard irq;
             guard.acquire();
             if (phase != Phase::Cold) { guard.release(); return Result::Busy; }
+            if (sched::worker_owned(worker)) panic("nvidia: cold timer still owns a worker");
             phase = Phase::Starting;
             issuer = owner;
             guard.release();
         }
-        const uint32_t id = sched::spawn("nv-timed-worker", entry, reinterpret_cast<uint64_t>(this));
+        const bool started = sched::spawn_joinable("nv-timed-worker", entry, reinterpret_cast<uint64_t>(this), worker);
         {
             cpu::InterruptGuard irq;
             guard.acquire();
-            if (!id) { phase = Phase::Cold; issuer = nullptr; guard.release(); return Result::Exhausted; }
-            worker = id;
+            if (!started) {
+                if (sched::worker_owned(worker)) panic("nvidia: timer start left a worker");
+                phase = Phase::Cold; issuer = nullptr; guard.release(); return Result::Exhausted;
+            }
             phase = Phase::Running;
             __atomic_add_fetch(&live_workers, 1u, __ATOMIC_RELEASE);
             guard.release();
@@ -160,16 +145,15 @@ public:
 
     Result stop(const void* owner) {
         if (!thread_context()) return Result::Context;
-        uint32_t id;
         {
             cpu::InterruptGuard irq;
             guard.acquire();
             Result r = service_locked(owner);
             if (r != Result::Ok) { guard.release(); return r; }
-            if (worker == sched::current_id()) { guard.release(); return Result::Context; }
+            if (sched::worker_is_current(worker)) { guard.release(); return Result::Context; }
             // Serialize service shutdown with explicit per-slot drain calls.
             for (const auto& s : slots) if (s.closing) { guard.release(); return Result::Busy; }
-            id = worker;
+            if (!sched::worker_owned(worker)) panic("nvidia: running timer lost its worker");
             phase = Phase::Stopping;
             for (auto& s : slots) s.armed = false;
             wake_locked();
@@ -178,7 +162,7 @@ public:
         // Already admitted callback must return; no arbitrary timeout may
         // release its data. There are no new arms or callbacks after stop.
         stopped.wait();
-        join_worker(id);
+        nv_worker::join(worker, "nvidia: timer worker did not retire");
         {
             cpu::InterruptGuard irq;
             guard.acquire();
@@ -186,8 +170,9 @@ public:
                 if (s.inflight || s.waiter) panic("nvidia: timer owner still live after join");
                 s = {};
             }
-            if (parked || worker != id || phase != Phase::Stopping) panic("nvidia: timer worker retirement state");
-            worker = 0; issuer = nullptr; phase = Phase::Cold;
+            if (parked || sched::worker_owned(worker) || phase != Phase::Stopping)
+                panic("nvidia: timer worker retirement state");
+            issuer = nullptr; phase = Phase::Cold;
             __atomic_sub_fetch(&live_workers, 1u, __ATOMIC_RELEASE);
             guard.release();
         }
@@ -196,7 +181,12 @@ public:
 
     uint32_t worker_id() {
         cpu::InterruptGuard irq;
-        guard.acquire(); const uint32_t id = worker; guard.release(); return id;
+        guard.acquire(); const uint32_t id = sched::worker_diagnostic_id(worker); guard.release(); return id;
+    }
+
+    bool current_worker() {
+        cpu::InterruptGuard irq;
+        guard.acquire(); const bool same = sched::worker_is_current(worker); guard.release(); return same;
     }
 
 private:
@@ -213,7 +203,7 @@ private:
     Slot slots[capacity]{};
     sched::Thread* parked = nullptr;
     const void* issuer = nullptr;
-    uint32_t worker = 0;
+    sched::WorkerJoin worker{};
     Phase phase = Phase::Cold;
 
     Result service_locked(const void* owner) const {
@@ -233,7 +223,7 @@ private:
         guard.acquire();
         Result r = service_locked(owner);
         if (r != Result::Ok) { guard.release(); return r; }
-        if (worker == sched::current_id()) { guard.release(); return Result::Context; }
+        if (sched::worker_is_current(worker)) { guard.release(); return Result::Context; }
         Slot* s = find_locked(token);
         if (!s) { guard.release(); return Result::Invalid; }
         if (s->closing) { guard.release(); return Result::Busy; }
@@ -356,16 +346,19 @@ struct Probe {
     sync::Semaphore arrived{};
     Sample observed{};
     uint32_t worker, caller, limit;
+    TimerService* service = nullptr;
     TimerService* self_service = nullptr;
     const void* self_owner = nullptr;
     Token self_token{};
     void init(FixtureOwner& f, uint32_t expected) {
+        service = &f.service;
         worker = f.service.worker_id(); caller = sched::current_id(); limit = expected;
     }
     uint32_t note() {
         const uint64_t now = time::uptime_ms();
         // Check actual passive context before the metadata spin lock masks IF.
-        const bool correct_context = thread_context() && worker && worker != caller && sched::current_id() == worker;
+        const bool correct_context = thread_context() && service && service->current_worker() &&
+            worker && worker != caller && sched::current_id() == worker;
         sync::ScopedLock l(lock);
         if (!correct_context || observed.calls >= limit || observed.calls >= 4) observed.bad = true;
         if (observed.calls < 4) observed.time[observed.calls] = now;
@@ -530,8 +523,10 @@ bool check_inflight_cancel(FixtureOwner& f) {
     if (!a.create(HeldProbe::call, &h) || f.service.arm(&f.owner, a.token, 10, 10) != Result::Ok) return false;
     if (!h.probe.wait()) { h.proceed.signal(); return false; }
     CancelJob job{&f.service, &f.owner, a.token};
-    const uint32_t id = sched::spawn("nv-timer-cancel", CancelJob::entry, reinterpret_cast<uint64_t>(&job));
-    if (!id) { h.proceed.signal(); return false; }
+    sched::WorkerJoin cancel_worker{};
+    if (!sched::spawn_joinable("nv-timer-cancel", CancelJob::entry, reinterpret_cast<uint64_t>(&job), cancel_worker)) {
+        h.proceed.signal(); return false;
+    }
     // Independent real thread must be waiting on this actual admitted
     // callback. Never merely infer the barrier from a sleep or a return code.
     Snapshot s{};
@@ -548,7 +543,7 @@ bool check_inflight_cancel(FixtureOwner& f) {
     h.proceed.signal();
     // No stack job/context may escape a still-running cancelling thread.
     if (job.done.wait_for(kTestWaitMs, false) != 1) panic("nvidia: private timer cancel waiter did not return");
-    join_worker(id);
+    nv_worker::join(cancel_worker, "nvidia: private timer cancel worker did not retire");
     if (!blocked || !not_finished || job.result != Result::Ok ||
         f.service.observe(&f.owner, a.token, s) != Result::Ok || s.armed || s.inflight || s.closing || s.fault)
         return false;
