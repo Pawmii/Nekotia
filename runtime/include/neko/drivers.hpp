@@ -10,6 +10,10 @@ inline bool selftest() { return true; }
 void early_init();
 void init();
 void list();
+// Private native query during the authenticated, synchronous NVIDIA load
+// invocation. Only the exact current kernel initializer and signed entry
+// can observe its nonrecycled epoch. No SYS, device or client admission.
+uint64_t current_load_epoch(int64_t (*entry)());
 int64_t dispatch(const uint8_t* action, const uint8_t* name, uint64_t request, uint64_t arg);
 bool selftest();
 #endif

@@ -87,6 +87,17 @@ struct ProbeResources {
 };
 ProbeResources resources{};
 bool base_fixture_passed;
+// Only the actual native loader supplies an epoch. The module retains it
+// through the whole synchronous prepublication acquisition/rollback, not
+// as authority for any published operation.
+uint64_t probe_load_epoch;
+
+bool probe_load_owned() {
+    const uint64_t epoch = drivers::current_load_epoch(&driver_load);
+    // Other threads/IRQ or calls after the actual loader returned receive
+    // zero from the kernel and never read our initializer's mutable state.
+    return epoch && epoch == probe_load_epoch;
+}
 
 // Actual module-owned children of NVPort that must have retired before
 // destroying the remaining root/sink/base in the private handoff. The
@@ -544,13 +555,14 @@ int64_t fail_unpublished_probe(int64_t status) {
 extern "C" int neko_nv_adapter_boot_owner_context() {
     // Actual current prepublication boot owner; not an integration-only
     // fake device or a published/hotplug/unload entry.
-    return published_stage == PublishedStage::NotPublished && !proc::current() && !neko_nv_in_irq();
+    return probe_load_owned() && published_stage == PublishedStage::NotPublished &&
+           !proc::current() && !neko_nv_in_irq();
 }
 
 extern "C" int neko_nv_init_fixture_allowed() {
     // Real private root-only integration phase, never published control,
     // no process or IRQ using another thread's fixture.
-    return sysinfo::integration_test_requested() &&
+    return probe_load_owned() && sysinfo::integration_test_requested() &&
            published_stage == PublishedStage::NotPublished &&
            !proc::current() && !neko_nv_in_irq() &&
            !resources.thread_state && !resources.vendor_log &&
@@ -629,6 +641,10 @@ static int64_t load_unpublished_probe() {
 }
 
 int64_t driver_load() {
+    const uint64_t epoch = drivers::current_load_epoch(&driver_load);
+    if (!epoch) return proc::kErrAccess;
+    if (probe_load_epoch) panic("nvidia: unexpected existing load owner");
+    probe_load_epoch = epoch;
     const int64_t status = load_unpublished_probe();
     // The kernel loader releases the module image immediately on a negative
     // load result. Earlier failures may have stopped the reverse cleanup
@@ -668,6 +684,8 @@ int64_t driver_load() {
         if (!neko_nv_port_base_idle())
             panic("nvidia: NVPort/native child ownership still live at failed module load");
     }
+    if (!probe_load_owned()) panic("nvidia: native initialization owner lost");
+    probe_load_epoch = 0;
     return status;
 }
 

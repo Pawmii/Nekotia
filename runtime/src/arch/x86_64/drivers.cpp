@@ -1,5 +1,6 @@
 // Authenticated kernel modules from the initial RAM disk.
 #include <neko/runtime.hpp>
+#include <neko/firmware_boot.hpp>
 #include <optional/monocypher-ed25519.h>
 #include "public.hpp"
 
@@ -42,6 +43,55 @@ Module modules[] = {
 constexpr size_t kCount = sizeof(modules) / sizeof(*modules);
 static_assert(sizeof(kBases) / sizeof(*kBases) == kCount + 1);
 sync::Mutex lock{};
+
+// Separate from the dispatcher mutex (which may be held across load). Only
+// the actual authenticated NVIDIA load call creates this receipt. Kernel
+// storage survives any unsuccessful module load and subsequent fresh image.
+using LoadEntry = int64_t (*)();
+struct LoadInvocation {
+    uint64_t epoch;
+    Module* module;
+    LoadEntry entry;
+    sched::Thread* thread;
+};
+sync::SpinLock invocation_lock{};
+LoadInvocation invocation{};
+uint64_t next_invocation = 1;
+
+// Interrupts disabled by the caller. An active synchronous call owns its
+// live native Thread until return; the scheduler's numeric IDs can wrap.
+sched::Thread* initializer_thread() {
+    if (!sched::running()) return nullptr;
+    auto* t = sched::current();
+    if (!t || t == smp::this_cpu()->idle || t->process || exc::state()->irq_depth)
+        return nullptr;
+    return t;
+}
+
+int64_t begin_invocation(Module& module, LoadEntry entry, uint64_t& epoch) {
+    cpu::InterruptGuard irq;
+    sync::ScopedLock guard(invocation_lock);
+    if (invocation.epoch || invocation.module || invocation.entry || invocation.thread)
+        panic("drivers: unexpected nested NVIDIA load invocation");
+    auto* thread = initializer_thread();
+    if (!(irq.flags & (1u << 9)) || !thread || !entry) return kErrAccess;
+    if (!next_invocation || next_invocation == ~uint64_t(0)) return kErrLimit;
+    epoch = next_invocation++;
+    invocation = {epoch, &module, entry, thread};
+    return 0;
+}
+
+void end_invocation(Module& module, LoadEntry entry, uint64_t epoch) {
+    cpu::InterruptGuard irq;
+    sync::ScopedLock guard(invocation_lock);
+    // Do not publish or unmap the module if the actual invocation owner is
+    // unexpectedly lost. No new owner may overwrite a live receipt.
+    if (!(irq.flags & (1u << 9)) || !epoch || invocation.epoch != epoch ||
+        invocation.module != &module || invocation.entry != entry ||
+        !invocation.thread || initializer_thread() != invocation.thread)
+        panic("drivers: NVIDIA load invocation owner lost");
+    invocation = {};
+}
 
 struct Image {
     uint8_t* data = nullptr;
@@ -116,7 +166,27 @@ int64_t load(size_t i) {
             return kErrIo;
         }
     }
-    r = reinterpret_cast<int64_t (*)()>(base + h.load)();
+    const auto entry = reinterpret_cast<LoadEntry>(base + h.load);
+    if (str::equals(m.name, "nvidia")) {
+        uint64_t epoch = 0;
+        r = begin_invocation(m, entry, epoch);
+        if (r == 0) {
+            const auto wrong_entry = reinterpret_cast<LoadEntry>(base + h.unload);
+            if (current_load_epoch(entry) != epoch || current_load_epoch(nullptr) ||
+                (wrong_entry != entry && current_load_epoch(wrong_entry)))
+                panic("drivers: NVIDIA load invocation query invariant failed");
+            r = entry();
+            // Every returning path, including a real negative load, retires
+            // the same owner before the existing unmap or publication.
+            end_invocation(m, entry, epoch);
+            if (current_load_epoch(entry))
+                panic("drivers: NVIDIA load invocation still live after return");
+            if (sysinfo::integration_test_requested())
+                term::write("[drivers] authenticated NVIDIA load invocation owner verified and retired; no full RM admission\n");
+        }
+    } else {
+        r = entry();
+    }
     if (r < 0) {
         release(base, h.size);
         return r;
@@ -159,6 +229,13 @@ void report(const Module& m, int64_t r) {
     }
 }
 }  // namespace
+
+uint64_t current_load_epoch(int64_t (*entry)()) {
+    sync::ScopedLock guard(invocation_lock);
+    auto* thread = initializer_thread();
+    return entry && invocation.module && invocation.epoch && thread &&
+           entry == invocation.entry && thread == invocation.thread ? invocation.epoch : 0;
+}
 
 void early_init() {
     // Required by the generated keyboard IRQ, RTC syscall and boot adapters.
