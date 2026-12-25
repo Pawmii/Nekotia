@@ -577,13 +577,20 @@ public static unsafe class SelfTest
         _done.Signal();
     }
 
-    static volatile uint _cpuMask;
+    static SpinLock _cpuMaskLock;
+    static uint _cpuMask;
 
     static void CpuProbe(ulong ms)
     {
+        uint observed = 0;
         ulong until = Time.UptimeMs() + ms;
         while (Time.UptimeMs() < until)
-            _cpuMask = _cpuMask | (1u << (int)Thread.CurrentCpu());
+            observed = observed | (1u << (int)Thread.CurrentCpu());
+        // Each probe samples independently while busy. Merge actual CPU
+        // observations once, without racing another probe's read/modify/write.
+        _cpuMaskLock.Lock();
+        _cpuMask |= observed;
+        _cpuMaskLock.Unlock();
         _done.Signal();
     }
 
@@ -711,10 +718,15 @@ public static unsafe class SelfTest
         }
 
         if (SysInfo.CpuCount() > 1) {
+            _cpuMaskLock.Lock();
             _cpuMask = 0;
+            _cpuMaskLock.Unlock();
             for int i in 0..4 { Thread.Start("selftest-cpu", &CpuProbe, 40); }
             for int i in 0..4 { _done.Wait(); }
-            Check(Bits(_cpuMask) > 1, "smp: busy threads run on several CPUs at once");
+            _cpuMaskLock.Lock();
+            uint observed = _cpuMask;
+            _cpuMaskLock.Unlock();
+            Check(Bits(observed) > 1, "smp: busy threads run on several CPUs at once");
         }
     }
 
