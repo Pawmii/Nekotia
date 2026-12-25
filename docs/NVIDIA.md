@@ -1562,6 +1562,23 @@ retained providers, combined status и 24 source replacements
 CI36 выше остаётся отдельной проверкой; этот local batch не
 включал debugger rerun.
 
+**Отдельный локальный DAP regression.** Защитное изменение
+`65cd5bf` ограничивает обычный локальный QEMU GDB listener и
+подключение адаптера явным IPv4 loopback `127.0.0.1`; согласованы
+readiness text, ручной пример и legacy VS Code launch, сам DAP test,
+breakpoints, timeout и workflow не менялись. В отдельном настоящем
+локальном `make test-debug` с существующим `NEKO_DAP_LOG=1`
+(25.12.2026 19:25:06 local, лог `build/batch133-dap.log`) status
+**0**, **27 passed, 0 failed**. MI trace подтвердил initial
+stop до ^connected, успешный ^running, настоящий первый breakpoint
+`BootVolume.ReportMount` на строке 105 и четыре vCPU, locals,
+evaluate/registers, step на строку 107, настоящий
+`Shell.Run` на строке 40, изменение breakpoint при работе, pause
+и действительное завершение QEMU при disconnect. Hosted CI36
+timeout в этом локальном запуске не воспроизведён: это не
+установленная причина прежнего отказа, не подтверждение нового
+hosted CI и не новая GPU/3D веха.
+
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
 `build/nvidia-owned-mmio/`; код fixture присутствует только с
