@@ -1313,6 +1313,56 @@ firmware и UART/ordinary markers (14 NVIDIA по 243/0, 4 ordinary/MMIO
 retained graph неизменны. Full RM combined link всё ещё blocked;
 нового real device authorization или аппаратного допуска нет.
 
+
+**Actual authenticated load receipt и настоящий negative rollback.**
+В новом signed native пути ядро удерживает точный synchronous NVIDIA
+load invocation (authenticated image/entry, actual initializer thread,
+nonrecycled epoch) и завершает его до успешной публикации либо unmap
+при отрицательном callback. Это receipt загрузчика, не допуск full RM.
+На `07edd36` локальная последовательная матрица действительно прошла
+status 0: host **127/0** с прежними ASan/UBSan и custom-stack warning
+без sanitizer errors, native build/raw audit, **26 гостевых прогонов**:
+прежние 14 NVIDIA по 243/0, 4 ordinary/MMIO по 239/0 и 6 OSS
+loader/IPC по 240/0, плюс отдельные 2 BIOS/UEFI rollback по 243/0.
+
+В каждом из обычных 14 NVIDIA гостей ровно один реальный marker
+`authenticated NVIDIA load invocation owner verified and retired; no full RM admission`
+после прежней prepublication проверки и до verified module publication.
+В отдельном `test-nvidia-load-rollback` с точным test-only build
+и закрытым TCG flat PCI fixture сознательно создана настоящая private
+owned directory коллизия в control namespace. Каждый из двух свежих
+гостей сообщил incomplete firmware-wide PCI inventory (нет вывода
+о физическом отсутствии NVIDIA). Первый настоящий подписанный
+callback вернул **-10 / kErrExists**; отмечены retirement его receipt,
+отсутствие old image mapping/caps и снятие именно conflict directory.
+Затем вновь выполнена собственно authentication/load, native owner
+cold→fresh и probe-only control state. Ровно два последовательных
+complete prepublication/root/receipt цикла, две firmware-absent
+проверки, один actual -10 marker, один fresh re-entry marker и
+одна final verified-and-loaded публикация; обычные guest d05b/d05c,
+EMFILE, firmware mode, selftests и FAT32 также пройдены.
+Это не искусственно возвращённая ошибка и не full SYS/client startup.
+
+Предыдущий `7982fa4` дал в обоих гостях 243/0 и FAT32 PASS, но
+дополнительный checker строго отказал (общий status 2): принял
+отдельный обычный заголовок `selftest:` за вторую итоговую строку.
+Этот результат сохранён отдельно, не засчитан как полный gate.
+Исправленный checker требует ровно один точный заголовок и отдельно
+ровно один итог 243/0, с порядком actual receipt и guest markers;
+`07edd36` снова выполнен с нуля и оба строгих gate прошли.
+GitHub CI run 32 (51803581064, опубликованный `5411be6`)
+действительно завершился успешно; новый hosted GitHub run этого
+среза ещё не подтверждён.
+
+Native raw audit добавил только уже kernel-resolved импорт
+`neko::drivers::current_load_epoch`: 203/205/262 − 146 =
+**57/59/116** (56/56/113 ABI + 1/3/3 explicit future gates).
+Все missing rows, future gates и предыдущие resolved names точно
+равны `5698ff7`; roots, retained native providers и combined link
+status неизменны, 24 source replacements. Нерешённый
+`neko_nv_full_rm_startup_exclusive` не объявлен исполненным.
+Нового device owner/DMA/GSP/3D или аппаратной готовности нет.
+
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
 `build/nvidia-owned-mmio/`; код fixture присутствует только с
@@ -1554,25 +1604,26 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `5698ff7`, один новый explicit future startup gate; ABI/resolved sets
-  совпадают с `8821992`). В
+  `07edd36`, actual authenticated loader receipt import; missing ABI/future gates
+  совпадают с `5698ff7`). В
   `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
-  | Область аудита | Внешних имён до учёта ядра | После 145 экспортов ядра |
+  | Область аудита | Внешних имён до учёта ядра | После 146 экспортов ядра |
   |---|---:|---:|
-  | `raw_combined_link`: глобальные startup/driver roots | 202 | **57** |
-  | `raw_runtime_extended_link`: расширенный runtime/очередь | 204 | **59** |
-  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 261 | **116** |
+  | `raw_combined_link`: глобальные startup/driver roots | 203 | **57** |
+  | `raw_runtime_extended_link`: расширенный runtime/очередь | 205 | **59** |
+  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 262 | **116** |
 
   Глобальная компоновка требует одно новое **явное будущее условие
   интеграции** `neko_nv_full_rm_startup_exclusive`; расширенный набор
   и device path дополнительно требуют `neko_nv_full_rm_work_ready`
   и `neko_nv_full_rm_device_work_ready`. Это условия, не обработчики.
-  Во всех трёх срезах все прежние missing rows и resolved imports точь-в-точь
-  совпадают с `8821992`; единственное добавление — нерешённый
-  startup-exclusive gate. Число реальных отсутствующих vendor/native ABI
+  Во всех трёх срезах `5698ff7` добавил к `8821992` только
+  нерешённый startup-exclusive gate; `07edd36` добавил к этому
+  ровно один разрешённый импорт `neko::drivers::current_load_epoch`.
+  Прежние missing ABI/gates и разрешённые имена сохранены. Число реальных отсутствующих vendor/native ABI
   осталось 56 для global/extended: 38 device ownership/runtime, 11 desktop/client,
   7 optional feature contracts. Путь устройства требует ещё 57 имён сверх
   расширенного набора (113 vendor/native ABI + те же 3 будущих условия;
