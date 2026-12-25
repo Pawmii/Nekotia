@@ -102,7 +102,7 @@ bool stop_prerequisites() {
     // parent of an owner that failed to release; don't hide an incomplete
     // unwind by continuing into the allocator's last-reference shutdown.
     if (published_stage != PublishedStage::NotPublished || !neko_nv_empty_file_idle() ||
-        !neko_nv_control_file_idle() || !neko_nv_timer_idle()) return false;
+        !neko_nv_control_file_idle() || !neko_nv_timer_idle() || !neko_nv_adapter_boot_clean()) return false;
     if (resources.control) {
         if (!neko_nv_control_events_stop()) return false;
         resources.control = false;
@@ -354,6 +354,15 @@ bool check_base_resource_handoff() {
               neko_nv_control_events_absent();
     }
     if (ok) {
+        // Actual private software-role registry/tickets and terminal
+        // retirement, with no fabricated native adapter or hardware owner.
+        ok = neko_nv_adapter_lifetime_check();
+        if (!neko_nv_adapter_boot_clean())
+            panic("nvidia: software adapter registry or firmware fixture left unverified ownership");
+        ok &= neko_nv_port_base_check() && neko_nv_caps_root_check() &&
+              neko_nv_log_sink_check() && neko_nv_log_vendor_absent() && neko_nv_control_events_absent();
+    }
+    if (ok) {
         // Actual NvLog/TLS reference and DBG lock, before any global
         // thread-state database. Check actual nested reference and lock
         // identity, and distinct native sink + root ownership.
@@ -498,7 +507,45 @@ void probe(Adapter& adapter, const pci::Device& d) {
         }
     }
 }
+// The immutable boot probe list is not itself a lifetime reference. Verify
+// each actual nonnull state by an exact held registry receipt, including the
+// enumerated PCI index, and seal against the actual number of Live records.
+bool seal_probe_adapters() {
+    uint32_t live = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& a = adapters[i];
+        if (!a.state) continue;
+        NekoNvAdapterRef lease{};
+        NekoNvAdapterView view{};
+        if (!neko_nv_adapter_hold_state(a.state, &lease)) return false;
+        const bool exact = neko_nv_adapter_ref_view(&lease, &view) &&
+            view.owner == a.state && view.native && view.pending && view.index == a.index;
+        if (!neko_nv_adapter_ref_release(&lease)) neko_nv_adapter_lifetime_fault();
+        if (!exact) return false;
+        // Each PCI index was enumerated exactly once by the boot loop.
+        ++live;
+    }
+    return neko_nv_adapter_seal(live);
+}
+
+int64_t fail_unpublished_probe(int64_t status) {
+    // Terminal close must retire all actual pending/adapter/snapshot owners
+    // before any parent is released. Do not throw away a retained pointer
+    // on failed cleanup; the loader would otherwise unmap our module.
+    if (!neko_nv_adapter_unpublished_retire_all() || !neko_nv_adapter_boot_clean())
+        neko_nv_adapter_lifetime_fault();
+    for (uint32_t i = 0; i < count; ++i) adapters[i].state = nullptr;
+    if (!stop_prerequisites())
+        term::write("[nvidia] unpublished probe resource teardown incomplete\n");
+    return status;
+}
 } // namespace
+
+extern "C" int neko_nv_adapter_boot_owner_context() {
+    // Actual current prepublication boot owner; not an integration-only
+    // fake device or a published/hotplug/unload entry.
+    return published_stage == PublishedStage::NotPublished && !proc::current() && !neko_nv_in_irq();
+}
 
 extern "C" int neko_nv_init_fixture_allowed() {
     // Real private root-only integration phase, never published control,
@@ -568,19 +615,15 @@ static int64_t load_unpublished_probe() {
         adapter.index = i;
         probe(adapter, *d);
     }
+    if (!seal_probe_adapters()) return fail_unpublished_probe(proc::kErrIo);
     // Preflight the two files independently of device presence. This also runs
     // in QEMU. The RM must revalidate each newly opened snapshot on real use.
     verified_firmware = neko_nv_verify_ga10x();
+    if ((verified_firmware & ~3u) || !neko_nv_firmware_snapshot_idle())
+        return fail_unpublished_probe(proc::kErrIo);
     // Clients can negotiate the ABI even when no GPU is installed.
     auto result = neko_nv_create_control_device();
-    if (result < 0) {
-        for (uint32_t i = 0; i < count; ++i) {
-            if (adapters[i].state) neko_nv_adapter_destroy(adapters[i].state);
-            adapters[i].state = nullptr;
-        }
-        if (!stop_prerequisites())
-            term::write("[nvidia] unpublished probe resource teardown incomplete\n");
-    }
+    if (result < 0) return fail_unpublished_probe(result);
     if (result == 0) published_stage = PublishedStage::ProbeControlOnly;
     return result;
 }
@@ -595,6 +638,8 @@ int64_t driver_load() {
     // ordinary clean failure still returns its original error. This is not
     // a published unload path, and does not claim missing teardown succeeded.
     if (status < 0) {
+        if (!neko_nv_adapter_boot_clean())
+            neko_nv_adapter_lifetime_fault();
         if (!neko_nv_registry_boot_clean())
             panic("nvidia: global registry still owned at failed module load");
         if (!neko_nv_gpu_lock_boot_clean())

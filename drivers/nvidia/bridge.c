@@ -108,34 +108,34 @@ static const char *firmware_path(uint32_t type, uint32_t family)
 }
 
 // Pinned Linux nv_get_firmware returns its separate struct firmware handle
-// and only writes data/size on success. Preserve that contract. Native
-// identity is the real registered supported adapter, never a probe/image
-// filename or an arbitrary nv_state. This is read-only snapshot admission,
-// not an authorized RM/DMA/device-start path. Current native adapter owner
-// is serialized; future hotplug requires a held adapter-lifetime lease.
+// and only writes data/size on success. Preserve that contract. Match the
+// raw state by equality before borrowing any metadata; the actual held
+// software ticket survives verified I/O until exact snapshot release. No
+// firmware/device-start, PCI, DMA or client authority is established.
 const void *NV_API_CALL nv_get_firmware(nv_state_t *nv, nv_firmware_type_t type,
                                        nv_firmware_chip_family_t family,
                                        const void **data, NvU32 *size)
 {
     const char *path = firmware_path(type, family);
-    void *pci = NULL;
+    NekoNvAdapterRef lease = {0};
     if (!nv || !data || !size || !path || !path[0] ||
-        neko_nv_adapter_pci_provenance(nv, &pci) != NEKO_NV_PCI_OK || !pci)
+        !neko_nv_adapter_hold_native(nv, &lease))
         return NULL;
+    void *pci = NULL;
     const void *bytes = NULL;
     uint32_t length = 0;
-    const void *handle = neko_nv_firmware_snapshot_acquire(nv, pci, path, &bytes, &length);
-    if (!handle) return NULL;
-    // Recheck the actual read-only native identity after potentially slow
-    // file I/O. Under its current serialized lifetime no raw adapter pointer
-    // is dereferenced without provenance and no device is activated.
-    void *live = NULL;
-    if (neko_nv_adapter_pci_provenance(nv, &live) != NEKO_NV_PCI_OK ||
-        live != pci || !neko_nv_firmware_snapshot_matches(handle, nv, pci, path, bytes, length)) {
-        if (!neko_nv_firmware_snapshot_release(handle, 0))
-            neko_nv_log("[nvidia] firmware snapshot retirement refused\n");
+    const void *handle = NULL;
+    if (neko_nv_adapter_ref_pci(&lease, &pci) == NEKO_NV_PCI_OK && pci)
+        handle = neko_nv_firmware_snapshot_acquire(&lease, nv, pci, path, &bytes, &length);
+    if (!handle) {
+        // No snapshot consumed this reference; retire exactly the caller's
+        // still-held ticket after any failed I/O/provenance rollback.
+        if (!neko_nv_adapter_ref_release(&lease)) neko_nv_adapter_lifetime_fault();
         return NULL;
     }
+    if (lease.token || lease.generation ||
+        !neko_nv_firmware_snapshot_matches(handle, nv, pci, path, bytes, length))
+        neko_nv_adapter_lifetime_fault();
     *data = bytes;
     *size = length;
     return handle;
@@ -155,7 +155,7 @@ const void *neko_nv_firmware_preflight_get(uint32_t type, uint32_t family,
                                           const void **data, uint32_t *size)
 {
     const char *path = firmware_path(type, family);
-    return path && path[0] ? neko_nv_firmware_snapshot_acquire(NULL, NULL, path, data, size) : NULL;
+    return path && path[0] ? neko_nv_firmware_snapshot_acquire(NULL, NULL, NULL, path, data, size) : NULL;
 }
 int neko_nv_firmware_preflight_matches(const void *handle, uint32_t type, uint32_t family,
                                        const void *data, uint32_t size)

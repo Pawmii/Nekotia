@@ -28,7 +28,27 @@ static int emit(NvU32 level, const nv_state_t *nv, const char *fmt, va_list args
     unsigned used = 0;
     if (nv)
     {
-        int n = os_snprintf(line, sizeof(line), "nvidia " NV_PCI_DEV_FMT ": ", NV_PCI_DEV_FMT_ARGS(nv));
+        NvU32 domain, bus, slot, function;
+        if (nv == nv_get_ctl_state()) {
+            // The real module-static control object is not an adapter.
+            domain = nv->pci_info.domain; bus = nv->pci_info.bus;
+            slot = nv->pci_info.slot; function = nv->pci_info.function;
+        } else {
+            NekoNvAdapterRef lease = {0};
+            NekoNvAdapterView view = {0};
+            if (!neko_nv_adapter_hold_native(nv, &lease)) return 0;
+            int ok = neko_nv_adapter_ref_view(&lease, &view) && view.native == nv;
+            if (ok) {
+                const nv_state_t *held = view.native;
+                domain = held->pci_info.domain; bus = held->pci_info.bus;
+                slot = held->pci_info.slot; function = held->pci_info.function;
+            }
+            if (!neko_nv_adapter_ref_release(&lease)) neko_nv_adapter_lifetime_fault();
+            if (!ok) return 0;
+        }
+        // Only immutable scalar attribution survives the held reference;
+        // no registry lock or raw adapter pointer during formatting/logging.
+        int n = os_snprintf(line, sizeof(line), "nvidia " NV_PCI_DEV_FMT ": ", domain, bus, slot, function);
         if (n < 0 || n >= (int)sizeof(line)) return 0;
         used = (unsigned)n;
     }

@@ -1,6 +1,7 @@
 // Only fixed-width values cross the boundary between NVIDIA's C and Nekotia's C++.
 #pragma once
 #include <stdint.h>
+#include "adapter_lifetime.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -26,11 +27,12 @@ int neko_nv_version_check(struct NvVersion *version);
 
 uint32_t neko_nv_verify_ga10x(void);
 // Kernel-private snapshot backend. The opaque nonrecycled handle, not its
-// data pointer, owns the verified bytes. Both owner/pci identities are NULL
-// only for the internal preflight; actual RM acquisition validates a real
-// adapter before this boundary. Failure leaves output fields untouched.
-const void *neko_nv_firmware_snapshot_acquire(const void *owner, const void *pci,
-    const char *path, const void **data, uint32_t *size);
+// data pointer, owns verified bytes and one actual adapter lifetime ticket.
+// The preflight has NULL lease/owner/pci. For a real acquisition the caller
+// holds the exact lease throughout I/O; success moves it into the snapshot
+// and clears the caller's receipt. Failure leaves lease and outputs intact.
+const void *neko_nv_firmware_snapshot_acquire(NekoNvAdapterRef *lease, const void *owner,
+    const void *pci, const char *path, const void **data, uint32_t *size);
 int neko_nv_firmware_snapshot_matches(const void *handle, const void *owner,
     const void *pci, const char *path, const void *data, uint32_t size);
 // The pinned release ABI has no caller-owner parameter: possession of the

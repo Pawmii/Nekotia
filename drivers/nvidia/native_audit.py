@@ -1437,6 +1437,75 @@ def main():
             "named_node_has_event_subscription": False,
             "historical_opener_relation_symbols": [principal_observer, principal_relation],
             "limitation": "genuine permanently empty pinned nvfp and native locks per actual named File, nonrecycled role-bound lifetime and last-close; version/PID and integration-only scalar historical opener relation, not caller authority or raw identity; poll0/epoll unsupported, no raw vendor getter, full RM cleanup, client, device, mapping, authorization or event grant"})
+    adapter_units = [p for p in providers if p.name == "nvidia.adapter_lifetime.o"]
+    if adapter_units:
+        def exact_adapter_unit(name, units):
+            found = [p for p in units if p.name == name]
+            if len(found) != 1:
+                raise RuntimeError("missing actual adapter software-lifetime unit " + name)
+            return found[0]
+        registry_unit = exact_adapter_unit("nvidia.adapter_lifetime.o", providers)
+        firmware_unit = exact_adapter_unit("nvidia.fw.o", providers)
+        module_unit = exact_adapter_unit("nvidia.o", providers)
+        state_unit = exact_adapter_unit("adapter_state.o", a.raw_provider)
+        bridge_unit = exact_adapter_unit("bridge.o", a.raw_provider)
+        log_unit = exact_adapter_unit("log_sink.o", a.raw_provider)
+        port_unit = exact_adapter_unit("port.o", a.raw_provider)
+        pages_unit = exact_adapter_unit("pages.o", a.raw_provider)
+        native_pages_unit = exact_adapter_unit("nvidia.pages.o", providers)
+        screen_unit = exact_adapter_unit("screen_os.o", a.raw_provider)
+        facts_unit = exact_adapter_unit("device_facts_os.o", a.raw_provider)
+        registry_roots = {"neko_nv_adapter_hold_state", "neko_nv_adapter_hold_native", "neko_nv_adapter_hold_dma",
+            "neko_nv_adapter_ref_view", "neko_nv_adapter_ref_current", "neko_nv_adapter_ref_release",
+            "neko_nv_adapter_lifetime_check", "neko_nv_adapter_lifetime_fault", "neko_nv_adapter_lifetime_cold",
+            "neko_nv_adapter_lifetime_begin", "neko_nv_adapter_construct_view", "neko_nv_adapter_bind_pending",
+            "neko_nv_adapter_lifetime_publish", "neko_nv_adapter_lifetime_abort", "neko_nv_adapter_lifetime_finish_reclaim",
+            "neko_nv_adapter_lifetime_seal", "neko_nv_adapter_lifetime_close_all", "neko_nv_adapter_lifetime_next_close",
+            "neko_nv_adapter_close_view", "neko_nv_adapter_lifetime_closed", "neko_nv_adapter_lifetime_next_reclaim"}
+        state_roots = {"neko_nv_adapter_create", "neko_nv_adapter_seal", "neko_nv_adapter_unpublished_retire_all",
+            "neko_nv_adapter_boot_clean", "neko_nv_adapter_ref_pci", "neko_nv_adapter_ref_state_check"}
+        firmware_roots = {"neko_nv_firmware_snapshot_acquire", "neko_nv_firmware_snapshot_matches",
+            "neko_nv_firmware_snapshot_release", "neko_nv_firmware_snapshot_idle"}
+        module_roots = {"neko_nv_adapter_boot_owner_context"}
+        pending_roots = {"neko_nv_dma_prepare_pending", "neko_nv_dma_prepared_request", "neko_nv_dma_detach_build",
+                         "neko_nv_dma_detach_close", "neko_nv_dma_pending_request"}
+        pending_locks = {"neko_nv_dma_metadata_lock", "neko_nv_dma_metadata_unlock"}
+        for unit, names in ((registry_unit, registry_roots), (state_unit, state_roots),
+                            (firmware_unit, firmware_roots), (module_unit, module_roots),
+                            (pages_unit, pending_roots), (native_pages_unit, pending_locks)):
+            defs = nm(unit)
+            if not all(defs.get(name) == "T" for name in names):
+                raise RuntimeError("incomplete actual software adapter owner provider " + unit.name)
+        for unit, names in (
+                (bridge_unit, {"neko_nv_adapter_hold_native", "neko_nv_adapter_ref_pci",
+                               "neko_nv_adapter_ref_release", "neko_nv_firmware_snapshot_acquire"}),
+                (firmware_unit, {"neko_nv_adapter_ref_view", "neko_nv_adapter_ref_pci", "neko_nv_adapter_ref_release"}),
+                (log_unit, {"nv_get_ctl_state", "neko_nv_adapter_hold_native", "neko_nv_adapter_ref_view",
+                            "neko_nv_adapter_ref_release"}),
+                (port_unit, {"neko_nv_adapter_boot_clean"}),
+                (pages_unit, pending_locks | {"neko_nv_adapter_bind_pending", "neko_nv_adapter_close_view",
+                                             "neko_nv_adapter_hold_native", "neko_nv_adapter_hold_dma", "neko_nv_adapter_ref_release"}),
+                (screen_unit, {"neko_nv_adapter_hold_native", "neko_nv_adapter_ref_state_check", "neko_nv_adapter_ref_release"}),
+                (facts_unit, {"neko_nv_adapter_hold_native", "neko_nv_adapter_ref_pci", "neko_nv_adapter_ref_release"}),
+                (module_unit, {"neko_nv_adapter_hold_state", "neko_nv_adapter_ref_view", "neko_nv_adapter_ref_release",
+                               "neko_nv_adapter_seal", "neko_nv_adapter_unpublished_retire_all", "neko_nv_adapter_boot_clean",
+                               "neko_nv_adapter_lifetime_check"}),
+                (state_unit, pending_roots | {"neko_nv_adapter_boot_owner_context", "neko_nv_firmware_snapshot_idle"})):
+            if not names <= set(nm(unit, undefined=True)):
+                raise RuntimeError("missing actual held-adapter consumer binding in " + unit.name)
+        roots = registry_roots | state_roots | firmware_roots | module_roots | pending_roots | pending_locks
+        retained = sorted(roots & set(prelink) & set(final))
+        if set(retained) != roots:
+            raise RuntimeError("actual retained adapter lifetime and firmware ownership incomplete")
+        retired_naked = {"neko_nv_adapter_native", "neko_nv_adapter_pci_provenance", "neko_nv_adapter_destroy",
+                         "neko_nv_dma_attach_pending", "neko_nv_dma_detach_pending"}
+        if retired_naked & (set(prelink) | set(final) | set(nm(a.prelink, undefined=True))):
+            raise RuntimeError("obsolete unheld adapter or pending metadata access retained in signed probe")
+        report["native_foundations"].append({
+            "facility": "native-preattach-software-adapter-ticket-registry-and-verified-firmware-lifetime",
+            "retained_private_lifecycle_symbols": retained,
+            "retired_unheld_symbols": sorted(retired_naked),
+            "limitation": "actual software-only preattach owner records, nonrecycled held tickets, terminal unpublished retirement; firmware handles retain the actual ticket through verified snapshot lifetime; private software-role fixture has no native GPU, PCI or pending descriptor; no physical GPU lifetime/hotplug runtime proof, hardware owner, device/DMA/IRQ/client or full RM admission"})
     if any(p.name == "port-core-native.o" for p in a.raw_provider):
         port_observers = {"portInitialize", "portShutdown", "portIsInitialized",
                           "neko_nv_port_native_refs", "neko_nv_log_vendor_start_status"}

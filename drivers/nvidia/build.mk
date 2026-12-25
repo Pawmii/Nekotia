@@ -121,7 +121,7 @@ $(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o &: $(NV_ROOT)/.ready drivers/nvidia/rm.m
         drivers/nvidia/mmio.c drivers/nvidia/mmio.h drivers/nvidia/bindata.h \
         drivers/nvidia/log.h drivers/nvidia/log_format.c drivers/nvidia/log_sink.c drivers/nvidia/log_boot.c \
         drivers/nvidia/registry_boot.c drivers/nvidia/registry_boot.h \
-        drivers/nvidia/adapter_state.c drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h drivers/nvidia/dma_topology.h \
+        drivers/nvidia/adapter_state.c drivers/nvidia/adapter_state.h drivers/nvidia/adapter_lifetime.h drivers/nvidia/dma_domain.h drivers/nvidia/dma_topology.h \
         drivers/nvidia/nvlink_os.c drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/process_os.c drivers/nvidia/process_os.h drivers/nvidia/screen_os.c drivers/nvidia/screen_os.h drivers/nvidia/platform_os.c drivers/nvidia/platform_os.h \
         drivers/nvidia/cc_platform.c drivers/nvidia/cc_platform.h \
         drivers/nvidia/tdisp_platform.c drivers/nvidia/tdisp_platform.h \
@@ -234,15 +234,19 @@ $(MOD)/nvidia.rm_timer_os.o: drivers/nvidia/rm_timer_os.cpp drivers/nvidia/rm_ti
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
-$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/gpu_lock_boot.h drivers/nvidia/rm_locks_boot.h drivers/nvidia/rmapi_lock_boot.h drivers/nvidia/rmapi_cache_os.h drivers/nvidia/server_boot.h drivers/nvidia/oplog_boot.h drivers/nvidia/sys_export_cache_boot.h drivers/nvidia/sys_child_boot.h drivers/nvidia/gpumgr_child_boot.h drivers/nvidia/fabric_child_boot.h drivers/nvidia/tdisp_platform.h drivers/nvidia/rm_timer_os.h drivers/nvidia/rm_file_private.h drivers/nvidia/pci_route_os.h drivers/nvidia/desktop_services_os.h drivers/nvidia/mcfg_os.h drivers/nvidia/user_pages_os.h runtime/include/neko/user_pin.hpp runtime/include/neko/per_open_ram_fixture.hpp runtime/include/neko/capability.hpp drivers/nvidia/temp_file_os.h drivers/nvidia/device_facts_os.h drivers/nvidia/cache_os.h drivers/nvidia/trace_os.h drivers/nvidia/optional_platform_os.h drivers/nvidia/acpi_namespace_os.h drivers/nvidia/memory_stats_os.h drivers/nvidia/rng_os.h drivers/nvidia/sys_platform.h drivers/nvidia/caps_os.h drivers/nvidia/cc_platform.h drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/native_init_patch.h drivers/nvidia/rm_start_hal.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h drivers/nvidia/adapter_state.h drivers/nvidia/dma_domain.h drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h drivers/nvidia/spdm_os.h drivers/nvidia/spdm_x509_os.h drivers/nvidia/dma_topology.h drivers/nvidia/process_os.h drivers/nvidia/screen_os.h drivers/nvidia/platform_os.h
+$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/gpu_lock_boot.h drivers/nvidia/rm_locks_boot.h drivers/nvidia/rmapi_lock_boot.h drivers/nvidia/rmapi_cache_os.h drivers/nvidia/server_boot.h drivers/nvidia/oplog_boot.h drivers/nvidia/sys_export_cache_boot.h drivers/nvidia/sys_child_boot.h drivers/nvidia/gpumgr_child_boot.h drivers/nvidia/fabric_child_boot.h drivers/nvidia/tdisp_platform.h drivers/nvidia/rm_timer_os.h drivers/nvidia/rm_file_private.h drivers/nvidia/pci_route_os.h drivers/nvidia/desktop_services_os.h drivers/nvidia/mcfg_os.h drivers/nvidia/user_pages_os.h runtime/include/neko/user_pin.hpp runtime/include/neko/per_open_ram_fixture.hpp runtime/include/neko/capability.hpp drivers/nvidia/temp_file_os.h drivers/nvidia/device_facts_os.h drivers/nvidia/cache_os.h drivers/nvidia/trace_os.h drivers/nvidia/optional_platform_os.h drivers/nvidia/acpi_namespace_os.h drivers/nvidia/memory_stats_os.h drivers/nvidia/rng_os.h drivers/nvidia/sys_platform.h drivers/nvidia/caps_os.h drivers/nvidia/cc_platform.h drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/native_init_patch.h drivers/nvidia/rm_start_hal.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h drivers/nvidia/adapter_state.h drivers/nvidia/adapter_lifetime.h drivers/nvidia/dma_domain.h drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h drivers/nvidia/spdm_os.h drivers/nvidia/spdm_x509_os.h drivers/nvidia/dma_topology.h drivers/nvidia/process_os.h drivers/nvidia/screen_os.h drivers/nvidia/platform_os.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
-$(MOD)/nvidia.fw.o: drivers/nvidia/firmware.cpp drivers/nvidia/bridge.h drivers/nvidia/port.h
+$(MOD)/nvidia.adapter_lifetime.o: drivers/nvidia/adapter_lifetime.cpp drivers/nvidia/adapter_lifetime.h drivers/nvidia/bridge.h drivers/nvidia/port.h
+	@mkdir -p $(@D)
+	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
+
+$(MOD)/nvidia.fw.o: drivers/nvidia/firmware.cpp drivers/nvidia/bridge.h drivers/nvidia/port.h drivers/nvidia/adapter_lifetime.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -I$(MONO) -c $< -o $@
 
-NV_DRIVER_OBJECTS := $(addprefix $(MOD)/,nvidia.o nvidia.fw.o nvidia.port.o nvidia.os.o nvidia.pages.o nvidia.pci.o nvidia.irq.o nvidia.mmio.o nvidia.file_state.o nvidia.dma_topology.o nvidia.process_os.o nvidia.screen.o nvidia.platform_os.o nvidia.cc_platform.o nvidia.caps_os.o nvidia.sys_platform.o nvidia.rng_os.o nvidia.acpi_namespace_os.o nvidia.temp_file_os.o nvidia.user_pages.o nvidia.mcfg_os.o nvidia.desktop_services.o nvidia.pci_route_os.o nvidia.rm_file_private.o nvidia.rm_timer_os.o)
+NV_DRIVER_OBJECTS := $(addprefix $(MOD)/,nvidia.o nvidia.fw.o nvidia.adapter_lifetime.o nvidia.port.o nvidia.os.o nvidia.pages.o nvidia.pci.o nvidia.irq.o nvidia.mmio.o nvidia.file_state.o nvidia.dma_topology.o nvidia.process_os.o nvidia.screen.o nvidia.platform_os.o nvidia.cc_platform.o nvidia.caps_os.o nvidia.sys_platform.o nvidia.rng_os.o nvidia.acpi_namespace_os.o nvidia.temp_file_os.o nvidia.user_pages.o nvidia.mcfg_os.o nvidia.desktop_services.o nvidia.pci_route_os.o nvidia.rm_file_private.o nvidia.rm_timer_os.o)
 $(MOD)/nvidia.prelink $(MOD)/nvidia.drv: $(NV_DRIVER_OBJECTS)
 
 # Build an intentionally non-shippable full vendor closure, with the same

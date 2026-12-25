@@ -6,6 +6,7 @@
 #include <string.h>
 #include <limits.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 uint32_t neko_nv_pid(void) { return 0; }
 void neko_nv_process_name(char *dest, uint32_t size) { if (size) *dest = 0; }
@@ -54,14 +55,27 @@ static void check_format(void) {
 static unsigned firmware_requests;
 int neko_nv_integration_test(void) { return 0; }
 struct nv_state_t;
-enum NekoNvPciResult neko_nv_adapter_pci_provenance(const struct nv_state_t *native,
-                                                    void **handle) {
-    (void)native; (void)handle;
-    return NEKO_NV_PCI_INVALID_DEVICE; // no actual live adapter, output untouched
+// A standalone host formatting probe has neither a native control object
+// nor any real adapter tickets. These absent-resource bindings never issue
+// a view, successful acquisition, reference release or firmware ownership.
+struct nv_state_t *nv_get_ctl_state(void) { return NULL; }
+int neko_nv_adapter_hold_native(const void *native, NekoNvAdapterRef *out) {
+    (void)native; (void)out;
+    return 0;
 }
-const void *neko_nv_firmware_snapshot_acquire(const void *owner, const void *pci,
-    const char *path, const void **data, uint32_t *size) {
-    assert(!owner && !pci && data && size);
+int neko_nv_adapter_ref_view(const NekoNvAdapterRef *ref, NekoNvAdapterView *out) {
+    (void)ref; (void)out;
+    return 0;
+}
+enum NekoNvPciResult neko_nv_adapter_ref_pci(const NekoNvAdapterRef *ref, void **handle) {
+    (void)ref; (void)handle;
+    return NEKO_NV_PCI_INVALID_DEVICE;
+}
+int neko_nv_adapter_ref_release(NekoNvAdapterRef *ref) { (void)ref; return 0; }
+void neko_nv_adapter_lifetime_fault(void) { abort(); }
+const void *neko_nv_firmware_snapshot_acquire(NekoNvAdapterRef *lease, const void *owner,
+    const void *pci, const char *path, const void **data, uint32_t *size) {
+    assert(!lease && !owner && !pci && data && size);
     assert(!strcmp(path, "/lib/firmware/nvidia/620.73.04/gsp_ga10x.bin") ||
            !strcmp(path, "/lib/firmware/nvidia/620.73.04/ucodes_ga10x.bin"));
     ++firmware_requests;

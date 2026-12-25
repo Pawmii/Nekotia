@@ -74,6 +74,7 @@ struct Snapshot {
     const void* pci;
     const Image* image;
     const void* data;
+    NekoNvAdapterRef lease; // actual moved ticket only for real Live/Retiring snapshots
 };
 constexpr unsigned kMaxSnapshots = 8; // bounded simultaneous private/real RM requests
 Snapshot snapshots[kMaxSnapshots]{};
@@ -98,11 +99,19 @@ Snapshot* find_live_locked(const void* handle) {
 }
 } // namespace
 
-extern "C" const void* neko_nv_firmware_snapshot_acquire(const void* owner, const void* pci,
-                                                         const char* path, const void** out, uint32_t* size) {
-    if (!out || !size || !!owner != !!pci || !neko_nv_can_sleep()) return nullptr;
+extern "C" const void* neko_nv_firmware_snapshot_acquire(NekoNvAdapterRef* lease, const void* owner,
+                                                         const void* pci, const char* path,
+                                                         const void** out, uint32_t* size) {
+    if (!out || !size || !!owner != !!pci || !!owner != !!lease || !neko_nv_can_sleep()) return nullptr;
     const auto* image = find_image(path);
     if (!image) return nullptr;
+    if (lease) {
+        NekoNvAdapterView view{};
+        void* checked = nullptr;
+        if (!neko_nv_adapter_ref_view(lease, &view) || view.native != owner ||
+            neko_nv_adapter_ref_pci(lease, &checked) != NEKO_NV_PCI_OK || checked != pci)
+            return nullptr;
+    }
     Snapshot* slot = nullptr;
     uint64_t token = 0;
     {
@@ -111,12 +120,24 @@ extern "C" const void* neko_nv_firmware_snapshot_acquire(const void* owner, cons
         for (auto& s : snapshots) if (s.state == State::Empty) { slot = &s; break; }
         if (!slot) return nullptr;
         token = kTag | next_id++;
-        *slot = {State::Loading, token, owner, pci, image, nullptr};
+        *slot = {State::Loading, token, owner, pci, image, nullptr, {}};
     }
     // The original exact VFS size, signed digest and GSP-version check run
     // for EVERY newly opened snapshot. No registry lock held across I/O,
     // heap allocation, hashing or upstream parser. No input bytes changed.
     const void* data = read_image(*image);
+    // A real caller's retained ticket prevents detach throughout slow I/O.
+    // Recheck the actual live PCI identity before committing the snapshot;
+    // no registry call occurs while holding snapshot_lock. If closure starts
+    // after this last check, this is an already-admitted retained operation,
+    // never a new ticket: terminal retirement must wait for its real release.
+    if (data && lease) {
+        void* current = nullptr;
+        if (neko_nv_adapter_ref_pci(lease, &current) != NEKO_NV_PCI_OK || current != pci) {
+            heap::free(const_cast<void*>(data));
+            data = nullptr;
+        }
+    }
     term::write("[nvidia] ");
     term::write(image->path);
     term::write(data ? " verified\n" : " unavailable or invalid\n");
@@ -129,6 +150,11 @@ extern "C" const void* neko_nv_firmware_snapshot_acquire(const void* owner, cons
             return nullptr;
         }
         slot->data = data;
+        if (lease) {
+            if (!lease->token || !lease->generation) neko_nv_adapter_lifetime_fault();
+            slot->lease = *lease;
+            *lease = {}; // transfer the same exact ownership; no extra hold
+        }
         slot->state = State::Live;
     }
     // Only the exact newly issued opaque handle can retire this data. The
@@ -147,25 +173,33 @@ extern "C" int neko_nv_firmware_snapshot_matches(const void* handle, const void*
     sync::ScopedLock guard(snapshot_lock);
     const auto* slot = find_live_locked(handle);
     return slot && slot->owner == owner && slot->pci == pci && slot->image == image &&
-           slot->data == data && image->size == size;
+           slot->data == data && image->size == size &&
+           bool(slot->lease.token) == bool(owner) && bool(slot->lease.generation) == bool(owner);
 }
 
 extern "C" int neko_nv_firmware_snapshot_release(const void* handle, int preflight) {
     if ((preflight != 0 && preflight != 1) || !neko_nv_can_sleep()) return 0;
     Snapshot* slot = nullptr;
     const void* data = nullptr;
+    NekoNvAdapterRef lease{};
     {
         sync::ScopedLock guard(snapshot_lock);
         slot = find_live_locked(handle);
         if (!slot || (slot->owner == nullptr) != bool(preflight) ||
-            !!slot->owner != !!slot->pci || !slot->data)
+            !!slot->owner != !!slot->pci || !slot->data ||
+            bool(slot->lease.token) != !bool(preflight) ||
+            bool(slot->lease.generation) != !bool(preflight))
             return 0;
         data = slot->data;
+        lease = slot->lease;
         // Close admission before free. A replay, different role, or copy
         // of the const data pointer cannot free this or another snapshot.
         slot->state = State::Retiring;
     }
     heap::free(const_cast<void*>(data)); // exact stored owner; never caller-supplied address
+    // Exact stored adapter lease, not caller-supplied state. Retiring stays
+    // visible until both resources have gone. Never nest these two locks.
+    if (!preflight && !neko_nv_adapter_ref_release(&lease)) neko_nv_adapter_lifetime_fault();
     {
         sync::ScopedLock guard(snapshot_lock);
         if (slot->state != State::Retiring ||
@@ -179,7 +213,8 @@ extern "C" int neko_nv_firmware_snapshot_release(const void* handle, int preflig
 extern "C" int neko_nv_firmware_snapshot_idle() {
     sync::ScopedLock guard(snapshot_lock);
     for (const auto& s : snapshots)
-        if (s.state != State::Empty || s.token || s.owner || s.pci || s.image || s.data)
+        if (s.state != State::Empty || s.token || s.owner || s.pci || s.image || s.data ||
+            s.lease.token || s.lease.generation)
             return 0;
     return 1;
 }

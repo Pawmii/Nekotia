@@ -4,6 +4,7 @@ CFLAGS += -I. -fno-asynchronous-unwind-tables -fno-unwind-tables
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/bridge.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/log_format.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/log_sink.c))
+$(OUTPUTDIR)/bridge.o $(OUTPUTDIR)/log_sink.o: $(NEKO_NV)/adapter_lifetime.h $(NEKO_NV)/bridge.h
 
 # Original upstream units with tightly scoped visibility/name adaptation.
 # Preserve actual static helper functions and globalize ONLY their fixed names
@@ -206,6 +207,7 @@ $(OUTPUTDIR)/port.o: $(NEKO_NV)/fabric_child_boot.h
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/pci.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/mmio.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/adapter_state.c))
+$(OUTPUTDIR)/adapter_state.o $(OUTPUTDIR)/port.o $(OUTPUTDIR)/pages.o $(OUTPUTDIR)/screen_os.o $(OUTPUTDIR)/device_facts_os.o: $(NEKO_NV)/adapter_state.h $(NEKO_NV)/adapter_lifetime.h
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/nvlink_os.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/process_os.c))
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/screen_os.c))
@@ -311,8 +313,8 @@ $(OUTPUTDIR)/neko-runtime.o: $(NV_PROBE_INPUTS) $(OUTPUTDIR)/port.o $(OUTPUTDIR)
 		-u os_dma_buf_enabled -u os_imex_channel_is_supported -u os_imex_channel_count -u os_imex_channel_get \
 		-u os_get_random_bytes -u libspdm_random_bytes -u neko_nv_rng_check \
 		-u neko_nv_mmio_check_abi -u os_map_kernel_space -u os_unmap_kernel_space \
-		-u neko_nv_adapter_create -u neko_nv_adapter_destroy -u neko_nv_adapter_state_check -u neko_nv_adapter_conversion_check -u neko_nv_adapter_reservation_status \
-		-u neko_nv_dma_report_ga106 -u neko_nv_dma_attach_pending -u neko_nv_dma_detach_pending -u neko_nv_dma_pending_request -u nv_set_dma_address_size \
+		-u neko_nv_adapter_create -u neko_nv_adapter_seal -u neko_nv_adapter_unpublished_retire_all -u neko_nv_adapter_boot_clean -u neko_nv_adapter_state_check -u neko_nv_adapter_conversion_check -u neko_nv_adapter_reservation_status \
+		-u neko_nv_dma_report_ga106 -u neko_nv_dma_prepare_pending -u neko_nv_dma_prepared_request -u neko_nv_dma_detach_build -u neko_nv_dma_detach_close -u neko_nv_dma_pending_request -u nv_set_dma_address_size \
 		-u neko_nv_nvlink_check -u nvlink_acquireLock -u nvlink_assert -u nvlink_free -u nvlink_malloc -u nvlink_memcpy \
 		-u nvlink_memset -u nvlink_releaseLock -u nvlink_sleep -u nvlink_allocLock -u nvlink_freeLock -u nvlink_isLockOwner -u nvlink_print \
 		-u neko_nv_gsp_stage -u neko_nv_gsp_stage_release -u neko_nv_gsp_stage_check -u neko_nv_gsp_stage_sizes \

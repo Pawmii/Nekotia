@@ -6,6 +6,7 @@
 #include "log.h"
 #include "port.h"
 #include "bridge.h"
+#include "adapter_state.h"
 #include "gpu_lock_boot.h"
 #include "registry_boot.h"
 #include "rmapi_lock_boot.h"
@@ -225,7 +226,8 @@ static int native_base_dependents(void)
            !neko_nv_server_boot_clean() || !neko_nv_oplog_boot_clean() ||
            !neko_nv_sys_export_cache_boot_clean() || !neko_nv_sys_child_boot_clean() ||
            !neko_nv_gpumgr_child_boot_clean() || !neko_nv_fabric_child_boot_clean() ||
-           !neko_nv_empty_file_idle() || !neko_nv_control_file_idle() || SYS_GET_INSTANCE();
+           !neko_nv_empty_file_idle() || !neko_nv_control_file_idle() ||
+           !neko_nv_adapter_boot_clean() || SYS_GET_INSTANCE();
 }
 
 int neko_nv_port_base_idle(void)
