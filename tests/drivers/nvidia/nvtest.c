@@ -419,6 +419,88 @@ static int fd_fixture_after_exec(char **argv) {
     puts("nvtest: native FD fixture retained same subject across exec; CLOEXEC retired and stale identity denied");
     return 0;
 }
+// Only the signed integration diagnostic compares opener/actor relations.
+// The exec helper accepts known readable control Files, not arbitrary fds,
+// and never exposes a kernel identity or uses a relation as authorization.
+static int principal_fd_is(int fd,const char *path) {
+    return fd>=3 && fd<64 && fcntl(fd,F_GETFD)==0 &&
+           (fcntl(fd,F_GETFL)&O_ACCMODE)==O_RDONLY && fixture_node_is(fd,path);
+}
+static int principal_after_exec(char **argv) {
+    int control=parse_fixture_fd(argv[2]), inherited=parse_fixture_fd(argv[3]);
+    int own=parse_fixture_fd(argv[4]);
+    CHECK(control>=0 && inherited>=0 && own>=0 &&
+          control!=inherited && control!=own && inherited!=own);
+    CHECK(principal_fd_is(control,"/dev/drivers/nvidia") &&
+          principal_fd_is(inherited,"/dev/nvidiactl") && principal_fd_is(own,"/dev/nvidiactl"));
+    CHECK(ioctl(control,0xd05c,(unsigned long)inherited)==3 &&
+          ioctl(control,0xd05c,(unsigned long)own)==2);
+    // The typed own File retains its historical PID token across image
+    // replacement. It neither makes the opener the current image nor
+    // confers authority on the inherited File.
+    pid_t mine=getpid();
+    CHECK(ioctl(control,0xd031,PID_ARG(1,own))==mine);
+    CHECK(ioctl(control,0xd031,PID_ARG(0,own))==-1 && errno==EBUSY);
+    int fresh=open("/dev/nvidiactl",O_RDONLY);
+    CHECK(fresh>=0 && principal_fd_is(fresh,"/dev/nvidiactl") &&
+          ioctl(control,0xd05c,(unsigned long)fresh)==1);
+    CHECK(ioctl(control,0xd031,PID_ARG(1,fresh))==-1 && errno==ENOENT);
+    CHECK(ioctl(control,0xd031,PID_ARG(2,own))==0);
+    CHECK(ioctl(control,0xd031,PID_ARG(1,own))==-1 && errno==ENOENT);
+    CHECK(ioctl(control,0xd05c,(unsigned long)own)==2 &&
+          ioctl(control,0xd05c,(unsigned long)inherited)==3);
+    CHECK(close(fresh)==0 && close(own)==0 && close(inherited)==0);
+    return 0;
+}
+static int principal_checks(int control) {
+    // All descriptors involved belong to this ordinary test process.
+    int parent=open("/dev/nvidiactl",O_RDONLY);
+    CHECK(principal_fd_is(control,"/dev/drivers/nvidia") &&
+          principal_fd_is(parent,"/dev/nvidiactl"));
+    int alias=dup(parent);
+    CHECK(alias>=0 && principal_fd_is(alias,"/dev/nvidiactl") &&
+          ioctl(control,0xd05c,(unsigned long)parent)==1 &&
+          ioctl(control,0xd05c,(unsigned long)alias)==1);
+    CHECK(ioctl(control,0xd05c,(unsigned long)control)==-1 && errno==EBADF);
+    CHECK(ioctl(control,0xd05c,~0UL)==-1 && errno==EBADF);
+    int write_only=open("/dev/nvidiactl",O_WRONLY);
+    CHECK(write_only>=0 && ioctl(control,0xd05c,(unsigned long)write_only)==-1 && errno==EBADF);
+    CHECK(close(write_only)==0 && closed_fd(write_only));
+    CHECK(ioctl(control,0xd05c,(unsigned long)write_only)==-1 && errno==EBADF);
+    CHECK(ioctl(control,0xd031,PID_ARG(1,parent))==-1 && errno==ENOENT);
+    pid_t child=fork();
+    CHECK(child>=0);
+    if (!child) {
+        if (ioctl(control,0xd05c,(unsigned long)parent)!=3 ||
+            ioctl(control,0xd05c,(unsigned long)alias)!=3) _exit(120);
+        if (close(parent)!=0) _exit(121);
+        int own=open("/dev/nvidiactl",O_RDONLY);
+        if (!principal_fd_is(own,"/dev/nvidiactl") ||
+            ioctl(control,0xd05c,(unsigned long)own)!=1 ||
+            ioctl(control,0xd031,PID_ARG(0,own))!=getpid()) _exit(122);
+        char *const bad[]={"motd",NULL};
+        if (execv("/etc/motd",bad)!=-1 || errno!=ENOEXEC ||
+            ioctl(control,0xd05c,(unsigned long)own)!=1 ||
+            ioctl(control,0xd05c,(unsigned long)alias)!=3 ||
+            ioctl(control,0xd031,PID_ARG(1,own))!=getpid()) _exit(123);
+        char c_text[16],a_text[16],o_text[16];
+        snprintf(c_text,sizeof(c_text),"%d",control);
+        snprintf(a_text,sizeof(a_text),"%d",alias);
+        snprintf(o_text,sizeof(o_text),"%d",own);
+        char *const args[]={"nvtest","--principal-exec",c_text,a_text,o_text,NULL};
+        execv("/bin/nvtest",args); _exit(124);
+    }
+    int status;
+    int waited=waitpid(child,&status,0)==child && WIFEXITED(status);
+    if (waited && WEXITSTATUS(status)) printf("nvtest: opener fixture child status %d\n",WEXITSTATUS(status));
+    int unchanged=ioctl(control,0xd05c,(unsigned long)parent)==1 &&
+                  ioctl(control,0xd05c,(unsigned long)alias)==1 &&
+                  ioctl(control,0xd031,PID_ARG(1,parent))==-1 && errno==ENOENT;
+    int closed_alias=close(alias)==0,closed_parent=close(parent)==0;
+    CHECK(waited && WEXITSTATUS(status)==0 && unchanged && closed_alias && closed_parent);
+    puts("nvtest: exact control opener subject/image across dup, fork, failed and successful exec verified; no authority");
+    return 0;
+}
 static int fd_lifecycle_checks(int control) {
     CHECK(ioctl(control,0xd047,0UL)==1);
     CHECK(ioctl(control,0xd047,1UL)==-1 && errno==EINVAL);
@@ -664,6 +746,7 @@ cleanup:
 // Manual invocations on real hardware still check the PCI query bounds.
 int main(int argc, char **argv) {
     if (argc==5 && !strcmp(argv[1],"--fd-fixture-exec")) return fd_fixture_after_exec(argv);
+    if (argc==5 && !strcmp(argv[1],"--principal-exec")) return principal_after_exec(argv);
     if (argc==5 && !strcmp(argv[1],"--fd-reservation-exec")) return reservation_after_exec(argv);
     if (argc==2 && !strcmp(argv[1],"--pin-retire-exec")) return pin_retire_exec();
 #if NEKO_NV_FW_REJECTION == 0
@@ -899,6 +982,7 @@ int main(int argc, char **argv) {
     if (no_gpu) CHECK(pin_lifecycle_checks(fd)==0);
     if (no_gpu) CHECK(vendor_pin_abi_checks(fd)==0);
     if (no_gpu) CHECK(fd_lifecycle_checks(fd)==0);
+    if (no_gpu) CHECK(principal_checks(fd)==0);
     if (no_gpu) CHECK(reservation_checks(fd)==0);
     CHECK(ioctl(fd,0xd040,0UL)==1); // real completed probe/control lifecycle only; no full RM state
     CHECK(ioctl(fd,0xd040,1UL)==-1 && errno==EINVAL);
