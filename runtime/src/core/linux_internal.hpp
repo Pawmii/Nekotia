@@ -50,6 +50,9 @@ int64_t timerfd_settime(uint64_t fd, bool absolute, uint64_t value_ms, uint64_t 
 int64_t timerfd_gettime(uint64_t fd, uint64_t& value_ms, uint64_t& interval_ms);
 // Actual held File and current timer state; cap one wait slice, never the caller's overall timeout.
 uint64_t poll_timeout_cap(vfs::File* f, uint64_t timeout_ms);
+// Same actual anonymous ordinary memfd allocation as memfd_create, without
+// publishing an FD. Caller owns the returned File ref; no new user syscall.
+int64_t memfd_create_object(vfs::File*& out);
 int64_t memfd_create(uint32_t flags);
 bool memfd_truncate(uint64_t fd, uint64_t size, int64_t& result);  // false: not a memfd
 bool memfd_size_of(vfs::File* f, uint64_t& size);

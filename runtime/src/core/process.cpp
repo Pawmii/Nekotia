@@ -775,7 +775,7 @@ int64_t fork_current(const SyscallFrame* f, uint64_t stack, bool vfork) {
             for (uint32_t i = 0; inherited == 0 && i < parent->map_count; ++i) {
                 const auto& source = parent->maps[i];
                 vfs::File* held = nullptr;
-                inherited = vfs::retain_mapping(source.file, held);
+                inherited = vfs::clone_mapping(source.file, held);
                 if (inherited < 0) break;
                 p->maps[p->map_count++] = {source.start, source.size, held};
             }
@@ -2328,7 +2328,7 @@ int64_t map_held_file(vfs::File* source, uint64_t length, uint64_t flags) {
     if ((vfs::flags(source) & required) != required) return kErrAccess;
     const uint64_t size = mem::align_up(length, kPage);
     vfs::File* file = nullptr;
-    int64_t result = vfs::retain_mapping(source, file);
+    int64_t result = vfs::prepare_mapping(source, length, required, file);
     if (result < 0) return result;
     {
         sync::MutexGuard transaction(p->mapping_lock);

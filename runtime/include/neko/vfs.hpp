@@ -81,8 +81,8 @@ struct DeviceOps {
 // allocations. A transferred non-null context must be safe for close even
 // if subsequent File allocation fails. close is nonblocking; it runs after
 // the last reference, including dup/in-flight ioctls and inherited fd refs.
-// These devices have no byte-stream or mapping operations yet: the process
-// mapping transaction must be hardened before introducing per-open mmap.
+// These devices have no byte-stream or implicit mapping operations. A
+// separate opt-in ordinary shared-RAM view can be bound at a native open.
 // Do not change legacy DeviceOps's layout or node-context semantics.
 struct PerOpenDeviceOps {
     int64_t (*open)(void* node_context, uint32_t flags, void*& file_context);
@@ -96,6 +96,21 @@ struct PerOpenDeviceOps {
 // stream. A provider changing readiness calls notify(). Per-open devices
 // lacking a callback report no readiness and cannot be subscribed to.
 using PerOpenPoll = uint32_t (*)(void* file_context, uint32_t flags);
+
+// Optional immutable CPU-only view of an exact ordinary native Shm or
+// memfd File. The trusted native resolver supplies a borrowed live File;
+// its own open context must keep it alive throughout resolution. VFS
+// retains a distinct plain source reference, never a raw frame callback.
+// Offset/extent must be whole pages, rights exactly the frontend's readable
+// R or RW open rights, a subset of the backing File's rights. The source
+// can shrink while idle; every new mapping rechecks the full extent under
+// a real backing mapping lease. No nested per-open views or device memory.
+struct SharedRamView {
+    File* source;
+    uint64_t offset, extent;
+    uint32_t rights;
+};
+using PerOpenRamView = int64_t (*)(void* file_context, uint32_t flags, SharedRamView& out);
 
 // poll() readiness bits (the same values as in neko/user.hpp).
 constexpr uint32_t kPollIn = 1;   // read would not block (data, a connection, or the end)
@@ -154,6 +169,11 @@ int64_t open_per_open_object(const PerOpenDeviceOps* ops, void* node_context, ui
 // typed readiness callback. No user publication or additional rights.
 int64_t open_per_open_poll_object(const PerOpenDeviceOps* ops, PerOpenPoll poll, void* node_context,
                                   uint32_t flags, File*& out);
+// Unpublished trusted native ordinary RAM view only. Resolve once on the
+// successful actual open context, outside the VFS lock. Not a named node,
+// user ioctl, raw backing-address provider, or event-enabled endpoint.
+int64_t open_per_open_shared_object(const PerOpenDeviceOps* ops, PerOpenRamView resolve,
+                                    void* node_context, uint32_t flags, File*& out);
 void* object_context(File* f, const DeviceOps* ops);  // its context when f is such an object, else nullptr
 
 // A user mapping has its own checked File reference plus a mapping lease.
@@ -161,7 +181,14 @@ void* object_context(File* f, const DeviceOps* ops);  // its context when f is s
 // mapping ref (not an FD); release only AFTER all corresponding PTEs and
 // checked TLB aliases are gone, or their inactive space is destroyed.
 // This is backing lifetime, not permission or a device DMA mapping grant.
-int64_t retain_mapping(File* source, File*& held);
+int64_t retain_mapping(File* source, File*& held); // ordinary legacy DeviceOps only
+// Initial mapping admission: exact raw byte extent and requested R or RW.
+// An opt-in view retains both Files/leases and verifies actual backing size
+// after acquiring the source lease. No device callback under process locks.
+int64_t prepare_mapping(File* source, uint64_t length, uint32_t rights, File*& held);
+// Fork of an already committed mapping under the source mapping transaction.
+// Only checked atomic refs/lease counts; no callback, allocation or sleep.
+int64_t clone_mapping(File* source, File*& held);
 void release_mapping(File* held);
 bool mapping_active(const File* held); // factual positive count, caller already owns a ref
 // Exclusive resize gate: only the exact native anonymous memfd implementation

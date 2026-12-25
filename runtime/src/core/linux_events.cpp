@@ -514,14 +514,22 @@ uint64_t poll_timeout_cap(vfs::File* f, uint64_t timeout_ms) {
     return direct_timer_cap(f, timeout_ms);
 }
 
-int64_t memfd_create(uint32_t flags) {
+int64_t memfd_create_object(vfs::File*& out) {
+    out = nullptr;
     auto* m = static_cast<Memfd*>(heap::alloc_zeroed(sizeof(Memfd)));
     if (!m) return kErrNoMemory;
-    vfs::File* f = vfs::open_object("memfd", &kMemfdOps, m, vfs::kRead | vfs::kWrite);
-    if (!f) {
+    out = vfs::open_object("memfd", &kMemfdOps, m, vfs::kRead | vfs::kWrite);
+    if (!out) {
         heap::free(m);
         return kErrNoMemory;
     }
+    return 0;
+}
+
+int64_t memfd_create(uint32_t flags) {
+    vfs::File* f = nullptr;
+    const int64_t result = memfd_create_object(f);
+    if (result < 0) return result;
     return sys::install(f, 0, flags & 1 ? sys::kFdCloexec : 0); // MFD_CLOEXEC
 }
 

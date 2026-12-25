@@ -11,6 +11,8 @@
 #include <neko/process.hpp>
 #include <neko/runtime.hpp>
 #include <neko/vfs.hpp>
+#include <neko/ipc.hpp>
+#include "linux_internal.hpp" // exact native memfd identity and synchronized size
 
 namespace neko::vfs {
 
@@ -51,6 +53,7 @@ struct File {
     uint32_t refs;
     uint32_t mapping_leases; // positive count, or exclusive unmapped resize bit
     void* per_open_context;
+    SharedRamView ram_view; // immutable after open; its source has its own plain File ref
     // Weak ordinary readiness subscriptions; no File ref held here. All
     // linkage/access uses g_watch_lock and final close retires the list.
     FileWatch* watches;
@@ -709,14 +712,57 @@ void add_module(const char* path, const void* data, uint64_t size) {
 // The caller owns one node ref and has released the namespace lock. This
 // is shared by named opens and private unpublished per-open objects.
 namespace {
-int64_t finish_retained_open(Node* n, uint32_t flags, File*& out) {
+constexpr uint64_t kMaxRamView = ipc::kMaxShm;
+constexpr uint32_t kMapRights = kRead | kWrite;
+
+// Exact existing private DeviceOps identities; no arbitrary legacy map
+// callback is admitted as the source of a new shared-RAM view.
+bool ordinary_ram_size(File* source, uint64_t& size) {
+    size = 0;
+    return source && !source->node->per_open_ops &&
+           (ipc::shared_memory_size_of(source, size) ||
+            linux::events::memfd_size_of(source, size));
+}
+
+bool view_fits(const SharedRamView& view) {
+    uint64_t size = 0;
+    return ordinary_ram_size(view.source, size) &&
+           view.offset <= size && view.extent <= size - view.offset;
+}
+
+int64_t bind_ram_view(PerOpenRamView resolve, void* context, uint32_t flags, SharedRamView& retained) {
+    SharedRamView view{};
+    const int64_t result = resolve(context, flags, view);
+    if (result) return result < 0 ? result : kErrIo;
+    if (!view.source || !view.extent || view.extent > kMaxRamView ||
+        ((view.offset | view.extent) & (pmm::kPageSize - 1)) ||
+        view.extent > ~uint64_t(0) - view.offset) return kErrBadArgument;
+    if ((view.rights != kRead && view.rights != kMapRights) ||
+        view.rights != (flags & kMapRights) ||
+        (view.source->flags & view.rights) != view.rights) return kErrAccess;
+    // The resolver's context owns a real live source reference. Duplicate
+    // independently before storing anything in the frontend File.
+    File* source = try_dup(view.source);
+    if (!source) return kErrLimit;
+    uint64_t size = 0;
+    const int64_t status = !ordinary_ram_size(source, size) ? kErrNotSupported :
+        (view.offset > size || view.extent > size - view.offset) ? kErrBadArgument : 0;
+    if (status) { close(source); return status; }
+    view.source = source;
+    retained = view;
+    return 0;
+}
+
+int64_t finish_retained_open(Node* n, uint32_t flags, File*& out, PerOpenRamView resolve = nullptr) {
     int64_t e = 0;
     bool device_opened = false;
     void* opened_context = nullptr;
+    SharedRamView ram_view{};
     const auto* per_open = n->type == Type::Device ? n->per_open_ops : nullptr;
     if (per_open) {
         e = per_open->open(n->context, flags, opened_context);
         if (e > 0 || (e == 0 && !opened_context)) e = kErrIo;
+        if (!e && resolve) e = bind_ram_view(resolve, opened_context, flags, ram_view);
     } else if (n->type == Type::Device && n->ops->open) {  // may refuse (an exclusive device that is taken)
         e = n->ops->open(n->context, flags);
         device_opened = e == 0;
@@ -734,10 +780,15 @@ int64_t finish_retained_open(Node* n, uint32_t flags, File*& out) {
         Locked guard;
         out = new_file(n, flags);
         if (!out) e = kErrNoMemory;
-        else out->per_open_context = opened_context;
+        else {
+            out->per_open_context = opened_context;
+            out->ram_view = ram_view;
+            ram_view = {}; // transferred only to a successful actual File
+        }
     }
     if (e < 0 && per_open && opened_context) per_open->close(opened_context, flags);
     if (e < 0 && device_opened && n->ops->close) n->ops->close(n->context, flags);
+    close(ram_view.source); // failure only, outside the namespace lock
     node_release(n);
     return e;
 }
@@ -938,6 +989,10 @@ void close(File* f) {
         if (n->per_open_ops) n->per_open_ops->close(f->per_open_context, f->flags);
         else if (n->ops->close) n->ops->close(n->context, f->flags);
     }
+    // A view's native context may release its own source reference in close;
+    // this independent VFS ref survives that callback. No mapping lease is
+    // left here, and this close must not run under the namespace lock.
+    close(f->ram_view.source);
     {
         Locked guard;
         release(f->node);
@@ -946,16 +1001,13 @@ void close(File* f) {
     heap::free(f);
 }
 
-int64_t retain_mapping(File* source, File*& held) {
+namespace {
+// Atomic single-File receipt. Call only on an admitted actual source or
+// a bound frontend. The caller already retains that File independently.
+int64_t retain_mapping_ref(File* source, File*& held) {
     held = nullptr;
-    if (!source) return kErrBadFd;
-    if (source->node->type != Type::Device || source->node->per_open_ops || !source->node->ops || !source->node->ops->map)
-        return kErrNotSupported;
-    if (!(source->flags & kRead)) return kErrAccess; // Shared x86 PTEs are readable
     File* ref = try_dup(source);
     if (!ref) return kErrLimit;
-    // The checked File ref prevents final close while committing this separate
-    // lease. No wrapping count or racing shrink is accepted.
     uint32_t state = __atomic_load_n(&ref->mapping_leases, __ATOMIC_ACQUIRE);
     while (!(state & kMappingResize) && state < kMaxMappingLeases) {
         if (__atomic_compare_exchange_n(&ref->mapping_leases, &state, state + 1, false,
@@ -964,27 +1016,102 @@ int64_t retain_mapping(File* source, File*& held) {
             return 0;
         }
     }
-    // Source still owns a live ref; even under a proc lock this cannot be
-    // the last close or run a native device callback.
+    // The caller's actual source ref prevents final close.
     close(ref);
     return state & kMappingResize ? kErrBusy : kErrLimit;
 }
 
-void release_mapping(File* held) {
+void drop_mapping_count(File* held) {
     if (!held) panic("vfs: missing mapping owner");
     uint32_t state = __atomic_load_n(&held->mapping_leases, __ATOMIC_ACQUIRE);
     for (;;) {
         if (!state || state & kMappingResize) panic("vfs: invalid mapping lease release");
         if (__atomic_compare_exchange_n(&held->mapping_leases, &state, state - 1, false,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     }
+}
+
+void release_mapping_ref(File* held) {
+    drop_mapping_count(held);
+    close(held);
+}
+
+bool has_mapping_count(const File* held) {
+    if (!held) return false;
+    const uint32_t state = __atomic_load_n(&held->mapping_leases, __ATOMIC_ACQUIRE);
+    return state && !(state & kMappingResize);
+}
+
+int64_t retain_view_pair(File* source, File*& held) {
+    // The immutable view owns a plain ref throughout. Both backend and
+    // frontend acquire one separate ref+lease for this mapping. Rollback
+    // cannot invoke a last-close callback (also when cloning under proc lock).
+    held = nullptr;
+    File* backend = nullptr;
+    int64_t result = retain_mapping(source->ram_view.source, backend);
+    if (result < 0) return result;
+    result = retain_mapping_ref(source, held);
+    if (result < 0) release_mapping_ref(backend);
+    // On success, the frontend mapping ref implicitly owns the EXACT
+    // backend mapping ref as well, identified by its immutable view.
+    return result;
+}
+} // namespace
+
+int64_t retain_mapping(File* source, File*& held) {
+    held = nullptr;
+    if (!source) return kErrBadFd;
+    if (source->node->type != Type::Device || source->node->per_open_ops || !source->node->ops || !source->node->ops->map)
+        return kErrNotSupported;
+    if (!(source->flags & kRead)) return kErrAccess;
+    return retain_mapping_ref(source, held);
+}
+
+int64_t prepare_mapping(File* source, uint64_t length, uint32_t rights, File*& held) {
+    held = nullptr;
+    if (!source) return kErrBadFd;
+    if (rights != kRead && rights != kMapRights) return kErrBadArgument;
+    if ((source->flags & rights) != rights) return kErrAccess;
+    const auto& view = source->ram_view;
+    if (!view.source) return retain_mapping(source, held); // unchanged legacy admission
+    if (length != view.extent) return kErrBadArgument; // exact raw length, no rounding
+    if ((view.rights & rights) != rights) return kErrAccess;
+    File* backend = nullptr;
+    int64_t result = retain_mapping(view.source, backend);
+    if (result < 0) return result;
+    // This is outside the Process spin lock. The backend's live mapping
+    // lease excludes actual memfd shrink; growth never invalidates frames.
+    if (!view_fits(view)) {
+        release_mapping_ref(backend);
+        return kErrBadArgument;
+    }
+    result = retain_mapping_ref(source, held);
+    if (result < 0) release_mapping_ref(backend);
+    return result; // complete pair only on success
+}
+
+int64_t clone_mapping(File* source, File*& held) {
+    held = nullptr;
+    // Only a committed, retained mapping under its process transaction.
+    // No device callback, source-size query, allocation or sleeping here.
+    if (!mapping_active(source)) return kErrBadArgument;
+    return source->ram_view.source ? retain_view_pair(source, held) : retain_mapping(source, held);
+}
+
+void release_mapping(File* held) {
+    if (!held) panic("vfs: missing mapping owner");
+    File* backend = held->ram_view.source;
+    drop_mapping_count(held);
+    // The caller has already removed all PTEs and acknowledged TLBs (or
+    // destroyed the inactive address space). Only now can shrink proceed.
+    // The frontend still pins its plain backend source until final close.
+    if (backend) release_mapping_ref(backend);
     close(held);
 }
 
 bool mapping_active(const File* held) {
-    if (!held) return false;
-    uint32_t state = __atomic_load_n(&held->mapping_leases, __ATOMIC_ACQUIRE);
-    return state && !(state & kMappingResize);
+    return has_mapping_count(held) &&
+           (!held->ram_view.source || has_mapping_count(held->ram_view.source));
 }
 
 bool begin_unmapped_resize(File* held) {
@@ -1063,10 +1190,10 @@ File* open_object(const char* name, const DeviceOps* ops, void* context, uint32_
 
 namespace {
 int64_t open_per_open_impl(const PerOpenDeviceOps* ops, PerOpenPoll readiness, void* node_context,
-                           uint32_t flags, File*& out) {
+                           uint32_t flags, File*& out, PerOpenRamView resolve = nullptr) {
     out = nullptr;
     if (!ops || !ops->open || !ops->close || !(flags & (kRead | kWrite)) ||
-        ((flags & kTruncate) && !(flags & kWrite))) return kErrBadArgument;
+        ((flags & kTruncate) && !(flags & kWrite)) || (readiness && resolve)) return kErrBadArgument;
     Node* n;
     {
         Locked guard;
@@ -1077,7 +1204,7 @@ int64_t open_per_open_impl(const PerOpenDeviceOps* ops, PerOpenPoll readiness, v
         n->per_open_poll = readiness;
         n->context = node_context;
     }
-    return finish_retained_open(n, flags, out); // consumes the private node ref
+    return finish_retained_open(n, flags, out, resolve); // consumes the private node ref
 }
 } // namespace
 
@@ -1090,6 +1217,13 @@ int64_t open_per_open_poll_object(const PerOpenDeviceOps* ops, PerOpenPoll readi
     out = nullptr;
     if (!readiness) return kErrBadArgument;
     return open_per_open_impl(ops, readiness, node_context, flags, out);
+}
+
+int64_t open_per_open_shared_object(const PerOpenDeviceOps* ops, PerOpenRamView resolve,
+                                    void* node_context, uint32_t flags, File*& out) {
+    out = nullptr;
+    if (!resolve || (flags != kRead && flags != kMapRights)) return kErrBadArgument;
+    return open_per_open_impl(ops, nullptr, node_context, flags, out, resolve);
 }
 
 void* object_context(File* f, const DeviceOps* ops) {
@@ -1322,8 +1456,27 @@ int64_t poll_wait(File* const* files, const uint32_t* wanted, uint32_t* ready, u
 int64_t map(File* f, uint64_t offset, uint64_t& phys, bool& write_combining) {
     phys = ~uint64_t(0);
     write_combining = false;
-    if (!f || f->node->type != Type::Device || f->node->per_open_ops || !f->node->ops || !f->node->ops->map)
-        return kErrNotSupported;
+    if (!f || f->node->type != Type::Device) return kErrNotSupported;
+    if (f->node->per_open_ops) {
+        const auto& view = f->ram_view;
+        if (!view.source) return kErrNotSupported;
+        if ((offset & (pmm::kPageSize - 1)) || offset >= view.extent) return kErrBadArgument;
+        if (!mapping_active(f) || !(view.rights & kRead)) return kErrAccess;
+        // Only the exact retained ordinary RAM backend, never recursive
+        // per-open dispatch, aperture/physical-input callbacks or WC.
+        File* backend = view.source;
+        if (backend->node->type != Type::Device || backend->node->per_open_ops ||
+            !backend->node->ops || !backend->node->ops->map ||
+            !(backend->flags & kRead) || offset > ~uint64_t(0) - view.offset) return kErrIo;
+        uint64_t frame = ~uint64_t(0);
+        bool wc = false;
+        const int64_t e = backend->node->ops->map(backend->node->context, view.offset + offset, frame, wc);
+        if (e) return e < 0 ? e : kErrIo;
+        if (wc || !frame || frame == ~uint64_t(0) || (frame & (pmm::kPageSize - 1))) return kErrIo;
+        phys = frame;
+        return 0;
+    }
+    if (!f->node->ops || !f->node->ops->map) return kErrNotSupported;
     if (offset & (pmm::kPageSize - 1)) return kErrBadArgument;
     if (!mapping_active(f) || !(f->flags & kRead)) return kErrAccess;
     int64_t result = f->node->ops->map(f->node->context, offset, phys, write_combining);
