@@ -11,6 +11,7 @@
 #include <time.h>
 
 #include <neko/runtime.hpp>
+#include <neko/firmware_boot.hpp>
 #include <neko/process.hpp>
 #include <neko/sched.hpp>
 #include <neko/vfs.hpp>
@@ -267,6 +268,8 @@ const char* cpu_brand() { return "host CPU (Linux process)"; }
 uint32_t cpu_count() { return 1; }
 uint64_t cpu_mhz() { return 0; }
 bool apic_available() { return false; }
+// Host argv drives C# selftests, but is not an actual native Limine test boot.
+bool integration_test_requested() { return false; }
 }  // namespace neko::sysinfo
 
 int main(int argc, char** argv) {
