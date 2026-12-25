@@ -112,12 +112,21 @@ $(OUTPUTDIR)/registry_boot.o: $(NEKO_NV)/registry_boot.h $(NEKO_NV)/native_init_
 $(OUTPUTDIR)/port.o: $(NEKO_NV)/registry_boot.h
 # Actual independently hash-bound RM API lock constructor/teardown.
 NEKO_RMAPI_LOCK_SRC := $(OUTPUTDIR)/rmapi-lock-src
-$(NEKO_RMAPI_LOCK_SRC)/rmapi.c $(NEKO_RMAPI_LOCK_SRC)/manifest.json &: $(NEKO_NV)/rmapi_lock_patch.py $(NEKO_NV)/rmapi_lock_boot.h src/kernel/rmapi/rmapi.c
+NEKO_RMAPI_LOCK_EVIDENCE := \
+    src/libraries/tls/tls.c inc/kernel/core/printf.h inc/kernel/core/locks.h \
+    src/kernel/core/system.c src/libraries/resserv/src/rs_server.c \
+    src/kernel/rmapi/alloc_free.c src/kernel/rmapi/client.c \
+    generated/g_client_nvoc.h generated/g_system_nvoc.h generated/g_gpu_mgr_nvoc.h \
+    src/kernel/gpu_mgr/gpu_mgr.c src/kernel/core/locks.c src/kernel/core/thread_state.c \
+    src/libraries/containers/list.c src/libraries/containers/multimap.c src/libraries/containers/map.c \
+    inc/libraries/containers/list.h inc/libraries/containers/multimap.h inc/libraries/containers/map.h \
+    src/kernel/rmapi/resource_desc.c src/kernel/rmapi/resource_list.h src/kernel/rmapi/rmapi_cache.c
+$(NEKO_RMAPI_LOCK_SRC)/rmapi.c $(NEKO_RMAPI_LOCK_SRC)/manifest.json &: $(NEKO_NV)/rmapi_lock_patch.py $(NEKO_NV)/rmapi_lock_boot.h src/kernel/rmapi/rmapi.c $(NEKO_RMAPI_LOCK_EVIDENCE)
 	python3 -I $(NEKO_NV)/rmapi_lock_patch.py --source $(CURDIR) --out $(NEKO_RMAPI_LOCK_SRC)
 $(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_RMAPI_LOCK_SRC)/rmapi.c,$(OUTPUTDIR)/rmapi-lock-native.o))
 # The genuine unit includes its source-local entry_points/resource_desc headers.
 $(OUTPUTDIR)/rmapi-lock-native.o: CFLAGS += -I$(NEKO_NV) -I$(CURDIR)/src/kernel/rmapi
-$(OUTPUTDIR)/rmapi-lock-native.o: $(NEKO_RMAPI_LOCK_SRC)/manifest.json $(NEKO_NV)/rmapi_lock_boot.h $(NEKO_NV)/native_init_patch.h $(NEKO_NV)/registry_boot.h $(NEKO_NV)/port.h
+$(OUTPUTDIR)/rmapi-lock-native.o: $(NEKO_RMAPI_LOCK_SRC)/manifest.json $(NEKO_NV)/rmapi_lock_boot.h $(NEKO_NV)/native_init_patch.h $(NEKO_NV)/registry_boot.h $(NEKO_NV)/port.h $(NEKO_NV)/rmapi_cache_os.h $(NEKO_NV)/server_boot.h $(NEKO_NV)/gpu_lock_boot.h $(NEKO_NV)/rm_locks_boot.h $(NEKO_NV)/platform_os.h
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/rmapi_lock_boot.c))
 $(OUTPUTDIR)/rmapi_lock_boot.o: $(NEKO_NV)/rmapi_lock_boot.h $(NEKO_NV)/registry_boot.h $(NEKO_NV)/native_init_patch.h $(NEKO_NV)/rm_start.h
 $(OUTPUTDIR)/port.o: $(NEKO_NV)/rmapi_lock_boot.h

@@ -277,7 +277,8 @@ COMPILED_REPLACEMENTS = {
                 ("rmapiInitialize", "rmapiShutdown", "rmapiLockIsOwner",
                  "neko_nv_rmapi_lock_native_idle", "neko_nv_rmapi_lock_fixture_init",
                  "neko_nv_rmapi_lock_fixture_free", "neko_nv_rmapi_lock_fixture_cold",
-                 "neko_nv_rmapi_lock_fixture_probe")),
+                 "neko_nv_rmapi_lock_fixture_probe", "neko_nv_rmapi_empty_owned",
+                 "neko_nv_rmapi_shutdown_empty_owned")),
     "rmapi_cache.o": ("rmapi-cache-native.o", "rmapi-cache-native.c",
                     ("rmapiControlCacheInit", "rmapiControlCacheFree", "rmapiControlCacheGetMode",
                      "neko_nv_rmapi_cache_native_idle", "neko_nv_rmapi_cache_native_empty_owned",
@@ -785,6 +786,31 @@ def osinit_registry_provenance(manifest, source_dir, raw_by_name):
 # Exact separate provenance for the actual global RM API lock lifecycle.
 RMAPI_LOCK_SOURCE = "src/kernel/rmapi/rmapi.c"
 RMAPI_LOCK_SHA = "3d58ca588e3724726c0f8c896e2f23b83d4e0a0fed95ea6aa72de521f9061146"
+RMAPI_STARTUP_GATE = "neko_nv_full_rm_startup_exclusive"
+RMAPI_LOCK_EVIDENCE = {
+    'src/libraries/tls/tls.c': '93616683de4ac1c51d458c7c3f25f7ecee3ddae06e3c22e2bae7a84fd61c8f9c',
+    'inc/kernel/core/printf.h': '50c2117372d7f07c79ca3aa3d3458bb85ade0646eb37c41f84d8fcd203c08ae3',
+    'inc/kernel/core/locks.h': 'b1a1210842e3ee3fe15deea769e0cbf4519144402ba78b537c8b845eba4ee9a8',
+    'src/kernel/core/system.c': '418f7bef6ca255f5a9e6a9e3cff2f011adfe6968b7f07d5ff5772c8ff5f41b29',
+    'src/libraries/resserv/src/rs_server.c': '05686ef2fd24b3744c958b6ff0826376cfef42d64076243eda1b2c22c5c5f48d',
+    'src/kernel/rmapi/alloc_free.c': '8286269c4e0976e412edb49d26ed01012c5b97549e4b714843824fefea2c4e2a',
+    'src/kernel/rmapi/client.c': '354fe72957311759894dde4a68f566f811b39d17717fa58c0a82e57f5e94a347',
+    'generated/g_client_nvoc.h': '6141d1de010537e6590afe4bd8990ec28cddd2eb55d83d0bdd763816c1fd08db',
+    'generated/g_system_nvoc.h': '37d1deed2d3154df4b45785154991c77f7aa272b94d9c247d07124141182be77',
+    'generated/g_gpu_mgr_nvoc.h': '11fa9328eff2b898bb3baa151306ffe58100ab338b4c5ad01a0916b76081a885',
+    'src/kernel/gpu_mgr/gpu_mgr.c': '5622a88eebd6dc4ef5712360a7d806da600c56066163f72b896f367277fa32b6',
+    'src/kernel/core/locks.c': '5fe7602495678926921119c3c69a03b4febc243fc53e7e52000bc661a3a5ee62',
+    'src/kernel/core/thread_state.c': 'bf8738910a40463632d1ffb42d63689318152858e228ca9376b6d3ddbba569de',
+    'src/libraries/containers/list.c': '3758b82c26dd95daa47be41a6bbe9ffb690b417d1599182b5fdc77fd6e298edc',
+    'src/libraries/containers/multimap.c': '76a1b6b323b7c1a183d3860cb3930dadb688ce545f8700e55ce58047f72827e7',
+    'src/libraries/containers/map.c': '40c3f3906053a4f13dd43bd9d03a079428d8c5346fabd7f399c9402dd9d2d77c',
+    'inc/libraries/containers/list.h': '1a9d50463b9356fd4e90feda7412e02b9577b07c9e232c8f218da0c037bc58d2',
+    'inc/libraries/containers/multimap.h': '9425b606882c48d145652a99ba83cdc2e1155f49979eea08b05a028d4df1502e',
+    'inc/libraries/containers/map.h': 'a558fd93b36e8dfbd64d8ec6d54643b762cb499ff92aeb7de646cd6daebfc4a2',
+    'src/kernel/rmapi/resource_desc.c': 'a28a419e5f12a44acdad3203fe639b22a730759e194e19cf3aac51b731ecb9f1',
+    'src/kernel/rmapi/resource_list.h': '016712d5f7f8af20ca9a02caefe22e39200872b7a055ceb773bfc23a9b688235',
+    'src/kernel/rmapi/rmapi_cache.c': 'f4bbcdf4d307cce48bab69add32fc4492c19349b5a5a1b890dd312e0bf5ceff3',
+}
 
 
 def rmapi_lock_provenance(manifest, source_dir, raw_by_name):
@@ -798,9 +824,15 @@ def rmapi_lock_provenance(manifest, source_dir, raw_by_name):
         raise RuntimeError("actual RM API lock derivative, fixture and provenance required")
     data = json.loads(manifest.read_text())
     rows = data.get("units", [])
-    if data.get("vendor_version") != "620.73.04" or data.get("generator_sha256") != hashlib.sha256(
-            (source_dir / "rmapi_lock_patch.py").read_bytes()).hexdigest() or len(rows) != 1:
-        raise RuntimeError("unverified RM API lock generator provenance")
+    raw_tls = data.get("raw_tls_acquire_failure", {})
+    raw_startup = data.get("raw_rmapi_startup_rollback", {})
+    if (data.get("vendor_version") != "620.73.04" or data.get("generator_sha256") != hashlib.sha256(
+            (source_dir / "rmapi_lock_patch.py").read_bytes()).hexdigest() or len(rows) != 1 or
+            data.get("evidence_inputs") != RMAPI_LOCK_EVIDENCE or
+            raw_tls.get("runtime_proved") is not False or
+            raw_startup.get("runtime_proved") is not False or
+            raw_startup.get("required_future_gate") != RMAPI_STARTUP_GATE):
+        raise RuntimeError("unverified RM API lock/startup generator provenance")
     row = rows[0]
     if (manifest.resolve().parent.parent != obj.resolve().parent or
             helper.resolve().parent != obj.resolve().parent or
@@ -809,9 +841,14 @@ def rmapi_lock_provenance(manifest, source_dir, raw_by_name):
                 (manifest.parent / "rmapi.c").read_bytes()).hexdigest() or not row.get("changes") or
             not source_identity(helper, "rmapi_lock_boot.c") or
             not all(nm(helper).get(n) == "T" for n in ("neko_nv_rmapi_lock_boot_check",
-                "neko_nv_rmapi_lock_boot_clean", "neko_nv_rmapi_lock_fault"))):
-        raise RuntimeError("unverified exact native RM API lock fixture/derivative")
-    return {obj.name: row}
+                "neko_nv_rmapi_lock_boot_clean", "neko_nv_rmapi_lock_fault")) or
+            not all(nm(obj).get(n) == "T" for n in ("neko_nv_rmapi_empty_owned",
+                "neko_nv_rmapi_shutdown_empty_owned")) or
+            nm(obj, undefined=True).get(RMAPI_STARTUP_GATE) != "U"):
+        raise RuntimeError("unverified exact native RM API lock fixture/raw startup derivative")
+    return {obj.name: {**row, "pinned_evidence_inputs": data["evidence_inputs"],
+                       "raw_tls_acquire_failure": raw_tls,
+                       "raw_rmapi_startup_rollback": raw_startup}}
 
 
 # Exact original plus the three pinned NULL-GPU registry fallback call-site
@@ -889,6 +926,9 @@ REVIEWED_BOUNDARIES = (
     ("future-native-integration-gate", "full-rm-owner-authorization",
      "Explicit native post-init readiness and full device queue owner predicates; not vendor imports, never fake success",
      "neko_nv_full_rm_work_ready neko_nv_full_rm_device_work_ready"),
+    ("future-native-integration-gate", "full-rm-startup-exclusive-owner",
+     "rmapi.c: rmapiInitialize and empty startup rollback require actual current SYS, initializer thread and nonrecycled loader owner receipt with no admitted external producers",
+     RMAPI_STARTUP_GATE),
     ("desktop-core-or-client", "early-static-config",
      "system.c: sysConstruct -> _sysInitStaticConfig; os.c: osInitSystemStaticConfig; battery requires ACPI device walk and _BIX/_BIF, not SMBIOS absence",
      "nv_acpi_is_battery_present nv_is_chassis_notebook"),
@@ -1236,11 +1276,13 @@ def test():
     assert not tdisp_alias_contract(dict(TDISP_RAW_DEFS), {**TDISP_PRIVATE_DEFS, "os_tdisp_enabled": "D"})
     assert not tdisp_alias_contract({**TDISP_RAW_DEFS, "os_tdisp_enabled": "B"}, dict(TDISP_PRIVATE_DEFS))
     link = {"unresolved": [{"symbol": "os_queue_work_item"},
-                           {"symbol": "neko_nv_full_rm_work_ready"}, {"symbol": "memcpy"}]}
+                           {"symbol": "neko_nv_full_rm_work_ready"},
+                           {"symbol": RMAPI_STARTUP_GATE}, {"symbol": "memcpy"}]}
     annotate_raw_link(link, {"memcpy"})
-    assert len(link["actual_missing_after_kernel_export_table"]) == 2
+    assert len(link["actual_missing_after_kernel_export_table"]) == 3
     assert link["actual_missing_vendor_or_native_abi_count"] == 1
-    assert link["explicit_future_integration_gates"] == ["neko_nv_full_rm_work_ready"]
+    assert link["explicit_future_integration_gates"] == sorted([RMAPI_STARTUP_GATE,
+                                                               "neko_nv_full_rm_work_ready"])
     print("native audit classification/provider tests passed")
 
 
@@ -1692,13 +1734,25 @@ def main():
         retained = sorted(api_roots & set(prelink) & set(final))
         if set(retained) != api_roots:
             raise RuntimeError("actual signed private RM API lock lifecycle incomplete")
-        if {"rmapiInitialize", "rmapiShutdown", "rmapiLockAcquire"} & (set(prelink) | set(final)):
-            raise RuntimeError("full RM API startup/acquisition unexpectedly retained in signed probe")
+        raw_startup_only = {"rmapiInitialize", "rmapiShutdown", "rmapiLockAcquire",
+                            "rmapiLockRelease", "neko_nv_rmapi_empty_owned",
+                            "neko_nv_rmapi_shutdown_empty_owned", RMAPI_STARTUP_GATE}
+        if (raw_startup_only & (set(prelink) | set(final)) or
+                RMAPI_STARTUP_GATE in (set(nm(a.prelink, undefined=True)) |
+                                       set(nm(a.final, undefined=True)) | kernel)):
+            raise RuntimeError("raw-only RM API startup/acquisition or future owner gate retained in signed probe")
         report["native_foundations"].append({
             "facility": "pinned-global-RMAPI-lock-lifetime",
             "retained_private_lifecycle_symbols": retained,
             "raw_replacement_source": RMAPI_LOCK_SOURCE,
             "limitation": "actual mandatory lock allocation/rollback, exact registry policy and real TLS slot; no RM API lock acquisition, interface/server/client construction, OBJSYS or full RM initialization"})
+        report["native_foundations"].append({
+            "facility": "pinned-raw-RMAPI-startup-exclusive-rollback",
+            "raw_replacement_source": RMAPI_LOCK_SOURCE,
+            "required_future_gate": RMAPI_STARTUP_GATE,
+            "runtime_proved": False,
+            "raw_tls_acquire_failure_runtime_proved": False,
+            "limitation": "source-verified and compiled only; actual native lock release on failed TLS acquisition, real complete catalogue and server handle-base status, exact empty-owned stage inverse; no full SYS/client execution or normal shutdown change"})
     if any(p.name == "rmapi-cache-native.o" for p in a.raw_provider):
         cache_roots = {"rmapiControlCacheInit", "rmapiControlCacheFree", "rmapiControlCacheGetMode",
                        "neko_nv_rmapi_cache_fixture", "neko_nv_rmapi_cache_boot_clean",
@@ -1770,11 +1824,18 @@ def main():
         raw_link["raw_only_provider_artifacts"] = [p.name for p in raw_only]
         raw_link["scope"] = "same startup/driver roots, actual raw-only providers eligible; non-shippable"
         annotate_raw_link(raw_link, kernel)
+        expect_rmapi_startup_gate = any(p.name == "rmapi-lock-native.o" for p in a.raw_provider)
+        if (expect_rmapi_startup_gate and
+                RMAPI_STARTUP_GATE not in raw_link.get("explicit_future_integration_gates", [])):
+            raise RuntimeError("actual raw startup-exclusive future owner dependency not unresolved")
         if a.raw_extra_root:
             expanded = link_attempt(a.ld, a.out, raw_inputs, "raw-runtime-extended", a.raw_extra_root)
             expanded["scope"] = "additional runtime lifecycle/transport roots; non-shippable, distinct from startup-only counts"
             expanded["raw_only_provider_artifacts"] = [p.name for p in raw_only]
             annotate_raw_link(expanded, kernel)
+            if (expect_rmapi_startup_gate and
+                    RMAPI_STARTUP_GATE not in expanded.get("explicit_future_integration_gates", [])):
+                raise RuntimeError("actual extended raw startup-exclusive future dependency not unresolved")
             if "actual_missing_after_kernel_export_table" in expanded and "actual_missing_after_kernel_export_table" in raw_link:
                 base = {x["symbol"] for x in raw_link["actual_missing_after_kernel_export_table"]}
                 ext = {x["symbol"] for x in expanded["actual_missing_after_kernel_export_table"]}
@@ -1793,6 +1854,9 @@ def main():
             device["native_runtime_roots_included"] = list(a.raw_extra_root)
             device["source_reviewed_early_prerequisites"] = list(DEVICE_PREREQUISITES)
             annotate_raw_link(device, kernel)
+            if (expect_rmapi_startup_gate and
+                    RMAPI_STARTUP_GATE not in device.get("explicit_future_integration_gates", [])):
+                raise RuntimeError("actual device raw startup-exclusive future dependency not unresolved")
             for label, prior in (("raw_startup", raw_link),
                                  ("raw_runtime_extended", report.get("raw_runtime_extended_link"))):
                 if (prior is not None and "actual_missing_after_kernel_export_table" in prior and
