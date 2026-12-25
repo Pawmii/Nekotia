@@ -1197,8 +1197,9 @@ UEFI VM не запустилась из-за отсутствия старог�
 `/usr/share/OVMF/OVMF_CODE.fd`. В `cfd4096` CI использует пакетный
 combined 4 MiB образ Noble `/usr/share/ovmf/OVMF.fd` с обязательной
 проверкой принадлежности пакету, наличия, читаемости и ненулевого размера.
-BIOS и UEFI по-прежнему обязательны; новый полный GitHub run ещё не
-подтверждён. Отдельное локальное двухпроцессорное GUI испытание сначала
+BIOS и UEFI по-прежнему обязательны. Следующий GitHub CI run 29
+(51794980083, срез `0680c78`) действительно завершил все стадии,
+включая оба QEMU firmware и debugger/DAP. Отдельное локальное двухпроцессорное GUI испытание сначала
 получило 128/1 на BIOS (SMP busy-thread observation). В `883efc7`
 наблюдения CPU стали локальными у каждого probe и сливаются под lock,
 при прежнем критерии нескольких CPU; повтор отдельного испытания дал
@@ -1216,6 +1217,40 @@ probe/drain и ordinary wait проверки. Native raw audit совпал п�
 с `ee97342`: 24 source replacements, 200/202/259 минус 144 экспортов
 = 56/58/115 (113 ABI + 2 будущих gate для device path). Это повторная
 проверка прежних NVIDIA возможностей, не новая RM/GSP/DMA/3D веха.
+
+
+**Actual opener relation и bounded per-open ordinary RAM.** На `e1a9e40`
+вновь успешно выполнены local host **127/0** с прежними ASan/UBSan
+(31 команда компиляции/линковки с sanitizer flags, то же предупреждение
+custom stack, без ошибок) и полная свежая **24/24** native матрица:
+14 NVIDIA по 243/0, 4 ordinary/MMIO по 239/0 и 6 OSS loader/IPC по 240/0.
+В 14 NVIDIA гостях после прежних named control/EMFILE проверок
+два новых marker пройдены ровно по одному разу:
+
+- `d05c`: фактическая historical opener relation текущего held readable
+  control File. Собственный open/dup возвращает 1, наследованный при fork
+  File — 3, неудачный exec не меняет relation, успешный exec того же
+  субъекта даёт 2, новый open — 1. Прежний historical PID token через exec
+  остаётся тем же и штатно освобождается. Нет выдачи identity или authority.
+- `d05b`: настоящие две независимые трёхстраничные ordinary memfd и
+  per-open frontend view ровно на одной средней странице. Пакетная
+  публикация четырёх собственных fd полностью отказывает при трёх
+  свободных слотах; затем проверены реальные права, точная длина/offset,
+  независимые соседние страницы, отказ RO widening/copyout. Последний
+  RO descriptor закрыт при живом map; другой map удерживает собственный
+  backend через fork и закрытие дочерних fd. После unmap родителя именно
+  дочерняя map ещё блокирует shrink; после её штатного unmap/exit shrink
+  succeeds. Ставшая недействительной view не отображается; реальный
+  рост backing вновь позволяет отобразить нулевую страницу. Все
+  собственные fd/maps закрыты. Диагностика не принимает произвольную
+  backing память, не публикует новую GPU mapping authority и не добавляет
+  mmap для `/dev/nvidiactl`.
+
+Нативный аудит добавил ровно один уже разрешённый kernel-импорт
+`neko::proc::per_open_ram_fixture(uint64_t)`; missing ABI/будущие gate
+не изменились. Все прежние signed/root/firmware и ordinary gates
+сохранены, новый GitHub run для `e1a9e40` ещё не измерен.
+Полный RM, GSP, device ownership/DMA и ускорение на RTX не доказаны.
 
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
@@ -1458,15 +1493,15 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `cfd4096`, побайтно совпадает с `ee97342`). В `build/nvidia/audit/native/native.json` сравнивайте именно
+  `e1a9e40`). В `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
-  | Область аудита | Внешних имён до учёта ядра | После 144 экспортов ядра |
+  | Область аудита | Внешних имён до учёта ядра | После 145 экспортов ядра |
   |---|---:|---:|
-  | `raw_combined_link`: глобальные startup/driver roots | 200 | **56** |
-  | `raw_runtime_extended_link`: расширенный runtime/очередь | 202 | **58** |
-  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 259 | **115** |
+  | `raw_combined_link`: глобальные startup/driver roots | 201 | **56** |
+  | `raw_runtime_extended_link`: расширенный runtime/очередь | 203 | **58** |
+  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 260 | **115** |
 
   Расширенный набор добавляет два **явных будущих условия интеграции**
   `neko_nv_full_rm_work_ready` и `neko_nv_full_rm_device_work_ready`, а не
@@ -1483,6 +1518,10 @@ read-only/uncached отображение и снятие отдельного *
   прежняя private alias проверка теперь использует уже импортированный
   checked `vfs::try_dup`. Новых импортов нет; все missing rows
   (со всеми аннотациями) и оба будущих условия точно совпадают.
+  В сравнении `cfd4096` с `e1a9e40` добавился ровно один разрешённый
+  импорт во всех трёх срезах — `neko::proc::per_open_ram_fixture(uint64_t)`
+  (200/202/259 → 201/203/260; 144 → 145 kernel-resolved). Missing rows
+  и explicit future gates точно совпадают, удалённых импортов нет.
   Отдельная raw-only replacement `osinit-registry-native.o` передаёт
   фактический статус обязательной registry initialization оригинальной
   границе отказа `sysConstruct`; исходник и компоновка проверены, но
