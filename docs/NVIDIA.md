@@ -1579,6 +1579,65 @@ timeout в этом локальном запуске не воспроизве�
 установленная причина прежнего отказа, не подтверждение нового
 hosted CI и не новая GPU/3D веха.
 
+Следующий hosted GitHub CI run 37 (51821832324, опубликованный
+`171f965`) завершился **Failure** после 6m05s: прочие стадии
+(включая host и QEMU BIOS/UEFI) успешны, вновь отдельный DAP
+timeout на первом stopped после configurationDone. Это настоящий
+hosted отказ после локального 27/0; причина остаётся неизвестной.
+Не изменяем требование остановки, breakpoint или timeout ради
+положительного результата.
+
+**Actual SYS-absent private probe parent retirement.**
+В `c8723aa` настоящая pinned signed probe-only стадия проверяет
+empty зарегистрированные native NvLog buffer/callback/crash-record
+owners, thread DB extent/entries и обе TLS maps до последующего
+синхронного inverse. Observer требует точный authenticated
+prepublication initializer context и отсутствие SYS; отдельный
+root-only owner по-прежнему имеет свой фактический счётчик,
+не подменяется staged DB. В staged stop до logger retirement
+проверяется TLS refs 2 и NVPort refs 4, после настоящего log/DBG
+retirement остаётся собственный DB/TLS owner TLS refs 1,
+NVPort refs 2; после фактического thread-state cleanup TLS 0,
+NVPort refs 1 до retire последнего base. Проверяется действительный
+cold parent перед следующим стартом или возвратом negative load.
+Это ограниченная private SYS-absent probe lifecycle, не full SYS,
+приём concurrent producer, опубликованный unload или GPU/device grant.
+
+Полная последовательная проверка `c8723aa` **status 0**,
+host **127/0** (31 ASan/UBSan команды, прежнее custom-stack
+warning без sanitizer errors), build/native audit и **26/26**
+свежих BIOS/UEFI 25.12.2026 19:36:50–19:44:19 local.
+В каждом из 14 обычных signed NVIDIA гостей одна реальная квитанция
+`[nvidia] actual probe-only empty NvLog, thread DB and TLS retirement verified (TLS refs 2 -> 1 -> 0); no OBJSYS`
+до прежнего actual parent restart и prepublication File. В каждом
+из двух dedicated strict rollback гостей три такие квитанции:
+первая перед первым restart/prepub, вторая после первого actual
+prepub File при negative cleanup до callback retirement и -10,
+третья после -10 перед restart/prepub свежего успешного callback.
+Всего 20 actual receipts, old restart receipts ровно два в каждом
+dedicated; обновлённый strict parser прошёл оба реальных лога.
+Все 16 signed 243/0, четыре ordinary/MMIO 239/0, шесть OSS
+loader/compositor IPC 240/0. Предыдущие root/firmware/guest,
+CPU join/pin/backing, named publication/negative loader,
+strict native image warm/negative receipts, UART/wait gates
+подтверждены. Это измеренный limited prepublication lifecycle,
+не доказательство всех ошибок и конкурентных сценариев.
+
+Native audit сохранил exact resolved/unknown names во всех трёх
+scopes: 209/211/268 − 152 = **57/59/116** (56/56/113 ABI + 1/3/3
+future gates). Новая `native_foundations` запись проверяет реальные
+signed object/retained private observer bindings, pinned headers
+и actual required owner context; новые kernel exports не требуются.
+Те же 24 source-unit replacements: уточнены generated derivative
+metadata у трёх существующих thread_state/NvLog/TLS единиц,
+без изменения их original source identity. Exact missing/future
+gates, roots, retained providers и combined link неизменны против
+`bdcc65d`. Raw evidence остаётся `runtime_proved: false`: наличие
+символов и проверенный probe-only inverse не доказывают full raw
+SYS/RM producer path. Нет нового IRQ/DMA/GSP/VRAM/3D readiness.
+Этот local batch не включает новый debugger run и не заменяет
+отдельный hosted CI37 failure выше.
+
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
 `build/nvidia-owned-mmio/`; код fixture присутствует только с
@@ -1820,9 +1879,9 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `bdcc65d`, registered CPU-owner idle snapshots; два дополнительных
-  resolved imports, exact missing ABI/future gates неизменны против
-  `60e49b6`). В
+  `c8723aa`, pinned prepublication probe NvLog/thread/TLS observers;
+  no new resolved imports, exact missing ABI/future gates неизменны
+  против `bdcc65d`). В
   `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
@@ -1850,6 +1909,9 @@ read-only/uncached отображение и снятие отдельного *
   `worker_diagnostic_id`, `try_join`); exact missing ABI/gates
   сохранены. `bdcc65d` добавил только два resolved
   `consumer_records_idle` imports для native RAM/user pins.
+  `c8723aa` не меняет resolved/missing sets: новая private probe
+  parent observer foundation и derivative metadata трёх уже
+  заменённых единиц; 24 source units, no new kernel exports.
   Число реальных отсутствующих vendor/native ABI
   осталось 56 для global/extended: 38 device ownership/runtime, 11 desktop/client,
   7 optional feature contracts. Путь устройства требует ещё 57 имён сверх
