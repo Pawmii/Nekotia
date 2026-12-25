@@ -40,6 +40,13 @@ int neko_nv_thread_native_drain_ready(const void *actual_sys);
 int neko_nv_tls_native_entries_empty(const void *actual_sys, uint32_t expected_refs);
 int neko_nv_nvlog_native_ready(void);
 int neko_nv_nvlog_native_idle(void);
+// Separate ordinary signed probe: only the actual same authenticated
+// prepublication initializer and SYS-absent private owner can observe
+// these empty structures. Never a full-SYS or published unload gate.
+int neko_nv_probe_prepublication_owner_context(void);
+int neko_nv_tls_probe_entries_empty(uint32_t expected_refs);
+int neko_nv_thread_probe_entries_empty(void);
+int neko_nv_nvlog_probe_entries_empty(void);
 #ifdef __cplusplus
 }
 #endif

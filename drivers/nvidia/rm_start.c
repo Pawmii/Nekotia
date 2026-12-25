@@ -1,6 +1,7 @@
 // A real, independently reachable RM startup stage: allocate the upstream
 // thread-state database and exercise the TLS implementation used by RM.
 #include "core/core.h"
+#include "core/system.h"
 #include "core/thread_state.h"
 #include "tls/tls.h"
 #include "os-interface.h"
@@ -8,6 +9,7 @@
 #include "bridge.h"
 #include "port.h"
 #include "native_init_patch.h"
+#include "platform_os.h"
 #include "log.h"
 #include "nvlog/nvlog.h"
 
@@ -49,13 +51,23 @@ NvBool NV_API_CALL os_is_isr(void)
 
 int neko_nv_thread_state_start(void)
 {
-    if (started || !portIsInitialized() || assertion_count || !neko_nv_thread_native_idle())
+    // The staged ordinary probe acquires its DB before NvLog, owning the
+    // first real TLS reference. The independent root-only fixtures use
+    // threadStateGlobalAlloc directly with their own known reference count.
+    if (!neko_nv_probe_prepublication_owner_context() || SYS_GET_INSTANCE() || started || !portIsInitialized() ||
+        assertion_count || !neko_nv_thread_native_idle() || !neko_nv_tls_native_idle() ||
+        !neko_nv_log_vendor_absent() || neko_nv_port_native_refs() != 1)
         return 0;
 
     // The version-pinned native derivative owns its real TLS reference
     // and actual DB allocations, and propagates/rolls back failures itself.
     if (threadStateGlobalAlloc() != NV_OK)
+    {
+        if (!neko_nv_thread_native_idle() || !neko_nv_tls_native_idle() ||
+            neko_nv_port_native_refs() != 1)
+            neko_nv_bugcheck(NV_ERR_INVALID_STATE);
         return 0;
+    }
 
     started = NV_TRUE;
     check_id = tlsEntryAlloc();
@@ -70,9 +82,19 @@ int neko_nv_thread_state_start(void)
 
 void neko_nv_thread_state_stop(void)
 {
-    if (!started)
+    if (!neko_nv_probe_prepublication_owner_context() || !started)
         return;
+    // The staged DB is the last TLS owner, including the real constructor
+    // success followed by check_id failure. A logical slot ID is not proof
+    // of a live entry or a prerequisite of clean rollback. Check actual
+    // emptiness before the original destructors clear the structures.
+    if (!neko_nv_log_vendor_absent() || !neko_nv_thread_probe_entries_empty() ||
+        !neko_nv_tls_probe_entries_empty(1) || neko_nv_port_native_refs() != 2)
+        neko_nv_bugcheck(NV_ERR_INVALID_STATE);
     threadStateGlobalFree(); // actual DB owns/releases exactly its real TLS ref
+    if (!neko_nv_probe_prepublication_owner_context() || !neko_nv_thread_native_idle() ||
+        !neko_nv_tls_native_idle() || neko_nv_port_native_refs() != 1)
+        neko_nv_bugcheck(NV_ERR_INVALID_STATE);
     started = NV_FALSE;
     check_id = 0;
 }

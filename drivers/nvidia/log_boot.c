@@ -225,22 +225,66 @@ int neko_nv_log_vendor_start(void)
     return neko_nv_log_vendor_start_status() == NV_OK;
 }
 
+static int probe_records_empty(void)
+{
+    if (!record_lock || !check_lock) return 0;
+    portSyncSpinlockAcquire(record_lock);
+    int empty = !record_count && !record_fault;
+    for (NvU32 i = 0; i < NV_ARRAY_ELEMENTS(records); ++i)
+        empty &= !records[i].data && !records[i].size;
+    portSyncSpinlockRelease(record_lock);
+    return empty;
+}
+
+static int probe_logger_retire_ready(void)
+{
+    if (!neko_nv_probe_prepublication_owner_context() || SYS_GET_INSTANCE() ||
+        !neko_nv_log_sink_check() || !vendor_live() || !neko_nv_nvlog_probe_entries_empty())
+        return 0;
+    // All six actual native owners were separately constructed. Refuse
+    // ambiguity instead of consuming a lock twice during destruction.
+    const void *locks[] = {record_lock, check_lock, NvLogLogger.mainLock,
+        NvLogLogger.buffersLock, NvLogLogger.flushCbsLock, neko_nv_vendor_debug_lock};
+    for (NvU32 i = 0; i < NV_ARRAY_ELEMENTS(locks); ++i)
+    {
+        if (!locks[i]) return 0;
+        for (NvU32 j = 0; j < i; ++j)
+            if (locks[i] == locks[j]) return 0;
+    }
+    // No vendor logger lock is held during the actual crash-record check.
+    return probe_records_empty() && neko_nv_probe_prepublication_owner_context() &&
+           !SYS_GET_INSTANCE() && vendor_live();
+}
+
 int neko_nv_log_vendor_stop(void)
 {
-    if (!neko_nv_log_sink_check() || SYS_GET_INSTANCE() || !vendor_live())
-        return 0;
+    // Applicable to both staged ordinary and root-only native owners.
+    // The exact surviving TLS reference belongs to the caller's own stage
+    // (the external-TLS fixture does not pretend to own the staged DB).
+    if (!probe_logger_retire_ready()) return 0;
+    // Observe both native TLS maps before releasing this logger's real ref,
+    // even in the log-only fixture where it may be the last. The observed
+    // count checks the exact decrement; the caller still proves its own
+    // expected independent owner and count (not inferred here).
+    const NvU32 tls_refs = neko_nv_tls_native_refs();
+    if (!neko_nv_tls_probe_entries_empty(tls_refs)) return 0;
     // DBG_INIT is not reference-counted: a single native owner calls the
     // genuine destroy once. NVLOG_DESTROY releases the real NvLog ref.
     DBG_DESTROY();
     NVLOG_DESTROY();
-    log_started = NV_FALSE;
-    int ok = neko_nv_log_vendor_absent();
-    portSyncSpinlockAcquire(record_lock);
-    ok &= !record_count && !record_fault;
-    portSyncSpinlockRelease(record_lock);
-    if (!ok)
+    const int tls_retired = tls_refs == 1 ? neko_nv_tls_native_idle() :
+        neko_nv_tls_probe_entries_empty(tls_refs - 1);
+    // Do not forget the wrapper's ownership before the actual inverse is
+    // verified. The authenticated initializer excludes new log producers.
+    if (!neko_nv_probe_prepublication_owner_context() || SYS_GET_INSTANCE() ||
+        nvlogInitCount || neko_nv_vendor_debug_lock || !neko_nv_nvlog_native_idle() ||
+        !tls_retired || !probe_records_empty())
+    {
         neko_nv_log("[nvidia] NvLog lifecycle, debug lock or crash-record mismatch\n");
-    return ok;
+        return 0;
+    }
+    log_started = NV_FALSE;
+    return neko_nv_log_vendor_absent();
 }
 
 int neko_nv_log_vendor_ref_check(void)

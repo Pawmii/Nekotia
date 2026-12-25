@@ -39,6 +39,13 @@ DRAIN_EVIDENCE = {
     "inc/libraries/containers/map.h": "a558fd93b36e8dfbd64d8ec6d54643b762cb499ff92aeb7de646cd6daebfc4a2",
     "src/libraries/containers/map.c": "40c3f3906053a4f13dd43bd9d03a079428d8c5346fabd7f399c9402dd9d2d77c",
 }
+# Additional exact type/macro evidence for the signed SYS-absent probe's
+# empty TLS and logger storage. The prior raw SYS evidence remains intact.
+PROBE_RETIREMENT_EVIDENCE = {
+    "inc/libraries/tls/tls.h": "ea1f2c045270e648b95a433c53fcb0d84bed4f868e8a9dfd15d0dd312fb670a4",
+    "inc/libraries/nvlog/nvlog.h": "c1646a10fc1ba59c08fbf4403fa4199c7ed4f76e590ef7a1b3d30274427daa82",
+    "../common/inc/nvlog_defs.h": "0159341ad5581e94dfef36403707f77f1c1d1e6a647b832b6c4a967584d0755e",
+}
 
 
 def digest(data):
@@ -197,6 +204,29 @@ int neko_nv_tls_native_entries_empty(const void *actualSys, uint32_t expectedRef
 }
 """
     changes.append("raw-only exact expected TLS references and both real intrusive entry maps empty before retirement")
+    source += """
+/* Separate signed probe observation, never the future full-SYS gate. The
+ * current authenticated initializer has no admitted named File or producer.
+ * Do not erase even an allocated but empty passive ThreadEntry. */
+int neko_nv_tls_probe_entries_empty(uint32_t expectedRefs)
+{
+    if (!neko_nv_probe_prepublication_owner_context() || SYS_GET_INSTANCE() ||
+        (expectedRefs != 1 && expectedRefs != 2) || !neko_nv_tls_native_ready() ||
+        neko_nv_tls_native_refs() != expectedRefs ||
+        tlsDatabase.pLock == tlsDatabase.pIsrLock ||
+        tlsDatabase.lastEntryId < TLS_ENTRY_ID_DYNAMIC ||
+        tlsDatabase.lastEntryId >= TLS_ENTRY_ID_TAG_START)
+        return 0;
+    if (tlsDatabase.threadEntries.real.base.nodeOffset != NV_OFFSETOF(ThreadEntry, node) ||
+        tlsDatabase.isrEntries.real.base.nodeOffset != NV_OFFSETOF(ThreadEntry, node) ||
+        tlsDatabase.threadEntries.real.base.pRoot || tlsDatabase.threadEntries.real.base.count ||
+        tlsDatabase.isrEntries.real.base.pRoot || tlsDatabase.isrEntries.real.base.count)
+        return 0;
+    return neko_nv_probe_prepublication_owner_context() && !SYS_GET_INSTANCE() &&
+           neko_nv_tls_native_ready() && neko_nv_tls_native_refs() == expectedRefs;
+}
+"""
+    changes.append("signed actual probe TLS owner and empty intrusive maps before private retirement")
     return source, changes
 
 
@@ -442,6 +472,41 @@ int neko_nv_thread_native_drain_ready(const void *actualSys)
 }
 """
     changes.append("raw-only true owned DB extent and every actual thread/deferred/perCPU GPU slot empty before retirement")
+    source += """
+/* The actual ordinary probe has no SYS. Pinned osGetMaximumCoreCount()
+ * therefore reports 0, so the successful constructor's published row
+ * extent is exactly 32. Its setup flags were never enabled. The current
+ * authenticated initializer excludes other users; no node is dereferenced. */
+int neko_nv_thread_probe_entries_empty(void)
+{
+    if (!neko_nv_probe_prepublication_owner_context() || SYS_GET_INSTANCE() ||
+        !neko_nv_thread_native_ready() || osGetMaximumCoreCount() != 0 ||
+        threadStateDatabase.setupFlags != THREAD_STATE_SETUP_FLAGS_NONE ||
+        threadStateDatabase.maxCPUs != 32u ||
+        32u > NV_U32_MAX / sizeof(PTHREAD_STATE_ISR_LOCKLESS) ||
+        sizeof(THREAD_STATE_ISR_LOCKLESS) != sizeof(PTHREAD_STATE_ISR_LOCKLESS) ||
+        NV_MAX_DEVICES > NV_U32_MAX / sizeof(THREAD_STATE_NODE *) ||
+        threadStateDatabase.dbRoot.real.base.nodeOffset != NV_OFFSETOF(THREAD_STATE_NODE, node) ||
+        threadStateDatabase.dbRoot.real.base.pRoot || threadStateDatabase.dbRoot.real.base.count)
+        return 0;
+    for (NvU32 gpu = 0; gpu < NV_MAX_DEVICES; ++gpu)
+        if (threadStateDatabase.ppISRDeferredIntHandlerThreadNode[gpu])
+            return 0;
+    for (NvU32 cpu = 0; cpu < 32u; ++cpu)
+    {
+        THREAD_STATE_NODE **row = threadStateDatabase.pIsrlocklessThreadNode[cpu].ppIsrThreadStateGpu;
+        if (!row)
+            return 0;
+        for (NvU32 gpu = 0; gpu < NV_MAX_DEVICES; ++gpu)
+            if (row[gpu])
+                return 0;
+    }
+    return neko_nv_probe_prepublication_owner_context() && !SYS_GET_INSTANCE() &&
+           neko_nv_thread_native_ready() && threadStateDatabase.maxCPUs == 32u &&
+           threadStateDatabase.setupFlags == THREAD_STATE_SETUP_FLAGS_NONE;
+}
+"""
+    changes.append("signed actual SYS-absent probe DB extent and every native slot empty before retirement")
     return source, changes
 
 
@@ -593,6 +658,30 @@ int neko_nv_nvlog_native_idle(void)
 }
 """
     changes.append("read-only actual logger singleton and free buffer observers")
+    source += """
+/* Checked only by the actual prepublication native probe owner. The static
+ * zero-buffer sentinel is not a dynamic owner. Every other buffer/callback
+ * slot must be empty before the real destruction can mask old ownership. */
+#include "core/system.h"
+int neko_nv_nvlog_probe_entries_empty(void)
+{
+    if (!neko_nv_probe_prepublication_owner_context() || SYS_GET_INSTANCE() ||
+        !neko_nv_nvlog_native_ready() || nvlogRegRoot ||
+        NvLogLogger.version != NVLOG_LOGGER_VERSION ||
+        NvLogLogger.pBuffers[0] != &_nvlogZeroBuffer || _nvlogZeroBuffer.threadCount ||
+        NvLogLogger.nextFree != 1 || NvLogLogger.totalFree != NVLOG_MAX_BUFFERS - 1)
+        return 0;
+    for (NvU32 i = 1; i < NVLOG_MAX_BUFFERS; ++i)
+        if (NvLogLogger.pBuffers[i])
+            return 0;
+    for (NvU32 i = 0; i < NV_ARRAY_ELEMENTS(nvlogFlushCbs); ++i)
+        if (nvlogFlushCbs[i].pCb || nvlogFlushCbs[i].pData)
+            return 0;
+    return neko_nv_probe_prepublication_owner_context() && !SYS_GET_INSTANCE() &&
+           neko_nv_nvlog_native_ready() && !nvlogRegRoot;
+}
+"""
+    changes.append("signed actual probe logger buffers and flush callback slots empty before retirement")
     return source, changes
 
 
@@ -778,12 +867,16 @@ static void regCountEntriesAndSize""",
 
 
 def generate(source, out, verify):
-    for relative, expected in DRAIN_EVIDENCE.items():
+    for relative, expected in {**DRAIN_EVIDENCE, **PROBE_RETIREMENT_EVIDENCE}.items():
         if digest((source / relative).read_bytes()) != expected:
             raise RuntimeError(f"pinned {VERSION} source evidence checksum mismatch: {relative}")
-    result = {"vendor_version": VERSION,  "purpose": "native actual port refcount observer, TLS/thread-state, NvLog/DBG, global registry failure ownership; immutable MCFG copy contract; raw-only thread/TLS retirement observations",
+    result = {"vendor_version": VERSION,  "purpose": "native actual port refcount observer, TLS/thread-state, NvLog/DBG, global registry failure ownership; immutable MCFG copy contract; raw-only thread/TLS retirement observations; signed prepublication probe empty-parent observations",
               "generator_sha256": digest(Path(__file__).read_bytes()),
               "drain_evidence_inputs": DRAIN_EVIDENCE,
+              "probe_retirement_evidence_inputs": PROBE_RETIREMENT_EVIDENCE,
+              "signed_probe_retirement_observers": {"runtime_proved": False,
+                  "required_native_context": "neko_nv_probe_prepublication_owner_context",
+                  "limitation": "actual SYS-absent initialized storage snapshots under authenticated prepublication ownership only; no future full SYS or published unload admission, no producer drain or entry cleanup; source artifact alone is not runtime proof"},
               "raw_thread_tls_drain_observers": {"runtime_proved": False,
                   "required_future_gate": "neko_nv_full_rm_startup_exclusive",
                   "limitation": "source and compile only; actual owned extent and empty entry observations under future producer exclusion, no entry cleanup or signed runtime adoption"},

@@ -113,9 +113,10 @@ bool stop_prerequisites() {
     // Reverse ownership, before publication only. Never tear down the
     // parent of an owner that failed to release; don't hide an incomplete
     // unwind by continuing into the allocator's last-reference shutdown.
-    if (published_stage != PublishedStage::NotPublished || !neko_nv_empty_file_idle() ||
+    if (!neko_nv_probe_prepublication_owner_context() || !neko_nv_empty_file_idle() ||
         !neko_nv_control_file_idle() || !neko_nv_timer_idle() || !neko_nv_adapter_boot_clean() ||
         !neko_nv_pages_idle() || !neko_nv_user_pages_idle()) return false;
+    const bool verify_complete_parent_inverse = resources.vendor_log && resources.thread_state;
     if (resources.control) {
         if (!neko_nv_control_events_stop()) return false;
         resources.control = false;
@@ -133,7 +134,16 @@ bool stop_prerequisites() {
         resources.hal = false;
     }
     if (resources.vendor_log) {
+        // Actual staged DB and NvLog each hold one TLS ref. The first TLS
+        // owner has one Port ref, alongside base, NvLog and DBG. The log
+        // stop itself checks every real buffer/callback/crash-record slot.
+        if (!resources.thread_state || !neko_nv_thread_probe_entries_empty() ||
+            !neko_nv_tls_probe_entries_empty(2) || neko_nv_port_native_refs() != 4)
+            panic("nvidia: staged probe TLS/thread owners not empty before log retirement");
         if (!neko_nv_log_vendor_stop()) return false;
+        if (!neko_nv_log_vendor_absent() || !neko_nv_thread_probe_entries_empty() ||
+            !neko_nv_tls_probe_entries_empty(1) || neko_nv_port_native_refs() != 2)
+            panic("nvidia: staged log retirement did not preserve its actual DB/TLS owner");
         resources.vendor_log = false;
     }
     if (resources.registry) {
@@ -148,7 +158,12 @@ bool stop_prerequisites() {
     if (!neko_nv_registry_boot_clean())
         panic("nvidia: global registry ownership unverified; refuse module retirement");
     if (resources.thread_state) {
+        // The real staged stop checks empty owned arrays/maps and TLS1
+        // before the last reference is released, including partial start.
         neko_nv_thread_state_stop();
+        if (!neko_nv_probe_prepublication_owner_context() || !neko_nv_thread_native_idle() ||
+            !neko_nv_tls_native_idle() || neko_nv_port_native_refs() != 1)
+            panic("nvidia: staged thread/TLS retirement did not reach actual cold state");
         resources.thread_state = false;
     }
     if (resources.base && (neko_nv_port_native_refs() != 1 || !native_base_children_cold()))
@@ -161,7 +176,10 @@ bool stop_prerequisites() {
         if (!neko_nv_port_base_stop()) return false;
         resources.base = false;
     }
-    return neko_nv_port_base_idle();
+    const bool cold = neko_nv_port_base_idle();
+    if (cold && verify_complete_parent_inverse && sysinfo::integration_test_requested())
+        term::write("[nvidia] actual probe-only empty NvLog, thread DB and TLS retirement verified (TLS refs 2 -> 1 -> 0); no OBJSYS\n");
+    return cold;
 }
 
 bool start_prerequisites() {
@@ -559,6 +577,13 @@ extern "C" uint64_t neko_nv_control_published_epoch() {
     // False before kernel commit: do not inspect mutable module load state.
     // After the commit lock's release/acquire, this stage is immutable.
     return committed && published_stage == PublishedStage::ProbeControlOnly ? committed : 0;
+}
+
+extern "C" int neko_nv_probe_prepublication_owner_context() {
+    // Check the real authenticated current initializer first. This is not
+    // a published closing phase or the future full-SYS owner receipt.
+    return probe_load_owned() && published_stage == PublishedStage::NotPublished &&
+           !proc::current() && !neko_nv_in_irq() && neko_nv_can_sleep();
 }
 
 extern "C" int neko_nv_adapter_boot_owner_context() {
