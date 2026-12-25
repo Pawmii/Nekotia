@@ -330,6 +330,19 @@ NATIVE_DRAIN_HELPERS = {
     "tls-native.o": "neko_nv_tls_native_entries_empty",
     "thread-state-native.o": "neko_nv_thread_native_drain_ready",
 }
+# Separate signed SYS-absent probe source evidence. Preserve the original
+# raw full-SYS helper provenance and unresolved future gate independently.
+NATIVE_PROBE_RETIREMENT_EVIDENCE = {
+    "inc/libraries/tls/tls.h": "ea1f2c045270e648b95a433c53fcb0d84bed4f868e8a9dfd15d0dd312fb670a4",
+    "inc/libraries/nvlog/nvlog.h": "c1646a10fc1ba59c08fbf4403fa4199c7ed4f76e590ef7a1b3d30274427daa82",
+    "../common/inc/nvlog_defs.h": "0159341ad5581e94dfef36403707f77f1c1d1e6a647b832b6c4a967584d0755e",
+}
+NATIVE_PROBE_CONTEXT = "neko_nv_probe_prepublication_owner_context"
+NATIVE_PROBE_HELPERS = {
+    "tls-native.o": "neko_nv_tls_probe_entries_empty",
+    "thread-state-native.o": "neko_nv_thread_probe_entries_empty",
+    "nvlog-native.o": "neko_nv_nvlog_probe_entries_empty",
+}
 
 
 def native_init_provenance(manifest, source_dir, raw_by_name):
@@ -342,12 +355,16 @@ def native_init_provenance(manifest, source_dir, raw_by_name):
         raise RuntimeError("all verified native startup-library and platform-table derivatives and provenance required")
     data = json.loads(manifest.read_text())
     raw_drain = data.get("raw_thread_tls_drain_observers", {})
+    probe_retirement = data.get("signed_probe_retirement_observers", {})
     if (data.get("vendor_version") != "620.73.04" or data.get("generator_sha256") != hashlib.sha256(
             (source_dir / "native_init_patch.py").read_bytes()).hexdigest() or
             data.get("drain_evidence_inputs") != NATIVE_DRAIN_EVIDENCE or
             raw_drain.get("runtime_proved") is not False or
-            raw_drain.get("required_future_gate") != RMAPI_STARTUP_GATE):
-        raise RuntimeError("unverified native init/drain observer generator provenance")
+            raw_drain.get("required_future_gate") != RMAPI_STARTUP_GATE or
+            data.get("probe_retirement_evidence_inputs") != NATIVE_PROBE_RETIREMENT_EVIDENCE or
+            probe_retirement.get("runtime_proved") is not False or
+            probe_retirement.get("required_native_context") != NATIVE_PROBE_CONTEXT):
+        raise RuntimeError("unverified native init/drain/probe-retirement observer generator provenance")
     records = data.get("units", [])
     if len(records) != len(NATIVE_INIT_HASHES):
         raise RuntimeError("incomplete native init unit provenance")
@@ -368,6 +385,12 @@ def native_init_provenance(manifest, source_dir, raw_by_name):
                 raise RuntimeError(f"unverified raw-only native owner drain observation: {obj}")
             row = {**row, "pinned_drain_evidence_inputs": data["drain_evidence_inputs"],
                    "raw_thread_tls_drain_observers": raw_drain}
+        if obj in NATIVE_PROBE_HELPERS:
+            if (nm(artifact).get(NATIVE_PROBE_HELPERS[obj]) != "T" or
+                    nm(artifact, undefined=True).get(NATIVE_PROBE_CONTEXT) != "U"):
+                raise RuntimeError(f"unverified actual ordinary probe pre-retirement observation: {obj}")
+            row = {**row, "pinned_probe_retirement_evidence_inputs": data["probe_retirement_evidence_inputs"],
+                   "signed_probe_retirement_observers": probe_retirement}
         result[obj] = row
     return result
 
@@ -2001,6 +2024,52 @@ def main():
             "required_future_gate": RMAPI_STARTUP_GATE,
             "runtime_proved": False,
             "limitation": "source-verified and compiled only; actual owned CPU extent, empty thread/deferred/ISR slots and both TLS entry maps with exact expected references under future exclusive admission; no drain or cleanup of retained entries"})
+    if dispatch_units or any(p.name in NATIVE_PROBE_HELPERS for p in a.raw_provider):
+        helpers = set(NATIVE_PROBE_HELPERS.values())
+        probe_symbols = helpers | {NATIVE_PROBE_CONTEXT}
+        tls_probe = NATIVE_PROBE_HELPERS["tls-native.o"]
+        thread_probe = NATIVE_PROBE_HELPERS["thread-state-native.o"]
+        nvlog_probe = NATIVE_PROBE_HELPERS["nvlog-native.o"]
+        # Exact compiled suppliers and actual callers: three original
+        # derivative objects observed by the current authenticated module.
+        # The C aggregate must retain all three helpers, not the raw SYS gate.
+        units = [
+            (a.raw_provider, name, {helper}, {NATIVE_PROBE_CONTEXT})
+            for name, helper in NATIVE_PROBE_HELPERS.items()
+        ] + [
+            (a.raw_provider, "rm_start.o", set(), {NATIVE_PROBE_CONTEXT, tls_probe, thread_probe}),
+            (a.raw_provider, "log_boot.o", set(), {NATIVE_PROBE_CONTEXT, tls_probe, nvlog_probe}),
+            (providers, "nvidia.port.o", helpers, {NATIVE_PROBE_CONTEXT}),
+            (providers, "nvidia.o", {NATIVE_PROBE_CONTEXT}, {tls_probe, thread_probe}),
+        ]
+        actual_units = {}
+        for paths, name, expected_defined, expected_undefined in units:
+            found = [p for p in paths if p.name == name]
+            if len(found) != 1:
+                raise RuntimeError("actual probe pre-retirement source object missing or duplicated: " + name)
+            defined = nm(found[0])
+            undefined = nm(found[0], undefined=True)
+            if (set(defined) & probe_symbols != expected_defined or
+                    set(undefined) & probe_symbols != expected_undefined or
+                    not all(defined.get(n) == "T" for n in expected_defined) or
+                    not all(undefined.get(n) == "U" for n in expected_undefined)):
+                raise RuntimeError("actual probe pre-retirement owner binding incomplete: " + name)
+            actual_units[name] = {"defined": sorted(expected_defined), "undefined": sorted(expected_undefined)}
+        signed_undefined = set(nm(a.prelink, undefined=True)) | set(nm(a.final, undefined=True))
+        raw_observers = set(NATIVE_DRAIN_HELPERS.values()) | {RMAPI_STARTUP_GATE}
+        if (not all(prelink.get(n) == "T" and final.get(n) == "T" for n in probe_symbols) or
+                probe_symbols & (signed_undefined | kernel) or
+                raw_observers & (set(prelink) | set(final) | signed_undefined | kernel)):
+            raise RuntimeError("signed probe pre-retirement helpers missing, external, or retaining the raw future owner gate")
+        report["native_foundations"].append({
+            "facility": "pinned-signed-prepublication-probe-NvLog-thread-TLS-empty-parent-observers",
+            "retained_private_lifecycle_symbols": sorted(probe_symbols),
+            "actual_owner_object_bindings": actual_units,
+            "required_native_context": NATIVE_PROBE_CONTEXT,
+            "pinned_probe_retirement_evidence_inputs": NATIVE_PROBE_RETIREMENT_EVIDENCE,
+            "kernel_exports_required_for_new_observers": [],
+            "runtime_proved": False,
+            "limitation": "actual registered structures observed before existing synchronous SYS-absent probe parent retirements; known staged TLS2 to TLS1 to TLS0 and independent root-only owner count, no new kernel or user interface, no published unload or full SYS/producer/device admission; symbol presence alone is not runtime proof"})
     if any(p.name == "rmapi-cache-native.o" for p in a.raw_provider):
         cache_roots = {"rmapiControlCacheInit", "rmapiControlCacheFree", "rmapiControlCacheGetMode",
                        "neko_nv_rmapi_cache_fixture", "neko_nv_rmapi_cache_boot_clean",
