@@ -1497,7 +1497,70 @@ combined link и 24 source replacements неизменны против `fb7aa6d
 Raw deferred domain не исполнялся; наличие символов не доказывает
 его runtime. Не утверждается полный unload NVIDIA, допуск RM,
 arbitrary producer, device owner, IRQ/DMA/GSP/VRAM/3D readiness.
-Новый hosted run этого среза пока не подтверждён.
+Hosted CI run 36 (51818232535, опубликованный `a0c7ea4` после
+`60e49b6`) завершился **Failure**: host sanitizer suite и QEMU BIOS/UEFI
+прошли, однако отдельный VS Code debugger DAP тест прекратился с
+`timeout waiting for event` при первом ожидании stopped после
+configurationDone, до проверки BootVolume breakpoint. Это отдельный
+hosted отказ; причина не установлена. Локальная матрица 26/26
+остаётся фактически пройденной, но не заменяет DAP gate.
+
+**Read-only registered CPU memory owner snapshots.** В `bdcc65d`
+в существующих serialized CPU diagnostics и reverse private
+prepublication guard используются точные native predicates
+`vmm::nvidia_ram::consumer_records_idle` и
+`user_pin::consumer_records_idle`. Они проверяют наличие реальных
+известных kernel consumer records под native lock: включая
+сохранённые/quarantined scatter records и всё ещё удерживаемые
+user pins после retirement исходного address space. Module
+allocation/backing/user-pin idle wrapper дополнительно проверяет
+собственные зарегистрированные records. Проверки разнесены по locks
+и сами по себе не являются общей атомарной admission/async drain
+операцией; trusted initializer/dispatcher уже сериализует текущий
+private scope. Не выдаётся адрес, новое отображение, user interface
+или право на устройство.
+
+В коде новые наблюдения участвуют в прежних d023 typed CPU
+backing/allocation/scatter lifecycle и partial-map rollback, d03b
+physical refcount, d055 low CPU RAM, d051 synchronous CPU pin и
+d042/d043 private native pin lifecycle проверках. В существующих
+integration diagnostics проверяются actual live, still-retained и
+terminal idle состояния (в частности native record жив, пока
+остаются реальные удерживаемые refs, и после retirement исходного
+process address space). Private prepublication parent-stop и
+negative-load return дополнительно требуют cold CPU records.
+Это source-backed условия уже существующих checks, без нового
+guest ioctl/маркерного счётчика или полного доказательства всех
+failure paths, отсутствия in-flight producers, либо published unload.
+
+Последовательный `bdcc65d` **status 0**, host **127/0** (31
+ASan/UBSan команды, прежнее custom-stack warning без sanitizer
+errors), native build/audit и **26/26** свежих BIOS/UEFI
+25.12.2026 19:13:34–19:22:25 local. Все 16 signed (14 обычных и
+два strict dedicated rollback) 243/0, четыре ordinary/MMIO 239/0,
+шесть OSS loader/compositor IPC 240/0. Сохранены все прежние точные
+negative/fresh named publication/strict native image warm receipts,
+firmware/root/CPU lifecycle/guest/UART/wait checks; в каждом signed
+clock1 и 16 contention/typed backing пар. Существующие guest
+user pin/release/low RAM проверки завершились успешно с новыми
+встроенными predicates. Прежняя реальная -10 rollback и повторная
+prepublication инициализация также прошли; это не подтверждение
+общей выгрузки RM или всех возможных конкурентных отказов.
+
+Native audit добавил только два kernel-resolved imports
+`vmm::nvidia_ram::consumer_records_idle` и
+`user_pin::consumer_records_idle`, а новая `native_foundations`
+запись сверяет real object bindings и retained private wrappers
+`neko_nv_backing_idle`, `neko_nv_pages_idle`,
+`neko_nv_user_pages_idle`. Во всех трёх raw scopes
+209/211/268 − 152 = **57/59/116** (56/56/113 ABI + 1/3/3
+явных будущих gate). Exact missing rows/future gates, roots,
+retained providers, combined status и 24 source replacements
+не изменились против `60e49b6`. Наличие символов само по себе не
+доказательство runtime всех raw paths. Нет нового device/RM grant,
+общего unload, GPU/IRQ/DMA/GSP/VRAM/3D readiness. DAP failure
+CI36 выше остаётся отдельной проверкой; этот local batch не
+включал debugger rerun.
 
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
@@ -1740,18 +1803,18 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `60e49b6`, actual native CPU WorkerJoin; пять resolved scheduler
-  imports вместо двух прежних resolved roots, exact missing ABI/future
-  gates неизменны против `fb7aa6d`). В
+  `bdcc65d`, registered CPU-owner idle snapshots; два дополнительных
+  resolved imports, exact missing ABI/future gates неизменны против
+  `60e49b6`). В
   `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
-  | Область аудита | Внешних имён до учёта ядра | После 150 экспортов ядра |
+  | Область аудита | Внешних имён до учёта ядра | После 152 экспортов ядра |
   |---|---:|---:|
-  | `raw_combined_link`: глобальные startup/driver roots | 207 | **57** |
-  | `raw_runtime_extended_link`: расширенный runtime/очередь | 209 | **59** |
-  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 266 | **116** |
+  | `raw_combined_link`: глобальные startup/driver roots | 209 | **57** |
+  | `raw_runtime_extended_link`: расширенный runtime/очередь | 211 | **59** |
+  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 268 | **116** |
 
   Глобальная компоновка требует одно новое **явное будущее условие
   интеграции** `neko_nv_full_rm_startup_exclusive`; расширенный набор
@@ -1768,7 +1831,9 @@ read-only/uncached отображение и снятие отдельного *
   `spawn`/ `for_each_thread` пятью resolved WorkerJoin imports
   (`spawn_joinable`, `worker_owned`, `worker_is_current`,
   `worker_diagnostic_id`, `try_join`); exact missing ABI/gates
-  сохранены. Число реальных отсутствующих vendor/native ABI
+  сохранены. `bdcc65d` добавил только два resolved
+  `consumer_records_idle` imports для native RAM/user pins.
+  Число реальных отсутствующих vendor/native ABI
   осталось 56 для global/extended: 38 device ownership/runtime, 11 desktop/client,
   7 optional feature contracts. Путь устройства требует ещё 57 имён сверх
   расширенного набора (113 vendor/native ABI + те же 3 будущих условия;
