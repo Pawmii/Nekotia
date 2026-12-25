@@ -15,6 +15,9 @@ INCOMPLETE = "[drivers] firmware-wide PCI inventory remains incomplete; using th
 PREPUB = ("[nvidia] actual control File prepublication empty nvfp ownership, "
           "independent locks and last-close verified; no RM admission or event channel")
 RECEIPT = "[drivers] authenticated NVIDIA load invocation owner verified and retired; no full RM admission"
+ACTIVE = "[nvidia] actual active load epoch denied named control open; zero native File owners verified"
+COMMITTED = ("[drivers] actual retired-precommit NVIDIA control open denied, committed same Device and File "
+             "verified; no RM admission")
 NEGATIVE = "[drivers] actual NVIDIA control namespace conflict returned -10; load receipt retired and image unmapped"
 RETRY = ("[drivers] actual NVIDIA control namespace collision, failed load image unmapped "
          "and fresh authenticated re-entry verified; no full RM admission")
@@ -42,6 +45,8 @@ def check(log: bytes, firmware: int):
 
     first, second = positions(PREPUB, 2)
     receipt1, receipt2 = positions(RECEIPT, 2)
+    active, = positions(ACTIVE, 1)
+    committed, = positions(COMMITTED, 1)
     uart, = positions(UART, 1)
     context, = positions(CONTEXT, 1)
     incomplete = [i for i, line in enumerate(lines) if line == INCOMPLETE]
@@ -65,12 +70,13 @@ def check(log: bytes, firmware: int):
     need(len(summaries) == 1 and summaries[0][1] == "selftest: ok — 243 passed, 0 failed",
          "complete actual 243/0 ordinary integration selftest required")
     summary = summaries[0][0]
-    sequence = [uart, drain, context, first, receipt1, fail, second, receipt2, retry,
+    sequence = [uart, drain, context, first, receipt1, fail, second, active, receipt2, committed, retry,
                 loaded, heading, emfile, boot, opener, ram, summary]
     need(all(a < b for a, b in zip(sequence, sequence[1:])),
          "actual rollback/re-entry/publication/guest marker order differs")
     need(not any(line.startswith("[panic-early]") or "NEKOTIA HAS STOPPED" in line
-                 or line.startswith(("nvtest line ", "[drivers] NVIDIA negative-load fixture REFUSED/FAILED:"))
+                 or line.startswith(("nvtest line ", "[drivers] NVIDIA negative-load fixture REFUSED/FAILED:",
+                                     "[drivers] NVIDIA committed control publication check FAILED"))
                  for line in lines),
          "unexpected panic or guest assertion failure")
     # A signed ordinary final publication is required once. The dedicated
