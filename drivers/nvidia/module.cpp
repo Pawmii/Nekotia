@@ -105,7 +105,8 @@ bool probe_load_owned() {
 // states based only on a wrapper's successful return.
 bool native_base_children_cold() {
     return neko_nv_control_events_absent() && neko_nv_log_vendor_absent() &&
-           neko_nv_tls_native_idle() && neko_nv_thread_native_idle();
+           neko_nv_tls_native_idle() && neko_nv_thread_native_idle() &&
+           neko_nv_pages_idle() && neko_nv_user_pages_idle();
 }
 
 bool stop_prerequisites() {
@@ -113,7 +114,8 @@ bool stop_prerequisites() {
     // parent of an owner that failed to release; don't hide an incomplete
     // unwind by continuing into the allocator's last-reference shutdown.
     if (published_stage != PublishedStage::NotPublished || !neko_nv_empty_file_idle() ||
-        !neko_nv_control_file_idle() || !neko_nv_timer_idle() || !neko_nv_adapter_boot_clean()) return false;
+        !neko_nv_control_file_idle() || !neko_nv_timer_idle() || !neko_nv_adapter_boot_clean() ||
+        !neko_nv_pages_idle() || !neko_nv_user_pages_idle()) return false;
     if (resources.control) {
         if (!neko_nv_control_events_stop()) return false;
         resources.control = false;
@@ -685,6 +687,8 @@ int64_t driver_load() {
             panic("nvidia: private Fabric child tree still owned at failed module load");
         if (!neko_nv_empty_file_idle() || !neko_nv_control_file_idle())
             panic("nvidia: actual native File ownership still live at failed module load");
+        if (!neko_nv_pages_idle() || !neko_nv_user_pages_idle())
+            panic("nvidia: actual native CPU memory ownership still live at failed module load");
         // The base's true zero-ref/child-owner predicate also covers early
         // failures (including unsuccessful vendor or TLS stop) that could
         // otherwise return with actual module-owned state still live.

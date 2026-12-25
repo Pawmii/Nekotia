@@ -149,6 +149,11 @@ Result physical(const void* consumer, Lease lease, uint32_t index, uint64_t& out
 // retirement returns data/table frames to PMM and clears lease. Uncertain
 // ownership/acknowledgment quarantines backing and never returns it as free.
 Result release(const void* consumer, Lease& lease);
+// Read-only registered-owner snapshot, including quarantined records. The
+// trusted consumer must serialize its own admissions and complete releases;
+// an empty list alone does not prove no in-flight acquisition or callback.
+// No physical/virtual address or other consumer's record is exposed.
+bool consumer_records_idle(const void* consumer);
 // Integration-only actual native partial-map rollback; no TLB ack injection.
 bool diagnostic_rollback();
 } // namespace nvidia_ram

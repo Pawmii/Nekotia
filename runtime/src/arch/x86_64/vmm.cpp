@@ -1227,22 +1227,39 @@ Result release(const void* consumer, Lease& lease) {
     (void)discard(r);
     return Result::Ok;
 }
+bool consumer_records_idle(const void* consumer) {
+    if (!consumer || !g_ready || !smp::g_percpu_ready || exc::state()->irq_depth) return false;
+    sync::ScopedLock guard(g_vm_lock);
+    // Include every linked state. In particular a quarantined acquisition
+    // may have returned no lease while still retaining its native record.
+    for (const auto* r = g_ram; r; r = r->next)
+        if (r->consumer == consumer) return false;
+    return true;
+}
 bool diagnostic_rollback() {
     if (!sysinfo::integration_test_requested()) return false;
     static uint8_t owner;
+    if (!consumer_records_idle(&owner)) return false;
     Lease live{};
-    if (acquire(&owner, 1, live) != Result::Ok) return false;
+    if (acquire(&owner, 1, live) != Result::Ok) {
+        if (!consumer_records_idle(&owner)) panic("vmm: scatter diagnostic retained an unreturned owner");
+        return false;
+    }
+    const bool observed_live = !consumer_records_idle(&owner);
     // Real live owned alias and its empty guard: the generic kernel API
     // must not mutate this arena. Test this inside the kernel, so the
     // module needs no new generic VMM mutation capability/import.
     if (unmap(live.base) || protect(live.base, PageFlags::None) ||
         map_fresh(live.base - kPage, kPage, PageFlags::Write))
         panic("vmm: ordinary operation accepted owned NVIDIA scatter arena");
-    if (release(&owner, live) != Result::Ok || !empty(live)) return false;
+    const auto retired_live = release(&owner, live);
+    if (!consumer_records_idle(&owner)) panic("vmm: scatter diagnostic retained live backing");
+    if (!observed_live || retired_live != Result::Ok || !empty(live)) return false;
     constexpr uint32_t pages = 514, prefix = 513;
     Lease lease{};
     RollbackProof proof{};
     const auto status = acquire_impl(&owner, pages, lease, false, prefix, &proof);
+    if (!consumer_records_idle(&owner)) panic("vmm: scatter rollback retained a native owner");
     if (status != Result::NoMemory || !empty(lease) || !proof.injected || !proof.acknowledged ||
         !proof.base || proof.pages != pages || proof.installed != prefix ||
         proof.returned_frames != pages || !proof.returned_tables) return false;
@@ -1945,6 +1962,16 @@ Result copy_current(const void* consumer, Lease lease, uint64_t offset,
     return Result::Ok;
 }
 } // namespace
+
+bool consumer_records_idle(const void* consumer) {
+    if (!consumer || !g_ready || interrupt_context()) return false;
+    sync::ScopedLock vm_guard(g_vm_lock);
+    // An origin-null lease still owns the backing until exact release.
+    // Only consumer identity is compared, never the cookie's contents.
+    for (const auto* p = g_pins; p; p = p->next)
+        if (p->consumer == consumer) return false;
+    return true;
+}
 
 Result acquire_current(const void* consumer, uint64_t address, uint32_t pages,
                        Access access, Lease& out) {

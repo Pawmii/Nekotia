@@ -190,6 +190,18 @@ extern "C" int neko_nv_backing_release(const void* owner, NekoNvBacking* backing
     return 1;
 }
 
+extern "C" int neko_nv_backing_idle() {
+    bool idle;
+    {
+        sync::ScopedLock guard(lock);
+        idle = !ranges; // any record, including releasing, still counts
+    }
+    // No module lock held across the native VMM lock. These snapshots are
+    // only conclusive after the caller's actual serialized operation ends.
+    const bool native_idle = vmm::nvidia_ram::consumer_records_idle(&scatter_owner);
+    return idle && native_idle;
+}
+
 extern "C" void neko_nv_backing_retire(const void* owner, NekoNvBacking* backing) {
     if (!neko_nv_backing_release(owner, backing))
         panic("NVIDIA backing owner retirement invariant failed; backing retained");
@@ -200,6 +212,7 @@ extern "C" void neko_nv_backing_retire(const void* owner, NekoNvBacking* backing
 extern "C" int neko_nv_scatter_lease_check() {
     using namespace vmm::nvidia_ram;
     uint8_t wrong_owner = 0; // deliberately not the stable owning cookie
+    if (!consumer_records_idle(&scatter_owner) || !consumer_records_idle(&wrong_owner)) return 0;
     Lease a{}, b{};
     auto retire = [](Lease& l) {
         return !l.id || (release(&scatter_owner, l) == Result::Ok && !l.id && !l.base && !l.pages);
@@ -207,7 +220,8 @@ extern "C" int neko_nv_scatter_lease_check() {
     auto test = [&]() {
         if (acquire(&scatter_owner, 2, a) != Result::Ok || acquire(&scatter_owner, 2, b) != Result::Ok)
             return false;
-        if (!a.id || !b.id || a.id == b.id || a.pages != 2 || b.pages != 2 ||
+        if (consumer_records_idle(&scatter_owner) || !consumer_records_idle(&wrong_owner) ||
+            !a.id || !b.id || a.id == b.id || a.pages != 2 || b.pages != 2 ||
             b.base < a.base + (a.pages + 1) * pmm::kPageSize ||
             vmm::translate(a.base - pmm::kPageSize) != ~uint64_t(0) ||
             vmm::translate(a.base + a.pages * pmm::kPageSize) != ~uint64_t(0)) return false;
@@ -232,7 +246,8 @@ extern "C" int neko_nv_scatter_lease_check() {
         // VMM mutation exports to the NVIDIA module.
         if (ap[pmm::kPageSize] != 0x5a || bp[0] != 0xa5) return false;
         const Lease stale = a;
-        if (!retire(a) || vmm::translate(stale.base) != ~uint64_t(0) ||
+        if (!retire(a) || consumer_records_idle(&scatter_owner) ||
+            vmm::translate(stale.base) != ~uint64_t(0) ||
             vmm::translate(stale.base + pmm::kPageSize) != ~uint64_t(0)) return false;
         Lease replay = stale;
         p = 19;
@@ -249,6 +264,10 @@ extern "C" int neko_nv_scatter_lease_check() {
     // Release both independent real allocations on every ordinary test exit.
     ok &= retire(a);
     ok &= retire(b);
+    // Even an acquisition that returned an empty lease may have quarantined
+    // a record. Do not treat that as successful retirement of its owner.
+    if (!consumer_records_idle(&scatter_owner) || !consumer_records_idle(&wrong_owner))
+        panic("NVIDIA scatter diagnostic retained a native owner");
     if (ok && sysinfo::integration_test_requested()) {
         ok = diagnostic_rollback();
         if (ok) term::write("[nvidia] native owned scatter RAM strict retirement and actual partial-map rollback verified\n");
@@ -297,12 +316,14 @@ bool retire_checked(const void* owner, NekoNvBacking& lease) {
 }
 
 bool backing_case(int contiguous) {
+    if (!neko_nv_backing_idle()) return false;
     uint8_t owner_a = 0, owner_b = 0;
     NekoNvBacking a{}, b{};
     bool ok = [&]() {
         if (!neko_nv_backing_acquire(&owner_a, 3, contiguous, 0, &a) ||
             !neko_nv_backing_acquire(&owner_b, 3, contiguous, 0, &b) ||
-            !a.identity || !b.identity || a.identity == b.identity || a.base == b.base ||
+            neko_nv_backing_idle() || !a.identity || !b.identity ||
+            a.identity == b.identity || a.base == b.base ||
             a.compound_pages != (contiguous ? 4u : 1u) ||
             !wrong_backing(&owner_a, &owner_b, a, b) ||
             !wrong_backing(&owner_b, &owner_a, b, a)) return false;
@@ -334,6 +355,9 @@ bool backing_case(int contiguous) {
     }();
     ok &= retire_checked(&owner_a, a);
     ok &= retire_checked(&owner_b, b);
+    // A stack owner cookie must not disappear while native records survive.
+    if (!neko_nv_backing_idle() || !empty(a) || !empty(b))
+        panic("NVIDIA backing diagnostic would retire live owner cookies");
     return ok;
 }
 
@@ -348,19 +372,24 @@ bool zero_bytes(const void* storage, uint64_t bytes) {
 } // namespace
 
 extern "C" int neko_nv_backing_check() {
+    if (!neko_nv_backing_idle()) return 0;
     uint8_t owner = 0;
     NekoNvBacking empty_out{};
-    if (neko_nv_backing_acquire(nullptr, 1, 1, 0, &empty_out) ||
+    const bool accepted_bad_request = neko_nv_backing_acquire(nullptr, 1, 1, 0, &empty_out) ||
         neko_nv_backing_acquire(&owner, 0, 1, 0, &empty_out) ||
         neko_nv_backing_acquire(&owner, 1, 2, 0, &empty_out) ||
         neko_nv_backing_acquire(&owner, 1, 1, 2, &empty_out) ||
-        neko_nv_backing_acquire(&owner, (1u << pmm::kMaxOrder) + 1, 1, 0, &empty_out) ||
-        !empty(empty_out)) return 0;
-    return backing_case(1) && backing_case(0);
+        neko_nv_backing_acquire(&owner, (1u << pmm::kMaxOrder) + 1, 1, 0, &empty_out);
+    // Check the real record lists even after the expected refusal. An empty
+    // result would not by itself prove the stack owner's lifetime is over.
+    if (!neko_nv_backing_idle() || !empty(empty_out))
+        panic("NVIDIA backing refusal retained an unexpected owner");
+    return !accepted_bad_request && backing_case(1) && backing_case(0);
 }
 
 extern "C" int neko_nv_dma32_host_check() {
-    if (!sysinfo::integration_test_requested() || !pmm::diagnostic_low_ram()) return 0;
+    if (!sysinfo::integration_test_requested() || !neko_nv_backing_idle() ||
+        !pmm::diagnostic_low_ram()) return 0;
     constexpr uint32_t count = 3, ordinary_count = 2;
     const uint64_t page = pmm::kPageSize;
     uint8_t owner_c = 0, owner_s = 0, owner_o = 0;
@@ -372,7 +401,7 @@ extern "C" int neko_nv_dma32_host_check() {
         const uint32_t rounded = contiguous.compound_pages;
         const uint64_t whole = uint64_t(rounded) * page;
         uint64_t base = 0, low[count]{}, any[ordinary_count]{};
-        ok = wrong_backing(&owner_c, &owner_s, contiguous, scatter) &&
+        ok = !neko_nv_backing_idle() && wrong_backing(&owner_c, &owner_s, contiguous, scatter) &&
              wrong_backing(&owner_s, &owner_o, scatter, ordinary) &&
              rounded == 4 && neko_nv_backing_frame(&owner_c, &contiguous, 0, &base) &&
              low_extent(base, whole) && !(base & (whole - 1)) &&
@@ -410,6 +439,8 @@ extern "C" int neko_nv_dma32_host_check() {
     ok &= retire_checked(&owner_o, ordinary);
     ok &= retire_checked(&owner_s, scatter);
     ok &= retire_checked(&owner_c, contiguous);
+    if (!neko_nv_backing_idle() || !empty(contiguous) || !empty(scatter) || !empty(ordinary))
+        panic("NVIDIA low RAM diagnostic would retire live owner cookies");
     pmm::LowRamStats stats{};
     const bool consistent = pmm::diagnostic_low_ram();
     if (!ok || !consistent || !pmm::low_ram_stats(stats) || !stats.total_below) return 0;

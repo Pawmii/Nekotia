@@ -20,6 +20,8 @@
 #include "rm_file_private.h"
 #include "file_state.h"
 #include "native_init_patch.h"
+#include "pages.h"
+#include "user_pages_os.h"
 
 #ifdef __use_altstack__
 #error "Nekotia uses the kernel thread stack for RM calls"
@@ -227,6 +229,7 @@ static int native_base_dependents(void)
            !neko_nv_sys_export_cache_boot_clean() || !neko_nv_sys_child_boot_clean() ||
            !neko_nv_gpumgr_child_boot_clean() || !neko_nv_fabric_child_boot_clean() ||
            !neko_nv_empty_file_idle() || !neko_nv_control_file_idle() ||
+           !neko_nv_pages_idle() || !neko_nv_user_pages_idle() ||
            !neko_nv_adapter_boot_clean() || SYS_GET_INSTANCE();
 }
 

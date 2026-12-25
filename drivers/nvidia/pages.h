@@ -64,6 +64,11 @@ typedef struct {
     uint64_t unused_pool_bytes;
 } NekoNvPageUsage;
 int neko_nv_page_usage(NekoNvPageUsage *out);
+// Serialized consumer snapshots only, not an admission/drain operation.
+// Backing covers all native ranges (including retirement in progress) and
+// the native scatter consumer; pages also covers the C allocation owners.
+int neko_nv_backing_idle(void);
+int neko_nv_pages_idle(void);
 int neko_nv_pages_check(void);
 int neko_nv_scatter_lease_check(void);
 // Integration-only actual low PMM and host placement check. 1: usable high

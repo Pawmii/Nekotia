@@ -46,6 +46,10 @@ Result copy_to_current(const void* consumer, Lease lease, uint64_t offset,
 // Future device-backed consumers must first stop accesses and revoke DMA;
 // this API provides no device access by itself. No implicit waits on exit.
 Result release(const void* consumer, Lease& lease, ReleaseInfo* out = nullptr);
+// Read-only registered-owner snapshot, including leases whose originating
+// address space retired. The trusted consumer must already serialize its
+// own acquisitions/releases; this is not a callback-drain or admission gate.
+bool consumer_records_idle(const void* consumer);
 
 // Signed integration-test controls; no native user pointer is returned.
 int64_t diagnostic_begin_current(uint64_t address);

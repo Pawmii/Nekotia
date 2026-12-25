@@ -91,12 +91,16 @@ int64_t diagnostic_begin_current(uint64_t address) {
         3 * kPage > proc::kUserEnd - address) return proc::kErrBadArgument;
     sync::ScopedLock guard(test_lock);
     if (active.id) return proc::kErrBusy;
-    if (!check_fixture(address)) return proc::kErrIo;
+    if (!consumer_records_idle(&consumer)) return proc::kErrIo;
+    const bool checked = check_fixture(address);
+    const bool idle = consumer_records_idle(&consumer);
+    if (!checked || !idle) return proc::kErrIo;
     if (acquire_current(&consumer, address, 1, Access::ReadWrite, active) != Result::Ok) return proc::kErrIo;
     uint8_t received = 0;
     const uint8_t marker = kWritten;
     Info info{};
-    if (inspect_current(&consumer, active, info) != Result::Ok ||
+    if (consumer_records_idle(&consumer) || !consumer_records_idle(&another_consumer) ||
+        inspect_current(&consumer, active, info) != Result::Ok ||
         info.pages != 1 || info.access != Access::ReadWrite || !info.address_space_alive ||
         copy_to_current(&consumer, active, kPage - 1, &marker, 1) != Result::Ok ||
         copy_from_current(&consumer, active, kPage - 1, &received, 1) != Result::Ok || received != marker) {
@@ -115,13 +119,17 @@ int64_t diagnostic_step(uint64_t operation) {
     if (operation == 4) {
         // Test cleanup may release a retired lease, or one's own live one.
         // Unrelated current processes cannot force a live owner's release.
-        if (!active.id) return 1;
-        if (inspect_lifetime(&consumer, active, info) != Result::Ok ||
+        if (!active.id) return consumer_records_idle(&consumer) ? 1 : proc::kErrIo;
+        if (consumer_records_idle(&consumer) || inspect_lifetime(&consumer, active, info) != Result::Ok ||
             (info.address_space_alive && inspect_current(&consumer, active, info) != Result::Ok))
             return proc::kErrAccess;
-        return release(&consumer, active) == Result::Ok ? 1 : proc::kErrIo;
+        const auto released = release(&consumer, active);
+        const bool idle = consumer_records_idle(&consumer);
+        return released == Result::Ok && idle ? 1 : proc::kErrIo;
     }
-    if (!active.id) return proc::kErrIo;
+    // Includes the real origin-retired step: a dead address space does not
+    // retire this kernel owner's registered backing.
+    if (!active.id || consumer_records_idle(&consumer)) return proc::kErrIo;
     uint8_t value = 0x11;
     if (operation == 2) {
         // A real forked child has its own page tables. Even if its VA and
@@ -155,7 +163,9 @@ int64_t diagnostic_step(uint64_t operation) {
     }
     Lease stale = active;
     // Return exactly one real deferred frame; detects any partial-pin leak.
-    if (!release_test(active, 1) || inspect_lifetime(&consumer, stale, info) != Result::Stale ||
+    const bool released = release_test(active, 1);
+    const bool idle = consumer_records_idle(&consumer);
+    if (!released || !idle || inspect_lifetime(&consumer, stale, info) != Result::Stale ||
         release(&consumer, stale) != Result::Stale) return proc::kErrIo;
     term::write(operation == 1 ? "[nvidia] native user pin survived unmap and returned last backing page\n"
                                : "[nvidia] native user pin retired with independent backing release\n");

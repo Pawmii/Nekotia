@@ -65,7 +65,9 @@ bool valid_count_flags(uint64_t pages, uint32_t flags) {
     return pages && pages <= NEKO_NV_USER_PIN_MAX_PAGES && flags <= 1;
 }
 bool records_idle_locked() {
-    for (const auto& slot : slots) if (slot.state != State::Free) return false;
+    for (const auto& slot : slots)
+        if (slot.state != State::Free || slot.cookie || slot.lease.id || slot.pages || slot.flags)
+            return false;
     return true;
 }
 Slot *find_locked(uint64_t cookie) {
@@ -158,13 +160,21 @@ extern "C" int neko_nv_user_pages_inspect(void *token, uint32_t pages, uint32_t 
         held = record->lease;
     }
     user_pin::Info info{};
-    return user_pin::inspect_current(&consumer_identity, held, info) == user_pin::Result::Ok &&
+    return !user_pin::consumer_records_idle(&consumer_identity) &&
+           user_pin::inspect_current(&consumer_identity, held, info) == user_pin::Result::Ok &&
            info.pages == pages && info.address_space_alive &&
            info.access == (flags ? user_pin::Access::ReadWrite : user_pin::Access::Read);
 }
 extern "C" int neko_nv_user_pages_idle() {
-    sync::ScopedLock guard(registry_lock);
-    return !fixture_active && records_idle_locked();
+    bool idle;
+    {
+        sync::ScopedLock guard(registry_lock);
+        idle = !fixture_active && records_idle_locked();
+    }
+    // The current serialized initializer/dispatcher excludes concurrent
+    // operations; neither snapshot is a general asynchronous drain proof.
+    const bool native_idle = user_pin::consumer_records_idle(&consumer_identity);
+    return idle && native_idle;
 }
 extern "C" int64_t neko_nv_user_pages_check(uint64_t arg) {
     if (!sysinfo::integration_test_requested() || !sleepable_context() || !proc::fd_current())
@@ -172,6 +182,7 @@ extern "C" int64_t neko_nv_user_pages_check(uint64_t arg) {
     const auto mode = static_cast<uint32_t>(arg & (pmm::kPageSize - 1));
     const uint64_t address = arg & ~(pmm::kPageSize - 1);
     if (mode > 2 || !address || address >= proc::kUserEnd) return proc::kErrBadArgument;
+    if (!neko_nv_user_pages_idle()) return proc::kErrBusy;
     {
         sync::ScopedLock guard(registry_lock);
         if (fixture_active || !records_idle_locked()) return proc::kErrBusy;
@@ -184,8 +195,14 @@ extern "C" int64_t neko_nv_user_pages_check(uint64_t arg) {
     bool idle;
     {
         sync::ScopedLock guard(registry_lock);
-        idle = records_idle_locked();
+        idle = fixture_active && records_idle_locked();
+    }
+    const bool native_idle = user_pin::consumer_records_idle(&consumer_identity);
+    if (!idle || !native_idle) panic("nvidia: user pin fixture retained an actual owner");
+    {
+        sync::ScopedLock guard(registry_lock);
+        if (!fixture_active || !records_idle_locked()) panic("nvidia: user pin fixture owner changed");
         fixture_active = false;
     }
-    return ok && idle ? 1 : proc::kErrIo;
+    return ok ? 1 : proc::kErrIo;
 }

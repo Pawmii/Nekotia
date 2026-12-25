@@ -9,6 +9,7 @@
 #include "dma_domain.h"
 #include "adapter_state.h"
 #include "bridge.h"
+#include "platform_os.h"
 #include "published/turing/tu102/hwproject.h"
 
 NvU64 os_page_size = NEKO_NV_PAGE_SIZE;
@@ -323,6 +324,24 @@ typedef struct Allocation {
 } Allocation;
 
 static Allocation *allocations;
+
+static int allocation_records_idle(void)
+{
+    neko_nv_page_registry_lock();
+    // Every record counts, including quarantined zero-reference records.
+    int idle = allocations == NULL;
+    neko_nv_page_registry_unlock();
+    return idle;
+}
+
+int neko_nv_pages_idle(void)
+{
+    int allocation_idle = allocation_records_idle();
+    int backing_idle = neko_nv_backing_idle();
+    // Actual current private owner/dispatcher serializes operations. No
+    // registry lock is held during the backing/native VMM snapshot.
+    return allocation_idle && backing_idle;
+}
 
 // The pinned Linux OS query sums its cached, UNUSED NVIDIA system-memory
 // page pools. Our native allocator instead sends every retired backing block
@@ -1025,7 +1044,7 @@ static int check_pages(NvBool contiguous)
     // Hold an explicit RM reference in addition to the allocation owner.
     nv_inc_alloc_refcount(held);
     NvU8 *p = NULL;
-    if (!check_frame_list(held, pte)) goto done;
+    if (allocation_records_idle() || neko_nv_backing_idle() || !check_frame_list(held, pte)) goto done;
     p = nv_alloc_kernel_mapping(NULL, owner, 0, os_page_size - 1, 2, &cpu);
     if (!p || p[0] || p[1]) goto done;
     p[0] = 0x5a;
@@ -1234,10 +1253,14 @@ done:
 
 int neko_nv_pages_check(void)
 {
-    if (!check_constraints() || !check_pages(NV_TRUE) || !check_pages(NV_FALSE) ||
-        !neko_nv_scatter_lease_check() || !neko_nv_backing_check() ||
-        !check_kernel_identity(NV_TRUE) || !check_kernel_identity(NV_FALSE))
-        return 0;
+    if (!neko_nv_pages_idle()) return 0;
+    int ok = check_constraints() && check_pages(NV_TRUE) && check_pages(NV_FALSE) &&
+        neko_nv_scatter_lease_check() && neko_nv_backing_check() &&
+        check_kernel_identity(NV_TRUE) && check_kernel_identity(NV_FALSE);
+    // Observe actual retirement on failure as well as on success. No
+    // diagnostic may let a retained owner escape its synchronous scope.
+    if (!neko_nv_pages_idle()) neko_nv_bugcheck(NV_ERR_INVALID_STATE);
+    if (!ok) return 0;
     neko_nv_log("[nvidia] native nonrecycled CPU allocation and kernel mapping identities verified; no DMA grant\n");
     neko_nv_log("[nvidia] native typed compound/scatter CPU backing owner and exact map-frame metadata verified; no DMA grant\n");
     return 1;
@@ -1256,7 +1279,8 @@ static int check_phys_refs_case(NvBool contiguous)
     if (nv_alloc_pages(NULL, 3, os_page_size, contiguous, NV_MEMORY_CACHED,
                        NV_TRUE, NV_FALSE, -1, pte, &owner) != NV_OK) return 0;
     void *held = owner;
-    if (nv_get_phys_pages(held, frame, &n) != NV_OK || n != 3) goto done;
+    if (allocation_records_idle() || neko_nv_backing_idle() ||
+        nv_get_phys_pages(held, frame, &n) != NV_OK || n != 3) goto done;
     for (NvU32 i = 0; i < n; ++i) {
         if (!frame[i]) goto done;
         phys[i] = frame[i]->physical;
@@ -1309,8 +1333,8 @@ static int check_phys_refs_case(NvBool contiguous)
     mapping = NULL;
     // Only the explicit physical page reference remains. The actual backing
     // still exists, and a fresh legitimate mapping sees our original byte.
-    if (os_get_page_refcount(phys[0]) != 1 ||
-        os_count_tail_pages(phys[0]) != compound)
+    if (allocation_records_idle() || neko_nv_backing_idle() ||
+        os_get_page_refcount(phys[0]) != 1 || os_count_tail_pages(phys[0]) != compound)
         goto done;
     cpu = nv_alloc_kernel_mapping(NULL, held, 0, 0, 1, &mapping);
     if (!cpu || *cpu != 0xa5 || os_get_page_refcount(phys[0]) != 2) goto done;
@@ -1329,15 +1353,18 @@ done:
 
 int neko_nv_phys_refs_check(void)
 {
-    return !neko_nv_compound_pages(0, 0) &&
-           neko_nv_compound_pages(3, 0) == 1 && neko_nv_compound_pages(3, 1) == 4 &&
-           check_phys_refs_case(NV_TRUE) && check_phys_refs_case(NV_FALSE);
+    if (!neko_nv_pages_idle()) return 0;
+    int ok = !neko_nv_compound_pages(0, 0) &&
+        neko_nv_compound_pages(3, 0) == 1 && neko_nv_compound_pages(3, 1) == 4 &&
+        check_phys_refs_case(NV_TRUE) && check_phys_refs_case(NV_FALSE);
+    if (!neko_nv_pages_idle()) neko_nv_bugcheck(NV_ERR_INVALID_STATE);
+    return ok;
 }
 
 // Native signed low-RAM fixture only (under the C++ integration gate). The
 // actual control state is NOT an adapter: it must be rejected before any
 // device PTE is published. No manufactured nv_state_t or hardware grant.
-int neko_nv_dma32_check(void)
+static int dma32_check_cpu(void)
 {
     int result = neko_nv_dma32_host_check();
     if (result != 1 && result != 2) return 0;
@@ -1354,6 +1381,15 @@ int neko_nv_dma32_check(void)
         return 0;
     }
     if (refused != NV_ERR_INVALID_DEVICE || owner || pte[0] != 11 || pte[1] != 22 || pte[2] != 33) return 0;
+    return result;
+}
+
+int neko_nv_dma32_check(void)
+{
+    if (!neko_nv_pages_idle()) return 0;
+    int result = dma32_check_cpu();
+    if (!neko_nv_pages_idle()) neko_nv_bugcheck(NV_ERR_INVALID_STATE);
+    if (result != 1 && result != 2) return 0;
     if (result == 1)
         neko_nv_log("[nvidia] native below-4GiB CPU RAM whole-compound and scatter verified; usable high RAM absent; no DMA grant\n");
     else
