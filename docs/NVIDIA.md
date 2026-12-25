@@ -1638,6 +1638,23 @@ SYS/RM producer path. Нет нового IRQ/DMA/GSP/VRAM/3D readiness.
 Этот local batch не включает новый debugger run и не заменяет
 отдельный hosted CI37 failure выше.
 
+**Отдельный локальный DAP regression и диагностика.**
+В `1cc32f4` изменён только тест: при реальном отказе он сохраняет
+два bounded хвоста actual MI/control и output events (по 96 записей,
+до 2048 символов), фазу, настоящий configurationDone response и
+фактическое состояние адаптера; используется уже существующий
+shutdown собственных children с ограниченным failure cleanup.
+Никаких новых GDB commands, breakpoint, 120s timeout,
+условий 27 проверок или пропуска CI. Отдельный обычный loopback
+`make test-debug` в 19:46:51 local, лог `build/batch134-dap.log`,
+действительно завершился status **0**, **27 passed, 0 failed**:
+BootVolume и Shell остановки, step, pause, disconnect QEMU и
+прежние проверки прошли. Failure dump в успешном прогоне не
+появлялся: это проверка прежнего success path, а не измерение
+нового failure path. Повторный hosted CI37 timeout выше не
+воспроизведён локально, причина не установлена; следующий
+фактический hosted результат ещё ждём.
+
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
 `build/nvidia-owned-mmio/`; код fixture присутствует только с
