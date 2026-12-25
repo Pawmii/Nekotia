@@ -1601,6 +1601,63 @@ def main():
             "limitation": "actual private scheduler receipt imports for existing CPU contention, clock, deferred and timer diagnostics; no worker pointer or user API, arbitrary producer admission, device ownership or full RM readiness; the raw deferred domain is not executed and symbol presence alone is not runtime proof",
         }
         report["native_foundations"].append(worker_receipt_report)
+    # These two native queries report only registered records for the actual
+    # trusted module cookie. They don't supply admission or a drain lease.
+    scatter_records_idle = "_ZN4neko3vmm10nvidia_ram21consumer_records_idleEPKv"
+    user_records_idle = "_ZN4neko8user_pin21consumer_records_idleEPKv"
+    cpu_record_imports = {scatter_records_idle, user_records_idle}
+    backing_idle = "neko_nv_backing_idle"
+    pages_idle = "neko_nv_pages_idle"
+    user_pages_idle = "neko_nv_user_pages_idle"
+    cpu_record_wrappers = {backing_idle, pages_idle, user_pages_idle}
+    cpu_record_report = None
+    if dispatch_units or any(p.name in {"nvidia.pages.o", "nvidia.user_pages.o"} for p in providers):
+        # Verify the actual pre-GC typed providers and both existing native
+        # parent guards, in addition to the final signed linkage. The C
+        # allocation wrapper lives in the same existing port aggregate.
+        record_units = (
+            (providers, "nvidia.pages.o", {scatter_records_idle}, {backing_idle}, set()),
+            (providers, "nvidia.user_pages.o", {user_records_idle}, {user_pages_idle}, set()),
+            (providers, "nvidia.o", set(), set(), {pages_idle, user_pages_idle}),
+            (providers, "nvidia.port.o", set(), {pages_idle}, {backing_idle, user_pages_idle}),
+            (a.raw_provider, "pages.o", set(), {pages_idle}, {backing_idle}),
+            (a.raw_provider, "port.o", set(), set(), {pages_idle, user_pages_idle}),
+        )
+        actual_record_units = {}
+        for paths, name, expected_native, expected_defined, expected_private in record_units:
+            units = [p for p in paths if p.name == name]
+            if len(units) != 1:
+                raise RuntimeError("actual CPU record-idle owner object missing or duplicated: " + name)
+            undefined = nm(units[0], undefined=True)
+            defined = nm(units[0])
+            if (set(undefined) & cpu_record_imports != expected_native or
+                    set(undefined) & cpu_record_wrappers != expected_private or
+                    set(defined) & cpu_record_wrappers != expected_defined or
+                    not all(undefined.get(n) == "U" for n in expected_native | expected_private) or
+                    not all(defined.get(n) == "T" for n in expected_defined) or
+                    cpu_record_imports & set(defined)):
+                raise RuntimeError("actual registered CPU owner snapshot binding incomplete: " + name)
+            actual_record_units[name] = {
+                "native_kernel_imports": sorted(expected_native),
+                "private_wrapper_definitions": sorted(expected_defined),
+                "private_wrapper_imports": sorted(expected_private),
+            }
+        signed_undefined = nm(a.prelink, undefined=True)
+        if (not all(signed_undefined.get(n) == "U" and final.get(n) == "A" and n in kernel
+                    for n in cpu_record_imports) or cpu_record_imports & set(prelink) or
+                not all(prelink.get(n) == "T" and final.get(n) == "T" for n in cpu_record_wrappers) or
+                cpu_record_wrappers & set(signed_undefined)):
+            raise RuntimeError("signed registered CPU memory snapshots or private owner guards missing or unresolved")
+        cpu_record_report = {
+            "facility": "kernel-registered-cpu-memory-consumer-idle-snapshots",
+            "exact_native_kernel_imports": sorted(cpu_record_imports),
+            "actual_owner_object_bindings": actual_record_units,
+            "retained_module_private_wrappers": sorted(cpu_record_wrappers),
+            "kernel_export_table_resolved": True,
+            "raw_closure_kernel_resolved_scopes": [],
+            "limitation": "read-only actual registered consumer records (including quarantined scatter and retained origin-retired user pins), used by existing serialized diagnostics and failed-load private parent guards; an empty list cannot establish asynchronous producer retirement or admit published unload; no new mapping, address output, user interface, device or full RM authorization; symbol presence alone is not runtime proof",
+        }
+        report["native_foundations"].append(cpu_record_report)
     named_file_units = [p for p in providers if p.name == "nvidia.file_state.o"]
     empty_file_units = [p for p in a.raw_provider if p.name == "rm_file_private.o"]
     if named_file_units or empty_file_units:
@@ -2094,6 +2151,15 @@ def main():
                         worker_obsolete & {x["symbol"] for x in closure["unresolved"]}):
                     raise RuntimeError("actual new kernel worker receipts not resolved or old numeric join retained in " + scope)
                 worker_receipt_report["raw_closure_kernel_resolved_scopes"].append(scope)
+    if cpu_record_report is not None:
+        for scope in ("raw_combined_link", "raw_runtime_extended_link", "raw_device_path_link"):
+            closure = report.get(scope)
+            if closure is not None:
+                if (closure["status"] != "relocatable-only-not-a-driver" or
+                        not cpu_record_imports <= set(closure["resolved_by_kernel_exports"]) or
+                        cpu_record_wrappers & {x["symbol"] for x in closure["unresolved"]}):
+                    raise RuntimeError("actual registered CPU owner snapshot imports missing or unresolved in " + scope)
+                cpu_record_report["raw_closure_kernel_resolved_scopes"].append(scope)
 
     (a.out / "native.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     (a.out / "startup-native.imports").write_text("".join(n+"\n" for n in sorted(imports)))

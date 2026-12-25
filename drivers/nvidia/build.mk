@@ -46,6 +46,9 @@ KERNEL_LDFLAGS += -u _ZN4neko8user_pin24diagnostic_begin_currentEm -u _ZN4neko8u
 KERNEL_LDFLAGS += -u _ZN4neko8user_pin15acquire_currentEPKvmjNS0_6AccessERNS0_5LeaseE -u _ZN4neko8user_pin15inspect_currentEPKvNS0_5LeaseERNS0_4InfoE -u _ZN4neko8user_pin7releaseEPKvRNS0_5LeaseEPNS0_11ReleaseInfoE
 # Actual typed private host-RAM arena lease; no generic VMM mutation or DMA grants.
 KERNEL_LDFLAGS += -u _ZN4neko3vmm10nvidia_ram19diagnostic_rollbackEv -u _ZN4neko3vmm10nvidia_ram7acquireEPKvjRNS1_5LeaseE -u _ZN4neko3vmm10nvidia_ram7releaseEPKvRNS1_5LeaseE -u _ZN4neko3vmm10nvidia_ram8physicalEPKvNS1_5LeaseEjRm
+# Exact read-only registered CPU-memory owner snapshots; the existing
+# serialized caller is responsible for quiescence, not these queries.
+KERNEL_LDFLAGS += -u _ZN4neko3vmm10nvidia_ram21consumer_records_idleEPKv -u _ZN4neko8user_pin21consumer_records_idleEPKv
 # Actual constrained private CPU RAM, never a GPU DMA mapping or address grant.
 KERNEL_LDFLAGS += -u _ZN4neko3pmm13low_ram_statsERNS0_11LowRamStatsE -u _ZN4neko3pmm18diagnostic_low_ramEv -u _ZN4neko3pmm20alloc_order_below_4gEj -u _ZN4neko3vmm10nvidia_ram16acquire_below_4gEPKvjRNS1_5LeaseE
 ifneq ($(NVIDIA_FW_DIR),)
@@ -159,7 +162,7 @@ $(MOD)/nvidia.os.o: drivers/nvidia/os.cpp drivers/nvidia/port.h drivers/nvidia/r
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
-$(MOD)/nvidia.pages.o: drivers/nvidia/pages.cpp drivers/nvidia/pages.h
+$(MOD)/nvidia.pages.o: drivers/nvidia/pages.cpp drivers/nvidia/pages.h runtime/include/neko/memory.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
@@ -243,7 +246,7 @@ $(MOD)/nvidia.rm_timer_os.o: drivers/nvidia/rm_timer_os.cpp drivers/nvidia/rm_ti
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
-$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/gpu_lock_boot.h drivers/nvidia/rm_locks_boot.h drivers/nvidia/rmapi_lock_boot.h drivers/nvidia/rmapi_cache_os.h drivers/nvidia/server_boot.h drivers/nvidia/oplog_boot.h drivers/nvidia/sys_export_cache_boot.h drivers/nvidia/sys_child_boot.h drivers/nvidia/gpumgr_child_boot.h drivers/nvidia/fabric_child_boot.h drivers/nvidia/tdisp_platform.h drivers/nvidia/rm_timer_os.h drivers/nvidia/rm_file_private.h drivers/nvidia/pci_route_os.h drivers/nvidia/desktop_services_os.h drivers/nvidia/mcfg_os.h drivers/nvidia/user_pages_os.h runtime/include/neko/user_pin.hpp runtime/include/neko/per_open_ram_fixture.hpp runtime/include/neko/capability.hpp drivers/nvidia/temp_file_os.h drivers/nvidia/device_facts_os.h drivers/nvidia/cache_os.h drivers/nvidia/trace_os.h drivers/nvidia/optional_platform_os.h drivers/nvidia/acpi_namespace_os.h drivers/nvidia/memory_stats_os.h drivers/nvidia/rng_os.h drivers/nvidia/sys_platform.h drivers/nvidia/caps_os.h drivers/nvidia/cc_platform.h drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/native_init_patch.h drivers/nvidia/rm_start_hal.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h drivers/nvidia/adapter_state.h drivers/nvidia/adapter_lifetime.h drivers/nvidia/dma_domain.h drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h drivers/nvidia/spdm_os.h drivers/nvidia/spdm_x509_os.h drivers/nvidia/dma_topology.h drivers/nvidia/process_os.h drivers/nvidia/screen_os.h drivers/nvidia/platform_os.h
+$(MOD)/nvidia.o: drivers/nvidia/module.cpp drivers/nvidia/pages.h drivers/nvidia/gpu_lock_boot.h drivers/nvidia/rm_locks_boot.h drivers/nvidia/rmapi_lock_boot.h drivers/nvidia/rmapi_cache_os.h drivers/nvidia/server_boot.h drivers/nvidia/oplog_boot.h drivers/nvidia/sys_export_cache_boot.h drivers/nvidia/sys_child_boot.h drivers/nvidia/gpumgr_child_boot.h drivers/nvidia/fabric_child_boot.h drivers/nvidia/tdisp_platform.h drivers/nvidia/rm_timer_os.h drivers/nvidia/rm_file_private.h drivers/nvidia/pci_route_os.h drivers/nvidia/desktop_services_os.h drivers/nvidia/mcfg_os.h drivers/nvidia/user_pages_os.h runtime/include/neko/user_pin.hpp runtime/include/neko/per_open_ram_fixture.hpp runtime/include/neko/capability.hpp drivers/nvidia/temp_file_os.h drivers/nvidia/device_facts_os.h drivers/nvidia/cache_os.h drivers/nvidia/trace_os.h drivers/nvidia/optional_platform_os.h drivers/nvidia/acpi_namespace_os.h drivers/nvidia/memory_stats_os.h drivers/nvidia/rng_os.h drivers/nvidia/sys_platform.h drivers/nvidia/caps_os.h drivers/nvidia/cc_platform.h drivers/nvidia/bridge.h drivers/nvidia/rm_start.h drivers/nvidia/native_init_patch.h drivers/nvidia/rm_start_hal.h drivers/nvidia/pci.h drivers/nvidia/irq.h drivers/nvidia/gsp_stage.h drivers/nvidia/mmio.h drivers/nvidia/bindata.h drivers/nvidia/log.h drivers/nvidia/registry_boot.h drivers/nvidia/adapter_state.h drivers/nvidia/adapter_lifetime.h drivers/nvidia/dma_domain.h drivers/nvidia/nvlink_os_bridge.h drivers/nvidia/file_state.h drivers/nvidia/spdm_os.h drivers/nvidia/spdm_x509_os.h drivers/nvidia/dma_topology.h drivers/nvidia/process_os.h drivers/nvidia/screen_os.h drivers/nvidia/platform_os.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
