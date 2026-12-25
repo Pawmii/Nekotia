@@ -14,7 +14,7 @@ namespace {
 struct PidRef {
     uint32_t pid;
     uint32_t refs;
-    uint64_t born_ms;
+    uint64_t subject;
     PidRef* next;
 };
 
@@ -61,14 +61,43 @@ extern "C" uint32_t neko_nv_current_process_flags() {
     return flags;
 }
 
+extern "C" int neko_nv_current_principal(NekoNvPrincipalReceipt* out) {
+    if (!out) return 0;
+    *out = {};
+    // A genuine current Thread pins its Process. An ISR's interrupted
+    // context or a kernel worker is not a user caller.
+    auto* p = proc::fd_current();
+    auto* t = sched::current();
+    if (!p || !t || t->process != p) return 0;
+    NekoNvPrincipalReceipt observed{};
+    {
+        sync::ScopedLock g(p->lock);
+        observed = {p->fd_subject, p->fd_image, p->pid, 0};
+    }
+    if (!observed.subject || !observed.image || !observed.pid) return 0;
+    {
+        // Separate from the Process slot lock. The current thread cannot
+        // concurrently commit exec (which requires a single live thread),
+        // while g_lock guards the actual state/termination observation.
+        sync::ScopedLock g(proc::detail::g_lock);
+        if (sched::current() != t || t->process != p || p->state != proc::State::Running ||
+            p->exiting || __atomic_load_n(&t->kill_pending, __ATOMIC_ACQUIRE)) return 0;
+        *out = observed;
+    }
+    // A receipt remains historical even when the caller subsequently
+    // exits or execs. It never pins a Process or establishes permission.
+    return 1;
+}
+
 extern "C" void* neko_nv_pidref_acquire() {
     auto* current = proc::current();
-    if (!current || !current->pid) return nullptr;
-    // PID and birth time are immutable for the calling live Process; all
-    // processes use the same boot-wide PID domain. Combining birth time
-    // with the PID keeps a retained identity distinct even after PID wrap.
+    if (!current || !current->pid || !current->fd_subject) return nullptr;
+    // Real boot-wide, nonrecycled Process identity assigned before spawn
+    // or fork publication. Unlike a timestamp/PID pair it cannot alias a
+    // later Process. Exec preserves subject and PID, just as a retained
+    // Linux TGID identity; the image epoch is deliberately not the key.
     const uint32_t pid = current->pid;
-    const uint64_t born = current->started_ms;
+    const uint64_t subject = current->fd_subject;
     // New token allocation may sleep/allocate pages. An already-retained
     // token needs only the native lock and reference increment.
     auto* fresh = neko_nv_can_sleep() ? static_cast<PidRef*>(heap::alloc(sizeof(PidRef))) : nullptr;
@@ -77,18 +106,18 @@ extern "C" void* neko_nv_pidref_acquire() {
     {
         sync::ScopedLock g(pid_lock);
         for (PidRef* p = head; p; p = p->next) {
-            if (p->pid != pid || p->born_ms != born) continue;
-            if (p->refs != 0xffffffffu) {
+            if (p->subject != subject) continue;
+            if (p->pid == pid && p->refs && p->refs != 0xffffffffu) {
                 ++p->refs;
                 result = p;
             }
-            // Refcount saturation must fail closed, never insert a second
-            // token for the same retained identity.
+            // A contradictory numeric identity or refcount saturation
+            // must fail closed, never insert a second token for this subject.
             found = true;
             break;
         }
         if (!found && fresh) {
-            *fresh = {pid, 1, born, head};
+            *fresh = {pid, 1, subject, head};
             head = result = fresh;
             fresh = nullptr;
         }

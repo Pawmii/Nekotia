@@ -19,6 +19,7 @@ struct ControlState {
     uint32_t accepted;
     sync::SpinLock pid_lock;
     void* retained_pid;
+    NekoNvPrincipalReceipt opener; // immutable historical principal, separate from d031 capture
 };
 uint64_t live_states;
 uint8_t control_owner; // private cookie, not a user authority
@@ -26,6 +27,26 @@ uint32_t control_generation;
 bool unpublished_fixture_passed;
 uint8_t control_fixture_cookie;
 bool control_fixture_running;
+
+bool absent_principal(const NekoNvPrincipalReceipt& p) {
+    return !p.subject && !p.image && !p.pid && !p.reserved;
+}
+
+bool valid_principal(const NekoNvPrincipalReceipt& p) {
+    return p.subject && p.image && p.pid && !p.reserved;
+}
+
+int64_t principal_relation(const NekoNvPrincipalReceipt& opener) {
+    if (absent_principal(opener)) return 0;
+    if (!valid_principal(opener)) return proc::kErrIo;
+    NekoNvPrincipalReceipt actor{};
+    if (!neko_nv_current_principal(&actor))
+        return absent_principal(actor) ? 0 : proc::kErrIo;
+    if (!valid_principal(actor)) return proc::kErrIo;
+    if (actor.subject != opener.subject) return 3;
+    if (actor.pid != opener.pid || actor.image < opener.image) return proc::kErrIo;
+    return actor.image == opener.image ? 1 : 2;
+}
 
 bool owner_empty(const ControlState* s) {
     return s && neko_nv_empty_file_check(s->empty, NEKO_NV_EMPTY_CONTROL) &&
@@ -57,6 +78,10 @@ int64_t open_control(void* node, uint32_t, void*& state) {
         heap::free(s);
         return proc::kErrIo;
     }
+    // Only the actual named open may observe an opener. Kernel opens,
+    // prepublication objects and unavailable live callers have an absent
+    // receipt. No new access decision is based on this historical identity.
+    if (!node) (void)neko_nv_current_principal(&s->opener);
     __atomic_add_fetch(&live_states, 1ull, __ATOMIC_RELAXED);
     state = s; // transfer only the complete actual object to VFS
     return 0;
@@ -132,6 +157,8 @@ bool check_lifetime() {
     if (control_generation || control_fixture_running || proc::current() ||
         !sysinfo::integration_test_requested() || !neko_nv_empty_file_idle() || !named_counts_match(0))
         return false;
+    NekoNvPrincipalReceipt kernel_receipt{1, 1, 1, 1}; // verify actual unavailable output is cleared
+    if (neko_nv_current_principal(&kernel_receipt) || !absent_principal(kernel_receipt)) return false;
     control_fixture_running = true;
     vfs::File *a = nullptr, *b = nullptr, *alias = nullptr, *fresh = nullptr, *watched = nullptr;
     vfs::FileWatch watch;
@@ -145,6 +172,7 @@ bool check_lifetime() {
         const uint64_t ga = neko_nv_empty_file_generation(sa->empty);
         const uint64_t gb = neko_nv_empty_file_generation(sb->empty);
         if (sa == sb || sa->empty == sb->empty || !ga || gb <= ga ||
+            !absent_principal(sa->opener) || !absent_principal(sb->opener) ||
             neko_nv_empty_file_check(sa->empty, NEKO_NV_EMPTY_ANONYMOUS) ||
             neko_nv_empty_file_poll(sa->empty, NEKO_NV_EMPTY_ANONYMOUS) != -1 ||
             !neko_nv_empty_file_lock_check(sa->empty, sb->empty, NEKO_NV_EMPTY_CONTROL)) return false;
@@ -162,6 +190,7 @@ bool check_lifetime() {
         if (watched || vfs::watch_attached(watch) || !named_counts_match(1)) return false;
         if (vfs::open_per_open_object(&ops, &control_fixture_cookie, vfs::kRead, fresh) != 0 ||
             !named_counts_match(2) || !checked_empty(fresh) || vfs::watch_matches(watch, fresh) ||
+            !absent_principal(control_state(fresh)->opener) ||
             neko_nv_empty_file_generation(control_state(fresh)->empty) <= gb) return false;
         release(fresh);
         if (!named_counts_match(1) || !checked_empty(b)) return false;
@@ -240,6 +269,24 @@ extern "C" int64_t neko_nv_ctl_checks(int64_t fd) {
     uint32_t count = __atomic_load_n(&s->accepted, __ATOMIC_RELAXED);
     vfs::close(file);
     return count;
+}
+
+extern "C" int64_t neko_nv_ctl_principal_check(int64_t fd) {
+    if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
+    vfs::File* file;
+    void* context;
+    int64_t result = vfs::acquire_current_per_open(fd, &ops, vfs::kRead, file, context);
+    if (result < 0) return result;
+    // Exact observed current-slot File; subsequent numeric reuse cannot
+    // redirect this operation. Never return the opener or actor identity.
+    if (vfs::check_owned_per_open(file, path, &ops, &control_owner, control_generation) != 0)
+        result = proc::kErrBadFd;
+    else {
+        auto* s = static_cast<ControlState*>(context);
+        result = owner_empty(s) ? principal_relation(s->opener) : proc::kErrIo;
+    }
+    vfs::close(file);
+    return result;
 }
 
 extern "C" int64_t neko_nv_ctl_pid_ref(int64_t fd, uint32_t command) {

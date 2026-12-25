@@ -24,6 +24,17 @@ void *neko_nv_pid_token_get(void);
 int neko_nv_pid_token_value(void *token, uint32_t *pid);
 void neko_nv_pid_token_put(void *token);
 
+// Kernel-private historical observation of an actual caller. Subject is
+// nonrecycled for the Process lifetime; image changes on committed exec.
+// No Process pointer, credential, authorization or live-operation lease.
+struct NekoNvPrincipalReceipt {
+    uint64_t subject, image;
+    uint32_t pid, reserved;
+};
+// 1 = observed current live user caller, 0 = all-zero/unavailable. Caller
+// supplies kernel storage only. Never expose this receipt to userspace.
+int neko_nv_current_principal(struct NekoNvPrincipalReceipt *out);
+
 // Native backends; not user APIs.
 uint32_t neko_nv_current_process_flags(void);
 void *neko_nv_pidref_acquire(void);
