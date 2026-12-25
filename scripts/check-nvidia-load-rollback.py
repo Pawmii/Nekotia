@@ -19,6 +19,10 @@ ACTIVE = "[nvidia] actual active load epoch denied named control open; zero nati
 COMMITTED = ("[drivers] actual retired-precommit NVIDIA control open denied, committed same Device and File "
              "verified; no RM admission")
 NEGATIVE = "[drivers] actual NVIDIA control namespace conflict returned -10; load receipt retired and image unmapped"
+NEGATIVE_IMAGE = "[drivers] negative module image strict retirement and fresh native lease verified"
+WARM_IMAGE = "[drivers] native module image strict retirement and fresh lease verified"
+MSI_SELFTEST = "[irq] MSI self-IPI, owner checks and late IRQ quarantine passed"
+DRIVER_SELFTEST = "signed drivers: tampering, wrong index, guard pages, unload, reload and ioctl"
 RETRY = ("[drivers] actual NVIDIA control namespace collision, failed load image unmapped "
          "and fresh authenticated re-entry verified; no full RM admission")
 LOADED = "[drivers] /lib/drivers/nvidia.drv verified and loaded"
@@ -47,6 +51,12 @@ def check(log: bytes, firmware: int):
     receipt1, receipt2 = positions(RECEIPT, 2)
     active, = positions(ACTIVE, 1)
     committed, = positions(COMMITTED, 1)
+    negative_image, = positions(NEGATIVE_IMAGE, 1)
+    warm_image, = positions(WARM_IMAGE, 1)
+    for prefix, receipt in (("[drivers] negative module image strict retirement", NEGATIVE_IMAGE),
+                            ("[drivers] native module image strict retirement", WARM_IMAGE)):
+        need([line for line in lines if line.startswith(prefix)] == [receipt],
+             f"unexpected duplicate or malformed native image receipt: {prefix}")
     uart, = positions(UART, 1)
     context, = positions(CONTEXT, 1)
     incomplete = [i for i, line in enumerate(lines) if line == INCOMPLETE]
@@ -61,6 +71,12 @@ def check(log: bytes, firmware: int):
     ram, = positions(RAM, 1)
     boot, = positions(f"nvtest: firmware boot type {firmware}", 1)
     heading, = positions("selftest:", 1)
+    msi_selftest, = positions(MSI_SELFTEST, 1)
+    driver_checks = [(i, re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line))
+                     for i, line in enumerate(lines) if DRIVER_SELFTEST in line]
+    need(len(driver_checks) == 1 and driver_checks[0][1] == "  ok    " + DRIVER_SELFTEST,
+         "complete actual ordinary signed-driver selftest required")
+    driver_selftest = driver_checks[0][0]
     summaries = []
     for i, line in enumerate(lines):
         if line.startswith("selftest:") and line != "selftest:":
@@ -70,8 +86,9 @@ def check(log: bytes, firmware: int):
     need(len(summaries) == 1 and summaries[0][1] == "selftest: ok — 243 passed, 0 failed",
          "complete actual 243/0 ordinary integration selftest required")
     summary = summaries[0][0]
-    sequence = [uart, drain, context, first, receipt1, fail, second, active, receipt2, committed, retry,
-                loaded, heading, emfile, boot, opener, ram, summary]
+    sequence = [uart, drain, context, first, receipt1, fail, second, active, receipt2, committed,
+                negative_image, retry, loaded, heading, msi_selftest, warm_image, driver_selftest,
+                emfile, boot, opener, ram, summary]
     need(all(a < b for a, b in zip(sequence, sequence[1:])),
          "actual rollback/re-entry/publication/guest marker order differs")
     need(not any(line.startswith("[panic-early]") or "NEKOTIA HAS STOPPED" in line
