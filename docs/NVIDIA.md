@@ -1249,8 +1249,39 @@ custom stack, без ошибок) и полная свежая **24/24** native
 Нативный аудит добавил ровно один уже разрешённый kernel-импорт
 `neko::proc::per_open_ram_fixture(uint64_t)`; missing ABI/будущие gate
 не изменились. Все прежние signed/root/firmware и ordinary gates
-сохранены, новый GitHub run для `e1a9e40` ещё не измерен.
+сохранены. Последующий GitHub CI run 30 для опубликованного среза
+`47a9da9` завершил все стадии успешно (оба QEMU firmware и debugger/DAP).
 Полный RM, GSP, device ownership/DMA и ускорение на RTX не доказаны.
+
+
+**Held software adapter lifetime.** В `8821992` actual preattach
+adapter storage имеет точные construction/hold/close/reclaim tickets;
+native probe, firmware snapshots, read-only pending DMA metadata и
+screen facts используют удерживаемую запись вместо незащищённого
+заимствованного указателя. Независимая private software роль того же
+registry проверяет действительное выделение/abort, два независимых
+nonreused hold, отказ чужой роли, неправильного generation и stale
+release, исчерпание tickets, terminal close при ещё живой ссылке
+(без преждевременного освобождения) и точный последний reclaim.
+Это prepublication fixture с обычным выделением RAM, без созданного
+GPU, PCI/MMIO/IRQ или DMA-domain grant. Неопределённый native owner не
+переиспользуется как обычный failed-load ресурс.
+
+Локально на `8821992` снова прошли hosted **127/0** c ASan/UBSan
+(то же предупреждение custom stack, без sanitizer errors) и все
+**24/24** свежих BIOS/UEFI: 14 NVIDIA по 243/0, 4 ordinary/MMIO по 239/0,
+6 OSS loader/IPC по 240/0. В каждом NVIDIA госте ровно один настоящий
+`actual private software adapter ticket lifetime and terminal retirement verified; no GPU or device grant`
+до named control prepublication и verified module publication.
+Прежние opener/RAM, root-only, UART/ordinary wait и исключительные
+pair/partial/absent firmware маркеры сохранены. Старые d023/d033
+проверки остаются действительными CPU/display facts и отказами, а не
+разрешениями операций над устройством. Raw missing rows и разрешённые
+имена всех трёх срезов точно совпадают с `e1a9e40`:
+201/203/260 минус 145 = 56/58/115, 24 source replacements.
+Новый hosted GitHub run этого среза ещё не измерен. Нет подтверждения
+реального удержания работающего GPU, device IRQ, DMA-domain,
+GSP или 3D; новая аппаратная загрузка пока не требуется.
 
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
@@ -1493,7 +1524,8 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `e1a9e40`). В `build/nvidia/audit/native/native.json` сравнивайте именно
+  `8821992`, missing/resolved sets совпадают с `e1a9e40`). В
+  `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
