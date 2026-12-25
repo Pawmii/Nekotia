@@ -518,6 +518,14 @@ endif
 ifeq ($(strip $(OVMF)),)
 $(error loader rollback fixture requires both BIOS and UEFI)
 endif
+ifneq ($(words $(OVMF)),1)
+$(error loader rollback fixture requires one UEFI firmware pathname)
+endif
+# The ordinary recipe passes OVMF unquoted. Restrict this isolated
+# profile to one actual safe absolute filename, never extra argv.
+ifneq ($(shell p='$(subst ','"'"',$(OVMF))'; printf '%s' "$$p" | grep -Eq '^/[A-Za-z0-9_./+-]+$$' && test -f "$$p" && test -r "$$p" && test -s "$$p" && printf yes),yes)
+$(error loader rollback fixture requires readable nonempty UEFI firmware file)
+endif
 ifneq ($(filter 1,$(NV_PRIVATE_STACK) $(NV_PRIVATE_GL_STACK) $(NV_PRIVATE_COMPOSE_STACK) $(NV_DMAR_SMOKE) $(NV_HEADLESS_SMOKE) $(NV_LOADER_SMOKE) $(NV_COMPOSE_IPC_SMOKE) $(NV_EGL_LOADER_SMOKE) $(NV_MMIO_SMOKE) $(NV_DMA_PREFLIGHT) $(NV_MIXED_RAM_SMOKE) $(NV_PCI_ROUTE_SMOKE)),)
 $(error loader rollback fixture cannot combine with other special/private stacks)
 endif
@@ -536,7 +544,7 @@ endif
 $(BUILD)/kernel/runtime/src/arch/x86_64/drivers.cpp.o: private KERNEL_FLAGS += -DNEKO_NV_LOAD_ROLLBACK_FIXTURE=1
 # Keep all standard test devices and scratch disks, but force the dedicated
 # emulator invocation to be TCG and not inherit a user's QEMU configuration.
-test: private TEST_FLAGS += -accel tcg -no-user-config
+test: private TEST_FLAGS += -accel tcg -no-user-config -monitor none
 endif
 
 # Writable MMIO is enabled at compile time only for the tightly gated,
