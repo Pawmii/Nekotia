@@ -1401,8 +1401,56 @@ Raw добавил только разрешённый kernel импорт
 Missing rows, future gates, прежние resolved names, roots/retained
 providers/combined link status точно равны `07edd36`,
 24 source replacements. Нерешённый full startup exclusive owner
-gate остаётся. Новый hosted GitHub run `b220492` ещё не подтверждён.
+gate остаётся. Hosted GitHub CI run 34 (51810025993, опубликованный
+`0693572` после `b220492`) действительно завершился успешно.
 Нет full RM/IRQ/GSP/VRAM/3D readiness.
+
+**Private native authenticated module image storage.** В срезе
+`fb7aa6d` после настоящей проверки целостности loader сопоставляет
+фиксированные catalogue owner/slot и неповторяемую native lease с
+собственными PMM frames. Hidden cross-TU boundary внутри ядра, не
+новый signed-module import, произвольная VA/PFN операция или user
+authority. Проверяются точные image leaves/guard/ledger,
+переход module-image mapping к RX/R/RW и обязательная локальная и
+удалённая TLB invalidation по фазе загрузки. При фактическом отрицательном
+возврате callback и после успешного обычного unload проверяются
+retirement image mappings и освобождение backing только после
+подтверждения; неопределённое владение/подтверждение не принимается
+за свободную lease. Это CPU image storage, не универсальный
+callback-drain сервис, не обещание глобального W^X всех kernel aliases:
+постоянные catalogue page tables остаются. Обязательство закончить
+работу callback с его ресурсами остаётся у самого модуля; живой
+NVIDIA control owner всё ещё требует Busy, не принудительную выгрузку.
+
+Полный последовательный `fb7aa6d` **status 0**, host **127/0**
+(31 ASan/UBSan команды с прежним custom-stack warning, без sanitizer
+errors), native build/audit и все **26/26** свежих BIOS/UEFI
+25.12.2026 18:15:03–18:23:50 local. Во всех 26 native гостях одна
+настоящая квитанция `[drivers] native module image strict retirement and fresh lease verified`
+после обычного MSI selftest и до положительного signed drivers
+selftest: фактический stopwatch unload/reload с новым generation,
+old retired lease и последующими ioctl, не проверка отсутствующего
+catalogue item. Два отдельных dedicated real rollback гостя по
+243/0 дополнительно содержат ровно по одной
+`[drivers] negative module image strict retirement and fresh native lease verified`
+только после committed receipt успешной второй загрузки и до
+fresh authenticated re-entry marker. Первый реальный -10 по-прежнему
+сопровождается cold unpublished rollback; проверены полностью
+retired old native image и свежая native lease, а также прежние
+два prepub/invocation receipt и guards. Все 14 обычных signed
+NVIDIA профилей 243/0, четыре ordinary/MMIO 239/0, шесть OSS
+loader/compositor IPC 240/0 и два strict dedicated 243/0;
+прежние точные root/firmware/GPU-absent/UserMode/UART/guest проверки
+сохранены. Новый strict negative parser прошёл оба настоящих лога.
+
+Полный native raw JSON (не только числа) точно равен `b220492`;
+204/206/263 − 147 = **57/59/116** (56/56/113 ABI + 1/3/3
+явных будущих gate), 24 source replacements. Нет новых module
+imports/kernel-resolved имён, сокращения missing ABI или допуска
+full startup. Не доказаны общий callback drain, выгрузка живого
+NVIDIA, устройство/IRQ/DMA/GSP/VRAM/3D readiness. Новый hosted run
+этого среза ещё не подтверждён; CI34 для предыдущего опубликованного
+среза подтверждён выше.
 
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
@@ -1645,8 +1693,8 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `b220492`, actual committed-loader receipt import; missing ABI/future gates
-  совпадают с `07edd36`). В
+  `fb7aa6d`, hidden native module image storage; весь raw JSON точно
+  совпадает с `b220492`, missing ABI/future gates с `07edd36`). В
   `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
@@ -1666,7 +1714,9 @@ read-only/uncached отображение и снятие отдельного *
   ровно один разрешённый импорт `neko::drivers::current_load_epoch`.
   `b220492` добавил только разрешённый
   `neko::drivers::published_load_epoch`.
-  Прежние missing ABI/gates и разрешённые имена сохранены. Число реальных отсутствующих vendor/native ABI
+  В `fb7aa6d` native audit JSON целиком совпадает с `b220492`;
+  hidden native image-storage calls не добавляют module/kernel export
+  imports. Прежние missing ABI/gates и разрешённые имена сохранены. Число реальных отсутствующих vendor/native ABI
   осталось 56 для global/extended: 38 device ownership/runtime, 11 desktop/client,
   7 optional feature contracts. Путь устройства требует ещё 57 имён сверх
   расширенного набора (113 vendor/native ABI + те же 3 будущих условия;
