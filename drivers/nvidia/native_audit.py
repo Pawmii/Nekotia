@@ -1513,6 +1513,22 @@ def main():
             "raw_closure_kernel_resolved_scopes": [],
             "limitation": "native test of exact ordinary own memfd-backed anonymous per-open Files, paired retained CPU mapping owners and strict retirement; no general mapping syscall, NVIDIA named control mapping callback, raw PFN or device/DMA/client/authority grant; symbol presence alone is not runtime proof"}
         report["native_foundations"].append(ram_fixture_report)
+    # The actual kernel-owned invocation query is a native module import;
+    # retaining it does not resolve the future full-RM startup owner gate.
+    load_receipt = "_ZN4neko7drivers18current_load_epochEPFlvE"
+    load_receipt_report = None
+    if dispatch_units:
+        if (len(dispatch_units) != 1 or nm(dispatch_units[0], undefined=True).get(load_receipt) != "U" or
+                nm(a.prelink, undefined=True).get(load_receipt) != "U" or load_receipt in prelink or
+                load_receipt not in kernel or final.get(load_receipt) != "A"):
+            raise RuntimeError("actual signed NVIDIA load invocation query missing or unresolved")
+        load_receipt_report = {
+            "facility": "kernel-authenticated-nvidia-load-invocation-receipt",
+            "exact_native_query_import": load_receipt,
+            "kernel_export_table_resolved": True,
+            "raw_closure_kernel_resolved_scopes": [],
+            "limitation": "authenticated synchronous load entry and exact current native initializer identity only; kernel query neither admits SYS, asynchronous producers, clients, devices or DMA, nor resolves the future full-RM startup-exclusive gate; symbol presence alone is not runtime proof"}
+        report["native_foundations"].append(load_receipt_report)
     named_file_units = [p for p in providers if p.name == "nvidia.file_state.o"]
     empty_file_units = [p for p in a.raw_provider if p.name == "rm_file_private.o"]
     if named_file_units or empty_file_units:
@@ -1972,6 +1988,14 @@ def main():
                 if ram_fixture not in closure["resolved_by_kernel_exports"]:
                     raise RuntimeError("actual ordinary per-open RAM fixture import not resolved by kernel export table in " + scope)
                 ram_fixture_report["raw_closure_kernel_resolved_scopes"].append(scope)
+    if load_receipt_report is not None:
+        for scope in ("raw_combined_link", "raw_runtime_extended_link", "raw_device_path_link"):
+            closure = report.get(scope)
+            if closure is not None:
+                if (closure["status"] != "relocatable-only-not-a-driver" or
+                        load_receipt not in closure["resolved_by_kernel_exports"]):
+                    raise RuntimeError("actual NVIDIA load invocation query not resolved by kernel export table in " + scope)
+                load_receipt_report["raw_closure_kernel_resolved_scopes"].append(scope)
 
     (a.out / "native.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     (a.out / "startup-native.imports").write_text("".join(n+"\n" for n in sorted(imports)))
