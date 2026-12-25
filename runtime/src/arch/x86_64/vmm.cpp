@@ -554,12 +554,26 @@ bool valid_frame(const void* frame) {
         pmm::phys_to_virt(phys) == frame;
 }
 
+// Separate reachability check for known native table backing. The walk is
+// anchored in vmm::init's actual g_pml4, never an unproven candidate child;
+// HHDM must use a different top-level branch from the module hierarchy.
+// This supplements the boot-created/allocated table receipt, not a way to
+// turn an arbitrary physical address into a trusted table.
+bool known_table_frame(const void* frame) {
+    if (!valid_frame(frame)) return false;
+    const uint64_t va = reinterpret_cast<uint64_t>(frame);
+    if (va > ~uint64_t(0) - (kPage - 1) || ((va >> 39) & 0x1ff) == image_top) return false;
+    const uint64_t phys = pmm::virt_to_phys(frame);
+    // g_vm_lock is recursive; first/last cover the exact aligned page.
+    return translate(va) == phys && translate(va + kPage - 1) == phys + kPage - 1;
+}
+
 bool valid_parent(uint64_t e) {
     // Native boot tables are writable, present and WB. Intermediate U is
     // legitimate; supervisor-only protection is decided by the leaf.
     constexpr uint64_t allowed = kAddress | kPresent | kWritable | kUser | kAccessed;
     return (e & (kPresent | kWritable)) == (kPresent | kWritable) &&
-        !(e & ~allowed) && valid_frame(table(e));
+        !(e & ~allowed) && known_table_frame(table(e));
 }
 
 // These table pointers are native boot-created or freshly allocated by
@@ -569,7 +583,7 @@ bool valid_parent(uint64_t e) {
 bool image_ancestry() {
     auto* current = table(cpu::read_cr3());
     return g_pml4 && g_image_pdpt && g_image_pd &&
-        valid_frame(current) &&
+        known_table_frame(current) &&
         (g_pml4[image_top] & ~kAccessed) == g_image_top_link &&
         (current[image_top] & ~kAccessed) == g_image_top_link &&
         (g_image_pdpt[image_middle] & ~kAccessed) == g_image_pd_link;
@@ -752,7 +766,8 @@ void register_catalogue(const uint64_t* bases, const void* const* owners, uint32
         bases[count] > kModuleLimit || table(cpu::read_cr3()) != g_pml4)
         panic("vmm: invalid early native module catalogue");
     g_image_cpus = 1;
-    if (!complete_cpus()) panic("vmm: module catalogue not in pre-AP BSP phase");
+    if (!complete_cpus() || !known_table_frame(g_pml4))
+        panic("vmm: module catalogue BSP root or CPU phase invalid");
     for (uint32_t i = 0; i < count; ++i) {
         if (!owners[i] || (bases[i + 1] & (kPage - 1)) || bases[i + 1] <= bases[i] ||
             bases[i + 1] - bases[i] < 2 * kPage || bases[i + 1] > kModuleLimit ||
@@ -792,7 +807,7 @@ void register_catalogue(const uint64_t* bases, const void* const* owners, uint32
     // during boot; no module data frame or leaf is yet admitted.
     for (uint32_t i = 0; i < tables; ++i) {
         auto* pt = new_table();
-        if (!valid_frame(pt) || table_frame(pt)) panic("vmm: invalid module image PT backing");
+        if (!known_table_frame(pt) || table_frame(pt)) panic("vmm: invalid module image PT backing");
         for (uint32_t j = 0; j < 512; ++j)
             if (pt[j]) panic("vmm: nonzero fresh module image PT");
         const uint64_t link = pmm::virt_to_phys(pt) | kPresent | kWritable | kUser;
