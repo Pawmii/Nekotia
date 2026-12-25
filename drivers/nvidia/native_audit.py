@@ -1381,6 +1381,22 @@ def main():
              "_ZN4neko8user_pin7releaseEPKvRNS0_5LeaseEPNS0_11ReleaseInfoE")},
         "exact_vendor_cpu_pin_provider_raw_only": ("user_pages_os.o" in {p.name for p in raw_only}),
         "limitation": "actual native private realized user-page ownership and retained CPU-only backing lease; signed no-GPU integration diagnostic uses private aliases, exact vendor pin/unpin raw only, no NVIDIA RM registration/import authorization, DMA mapping, foreign process or arbitrary physical address"})
+    # This is one new kernel-resolved import, not an RM ABI implementation.
+    ram_fixture = "_ZN4neko4proc20per_open_ram_fixtureEm"
+    dispatch_units = [p for p in providers if p.name == "nvidia.o"]
+    ram_fixture_report = None
+    if dispatch_units:
+        if (len(dispatch_units) != 1 or ram_fixture not in nm(dispatch_units[0], undefined=True) or
+                ram_fixture not in nm(a.prelink, undefined=True) or ram_fixture not in kernel or
+                final.get(ram_fixture) != "A"):
+            raise RuntimeError("actual signed ordinary per-open RAM fixture kernel import missing or unresolved")
+        ram_fixture_report = {
+            "facility": "kernel-opt-in-per-open-ordinary-shared-ram-view",
+            "integration_only_fixture_import": ram_fixture,
+            "kernel_export_table_resolved": True,
+            "raw_closure_kernel_resolved_scopes": [],
+            "limitation": "native test of exact ordinary own memfd-backed anonymous per-open Files, paired retained CPU mapping owners and strict retirement; no general mapping syscall, NVIDIA named control mapping callback, raw PFN or device/DMA/client/authority grant; symbol presence alone is not runtime proof"}
+        report["native_foundations"].append(ram_fixture_report)
     named_file_units = [p for p in providers if p.name == "nvidia.file_state.o"]
     empty_file_units = [p for p in a.raw_provider if p.name == "rm_file_private.o"]
     if named_file_units or empty_file_units:
@@ -1720,6 +1736,14 @@ def main():
                     device["additional_missing_by_boundary_vs_" + label] = dict(sorted(Counter(
                         startup_boundary(name)["startup_boundary"] for name in added).items()))
             report["raw_device_path_link"] = device
+
+    if ram_fixture_report is not None:
+        for scope in ("raw_combined_link", "raw_runtime_extended_link", "raw_device_path_link"):
+            closure = report.get(scope)
+            if closure and closure["status"] == "relocatable-only-not-a-driver":
+                if ram_fixture not in closure["resolved_by_kernel_exports"]:
+                    raise RuntimeError("actual ordinary per-open RAM fixture import not resolved by kernel export table in " + scope)
+                ram_fixture_report["raw_closure_kernel_resolved_scopes"].append(scope)
 
     (a.out / "native.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     (a.out / "startup-native.imports").write_text("".join(n+"\n" for n in sorted(imports)))

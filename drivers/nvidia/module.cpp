@@ -3,6 +3,7 @@
 #include <neko/firmware_boot.hpp>
 #include <neko/capability.hpp>
 #include <neko/user_pin.hpp>
+#include <neko/per_open_ram_fixture.hpp>
 #include "bridge.h"
 #include "port.h"
 #include "pages.h"
@@ -850,6 +851,12 @@ int64_t driver_ioctl(uint64_t request, uint64_t arg) {
             const int r = neko_nv_tdisp_fixture_check();
             return (r == 1 || r == 2) ? r : proc::kErrIo;
         }
+        case 0xd05b:
+            // Only four fresh ordinary own CPU-RAM fixture descriptors.
+            // No caller source, address, raw mapping backend or RM grant.
+            if (arg) return proc::kErrBadArgument;
+            if (!sysinfo::integration_test_requested()) return proc::kErrNotSupported;
+            return proc::per_open_ram_fixture(arg);
         case 0xd05c:
             // Historical relation to the actual held readable control File,
             // never an opener ID, credential, permission or operation lease.
