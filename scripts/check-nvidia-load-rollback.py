@@ -55,9 +55,10 @@ def check(log: bytes, firmware: int):
     opener, = positions(OPENER, 1)
     ram, = positions(RAM, 1)
     boot, = positions(f"nvtest: firmware boot type {firmware}", 1)
+    heading, = positions("selftest:", 1)
     summaries = []
     for i, line in enumerate(lines):
-        if line.startswith("selftest:"):
+        if line.startswith("selftest:") and line != "selftest:":
             # Match the ordinary integration summary without its known ANSI
             # color escape; never normalize actual receipt marker text.
             summaries.append((i, re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line)))
@@ -65,7 +66,7 @@ def check(log: bytes, firmware: int):
          "complete actual 243/0 ordinary integration selftest required")
     summary = summaries[0][0]
     sequence = [uart, drain, context, first, receipt1, fail, second, receipt2, retry,
-                loaded, emfile, boot, opener, ram, summary]
+                loaded, heading, emfile, boot, opener, ram, summary]
     need(all(a < b for a, b in zip(sequence, sequence[1:])),
          "actual rollback/re-entry/publication/guest marker order differs")
     need(not any(line.startswith("[panic-early]") or "NEKOTIA HAS STOPPED" in line
