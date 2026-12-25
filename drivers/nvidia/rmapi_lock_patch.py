@@ -5,8 +5,11 @@ The static lock allocation/retirement lifecycle and unowned owner-query
 guard use the actual RM registry/TLS. The full raw acquisition path also
 unwinds a native lock when its per-thread TLS entry was not acquired. This
 raw correction is source/compile-only; no acquisition is retained by the
-signed private fixture. No interface, server, cache, client or device path
-is replaced. Original vendor sources remain unchanged.
+signed private fixture. Raw startup also checks the real handle-base status
+and retires only an actually empty owned resource server on constructor
+rollback. The future whole-root startup-exclusive receipt is intentionally
+unresolved. The original catalogue, normal shutdown, and user/device
+operations stay upstream. Original vendor sources remain unchanged.
 """
 import argparse
 import hashlib
@@ -23,6 +26,27 @@ EVIDENCE = {
         "50c2117372d7f07c79ca3aa3d3458bb85ade0646eb37c41f84d8fcd203c08ae3",
     "inc/kernel/core/locks.h":
         "b1a1210842e3ee3fe15deea769e0cbf4519144402ba78b537c8b845eba4ee9a8",
+    # Sole startup caller, actual handle-base top-lock path, complete real catalogue,
+    # exact native GPU manager and typed side-container initialization/retirement.
+    "src/kernel/core/system.c": "418f7bef6ca255f5a9e6a9e3cff2f011adfe6968b7f07d5ff5772c8ff5f41b29",
+    "src/libraries/resserv/src/rs_server.c": "05686ef2fd24b3744c958b6ff0826376cfef42d64076243eda1b2c22c5c5f48d",
+    "src/kernel/rmapi/alloc_free.c": "8286269c4e0976e412edb49d26ed01012c5b97549e4b714843824fefea2c4e2a",
+    "src/kernel/rmapi/client.c": "354fe72957311759894dde4a68f566f811b39d17717fa58c0a82e57f5e94a347",
+    "generated/g_client_nvoc.h": "6141d1de010537e6590afe4bd8990ec28cddd2eb55d83d0bdd763816c1fd08db",
+    "generated/g_system_nvoc.h": "37d1deed2d3154df4b45785154991c77f7aa272b94d9c247d07124141182be77",
+    "generated/g_gpu_mgr_nvoc.h": "11fa9328eff2b898bb3baa151306ffe58100ab338b4c5ad01a0916b76081a885",
+    "src/kernel/gpu_mgr/gpu_mgr.c": "5622a88eebd6dc4ef5712360a7d806da600c56066163f72b896f367277fa32b6",
+    "src/kernel/core/locks.c": "5fe7602495678926921119c3c69a03b4febc243fc53e7e52000bc661a3a5ee62",
+    "src/kernel/core/thread_state.c": "bf8738910a40463632d1ffb42d63689318152858e228ca9376b6d3ddbba569de",
+    "src/libraries/containers/list.c": "3758b82c26dd95daa47be41a6bbe9ffb690b417d1599182b5fdc77fd6e298edc",
+    "src/libraries/containers/multimap.c": "76a1b6b323b7c1a183d3860cb3930dadb688ce545f8700e55ce58047f72827e7",
+    "src/libraries/containers/map.c": "40c3f3906053a4f13dd43bd9d03a079428d8c5346fabd7f399c9402dd9d2d77c",
+    "inc/libraries/containers/list.h": "1a9d50463b9356fd4e90feda7412e02b9577b07c9e232c8f218da0c037bc58d2",
+    "inc/libraries/containers/multimap.h": "9425b606882c48d145652a99ba83cdc2e1155f49979eea08b05a028d4df1502e",
+    "inc/libraries/containers/map.h": "a558fd93b36e8dfbd64d8ec6d54643b762cb499ff92aeb7de646cd6daebfc4a2",
+    "src/kernel/rmapi/resource_desc.c": "a28a419e5f12a44acdad3203fe639b22a730759e194e19cf3aac51b731ecb9f1",
+    "src/kernel/rmapi/resource_list.h": "016712d5f7f8af20ca9a02caefe22e39200872b7a055ceb773bfc23a9b688235",
+    "src/kernel/rmapi/rmapi_cache.c": "f4bbcdf4d307cce48bab69add32fc4492c19349b5a5a1b890dd312e0bf5ceff3",
 }
 
 
@@ -331,6 +355,252 @@ _rmapiLockReleaseWithoutTls(void)
 NvBool
 rmapiLockIsOwner(void)""",
             "release only acquired TLS and preserve public and failed-acquire trace callers")
+    # All below is raw-only. The real catalogue and original normal shutdown
+    # remain byte-for-byte upstream. No signed fixture reaches these paths.
+    replace('#include "rmapi_lock_boot.h"\n',
+            '#include "rmapi_lock_boot.h"\n#include "rmapi_cache_os.h"\n'
+            '#include "server_boot.h"\n#include "gpu_lock_boot.h"\n'
+            '#include "rm_locks_boot.h"\n#include "platform_os.h"\n',
+            "raw startup-only actual ownership observers")
+    replace("""// from rmapi_stubs.c
+void rmapiInitStubInterface(RM_API *pRmApi);""",
+            """// Never treat zero GPU locks, or a pointer in g_pSys alone, as an
+// exclusion mechanism. The future native loader must supply a real
+// startup-exclusive receipt spanning the entire synchronous init/unwind.
+static NvBool _nekoStartupParents(const void *actualSys)
+{
+    OBJSYS *pSys = SYS_GET_INSTANCE();
+    if (!pSys || pSys != actualSys ||
+        !neko_nv_full_rm_startup_exclusive(actualSys) ||
+        !portIsInitialized() || !neko_nv_can_sleep() ||
+        !neko_nv_registry_native_generation() || !neko_nv_tls_native_ready() ||
+        !neko_nv_thread_native_ready() || !neko_nv_rm_locks_native_owned() ||
+        !neko_nv_gpu_lock_native_empty_ready())
+        return NV_FALSE;
+
+    // Observe the *actual* untouched GPU-manager registration/attachment
+    // records, never acquire a fictitious zero-GPU lock to serialize them.
+    OBJGPUMGR *pMgr = SYS_GET_GPUMGR(pSys);
+    if (!pMgr || !pMgr->probedGpusLock || !pMgr->pChildListMutex ||
+        pMgr->numGpuHandles || pMgr->gpuAttachCount || pMgr->gpuAttachMask ||
+        pMgr->deviceCount || pMgr->gpuMonolithicRmMask ||
+        pMgr->persistentSwStateGpuMask || pMgr->powerDisconnectedGpuCount)
+        return NV_FALSE;
+    for (NvU32 i = 0; i < NV_ARRAY_ELEMENTS(pMgr->probedGpus); ++i)
+        if (pMgr->probedGpus[i].gpuId != NV0000_CTRL_GPU_INVALID_ID ||
+            pMgr->probedGpus[i].pOsRmCaps)
+            return NV_FALSE;
+    for (NvU32 i = 0; i < NV_ARRAY_ELEMENTS(pMgr->gpuHandleIDList); ++i)
+        if (pMgr->gpuHandleIDList[i].pGpu ||
+            pMgr->gpuHandleIDList[i].gpuInstance != NV_MAX_DEVICES)
+            return NV_FALSE;
+    for (NvU32 i = 0; i < NV_ARRAY_ELEMENTS(pMgr->pGpuGrpTable); ++i)
+        if (pMgr->pGpuGrpTable[i] || pMgr->gpuInstMaskTable[i])
+            return NV_FALSE;
+    return NV_TRUE;
+}
+
+static NvBool _nekoSideStorageCold(void)
+{
+    return _nekoLockBytesZero(&g_clientListBehindGpusLock, sizeof(g_clientListBehindGpusLock)) &&
+           _nekoLockBytesZero(&g_userInfoList, sizeof(g_userInfoList)) &&
+           _nekoLockBytesZero(&g_osInfoList, sizeof(g_osInfoList));
+}
+
+static NvBool _nekoEmptyList(const NonIntrusiveList *pList,
+                             PORT_MEM_ALLOCATOR *pAllocator, NvU32 valueSize)
+{
+    return pAllocator && pList->pAllocator == pAllocator &&
+           pList->valueSize == valueSize &&
+           pList->base.nodeOffset == (NvS32)(0 - sizeof(ListNode)) &&
+           !pList->base.pHead && !pList->base.pTail && !pList->base.count;
+}
+
+static NvBool _nekoSideStorageEmptyOwned(void)
+{
+    PORT_MEM_ALLOCATOR *pAllocator = g_resServ.pAllocator;
+    const MultimapBase *pMap = &g_osInfoList.real.base;
+    return _nekoEmptyList(&g_clientListBehindGpusLock.real, pAllocator, sizeof(RmClient *)) &&
+           _nekoEmptyList(&g_userInfoList.real, pAllocator, sizeof(UserInfo *)) &&
+           pMap->map.pAllocator == pAllocator &&
+           pMap->map.valueSize == sizeof(OsInfoMapSubmap) &&
+           pMap->map.base.nodeOffset == (NvS32)(0 - sizeof(MapNode)) &&
+           pMap->multimapNodeOffset == NV_OFFSETOF(OsInfoMapLeaf, node) &&
+           pMap->itemSize == sizeof(RmClient *) && !pMap->map.base.pRoot &&
+           !pMap->map.base.count && !pMap->itemCount;
+}
+
+static NvBool _nekoRmapiStartupCold(void)
+{
+    return !g_bResServInit && neko_nv_rmapi_lock_native_idle() &&
+           neko_nv_rmapi_cache_native_idle() && neko_nv_server_storage_cold(&g_resServ) &&
+           _nekoSideStorageCold() && _nekoLockBytesZero(g_RmApiList, sizeof(g_RmApiList));
+}
+
+static NvBool _nekoRmapiNativeLockOwned(void)
+{
+    return nekoRmapiLockOwned && g_RmApiLock.pLock &&
+           _nekoValidDynamicId(g_RmApiLock.tlsEntryId);
+}
+
+// At an exact exclusive startup/rollback boundary only. No external
+// owner, issuer, TLS entry or API-lock ownership is synthesized here.
+static NvBool _nekoRmapiNativeLockUnheld(void)
+{
+    if (!_nekoRmapiNativeLockOwned() ||
+        g_RmApiLock.threadId != ~(NvU64)0 || g_RmApiLock.contentionCount ||
+        tlsEntryGet(g_RmApiLock.tlsEntryId) != NvP64_NULL ||
+        !portSyncRwLockAcquireWriteConditional(g_RmApiLock.pLock))
+        return NV_FALSE;
+    portSyncRwLockReleaseWrite(g_RmApiLock.pLock);
+    return NV_TRUE;
+}
+
+static void _nekoStartupInvalid(void)
+{
+    NV_ASSERT_FAILED("actual RMAPI startup ownership is inconsistent or uncertain");
+    neko_nv_bugcheck(NV_ERR_INVALID_STATE);
+}
+
+static void _nekoRetireEmptyServer(const void *actualSys)
+{
+    if (!_nekoStartupParents(actualSys) || !_nekoSideStorageCold() ||
+        !neko_nv_server_storage_empty(&g_resServ) ||
+        !neko_nv_rmapi_cache_native_empty_owned() || !_nekoRmapiNativeLockUnheld())
+        _nekoStartupInvalid();
+    NV_STATUS status = serverDestruct(&g_resServ);
+    if (status != NV_OK || !neko_nv_server_storage_cold(&g_resServ))
+        _nekoStartupInvalid();
+}
+
+static void _nekoRetireEmptyCache(const void *actualSys)
+{
+    if (!_nekoStartupParents(actualSys) || !_nekoSideStorageCold() ||
+        !neko_nv_server_storage_cold(&g_resServ) ||
+        !neko_nv_rmapi_cache_native_empty_owned() || !_nekoRmapiNativeLockUnheld())
+        _nekoStartupInvalid();
+    rmapiControlCacheFree();
+    if (!neko_nv_rmapi_cache_native_idle())
+        _nekoStartupInvalid();
+}
+
+static void _nekoRetireStartupLock(const void *actualSys)
+{
+    if (!_nekoStartupParents(actualSys) || !_nekoSideStorageCold() ||
+        !neko_nv_server_storage_cold(&g_resServ) || !neko_nv_rmapi_cache_native_idle() ||
+        !_nekoRmapiNativeLockUnheld())
+        _nekoStartupInvalid();
+    _rmapiLockFree();
+    if (!neko_nv_rmapi_lock_native_idle())
+        _nekoStartupInvalid();
+}
+
+int neko_nv_rmapi_empty_owned(const void *actualSys)
+{
+    // The caller may hold the genuine API write lock while proving the
+    // real startup client absent. This observation itself never locks.
+    return _nekoStartupParents(actualSys) && g_bResServInit &&
+           _nekoRmapiNativeLockOwned() &&
+           g_resServ.clientHandleBase == RS_CLIENT_HANDLE_BASE &&
+           neko_nv_server_storage_empty(&g_resServ) &&
+           neko_nv_rmapi_cache_native_empty_owned() && _nekoSideStorageEmptyOwned();
+}
+
+void neko_nv_rmapi_shutdown_empty_owned(const void *actualSys)
+{
+    // Only the actual pre-admission failed SYS path may retire this real
+    // empty owner. Nonempty or unknown users are never freed speculatively.
+    if (!neko_nv_rmapi_empty_owned(actualSys) || !_nekoRmapiNativeLockUnheld())
+        _nekoStartupInvalid();
+
+    // All three actual side containers borrow the server allocator. They
+    // must retire before it. The original destructors leave type metadata;
+    // clear it only after the real corresponding empty destruction.
+    listDestroy(&g_clientListBehindGpusLock);
+    listDestroy(&g_userInfoList);
+    multimapDestroy(&g_osInfoList);
+    if (!_nekoSideStorageEmptyOwned())
+        _nekoStartupInvalid();
+    portMemSet(&g_clientListBehindGpusLock, 0, sizeof(g_clientListBehindGpusLock));
+    portMemSet(&g_userInfoList, 0, sizeof(g_userInfoList));
+    portMemSet(&g_osInfoList, 0, sizeof(g_osInfoList));
+
+    _nekoRetireEmptyServer(actualSys);
+    _nekoRetireEmptyCache(actualSys);
+    _nekoRetireStartupLock(actualSys);
+    // No admitted users or real owners remain. Never erase a live table.
+    portMemSet(g_RmApiList, 0, sizeof(g_RmApiList));
+    g_bResServInit = NV_FALSE;
+    if (!_nekoStartupParents(actualSys) || !_nekoRmapiStartupCold())
+        _nekoStartupInvalid();
+}
+
+// from rmapi_stubs.c
+void rmapiInitStubInterface(RM_API *pRmApi);""",
+            "raw actual startup-exclusive prerequisite and empty-owned stage inverses")
+    replace("""    NV_ASSERT(!g_bResServInit);
+
+    status = _rmapiLockAlloc();""",
+            """    OBJSYS *pSys = SYS_GET_INSTANCE();
+    NV_ASSERT(!g_bResServInit);
+    // The sole pinned caller already owns earlier SYS stages. A dirty
+    // receipt there cannot be returned to its original unsafe unwind.
+    if (!pSys && _nekoRmapiStartupCold())
+        return NV_ERR_NOT_READY;
+    if (!_nekoStartupParents(pSys) || !_nekoRmapiStartupCold())
+        _nekoStartupInvalid();
+
+    status = _rmapiLockAlloc();""",
+            "require actual fresh whole-root startup ownership before first RMAPI mutation")
+    replace("""    serverSetClientHandleBase(&g_resServ, RS_CLIENT_HANDLE_BASE);
+
+    listInit""",
+            """    if (!_nekoStartupParents(pSys) || !neko_nv_server_storage_empty(&g_resServ))
+        _nekoStartupInvalid();
+    // Keep the genuine upstream operation and catalogue. The real API
+    // top-lock acquisition can fail; do not publish interfaces on refusal.
+    status = serverSetClientHandleBase(&g_resServ, RS_CLIENT_HANDLE_BASE);
+    if (status != NV_OK)
+        goto failed_free_server;
+    if (g_resServ.clientHandleBase != RS_CLIENT_HANDLE_BASE)
+    {
+        status = NV_ERR_INVALID_STATE;
+        goto failed_free_server;
+    }
+
+    listInit""",
+            "propagate actual server handle-base status and verify expected configured field")
+    replace("""    g_bResServInit = NV_TRUE;
+
+    return NV_OK;
+
+failed_free_cache:
+        rmapiControlCacheFree();
+failed_free_lock:
+        _rmapiLockFree();
+failed:
+    return status;""",
+            """    if (!_nekoStartupParents(pSys) || !neko_nv_server_storage_empty(&g_resServ) ||
+        !neko_nv_rmapi_cache_native_empty_owned() || !_nekoSideStorageEmptyOwned() ||
+        !_nekoRmapiNativeLockUnheld())
+        _nekoStartupInvalid();
+    g_bResServInit = NV_TRUE;
+
+    return NV_OK;
+
+failed_free_server:
+    // No side container or interface has yet been initialized. Retire only
+    // a real successful empty server, then actual cache and lock owners.
+    _nekoRetireEmptyServer(pSys);
+failed_free_cache:
+    _nekoRetireEmptyCache(pSys);
+failed_free_lock:
+    _nekoRetireStartupLock(pSys);
+failed:
+    if (!_nekoStartupParents(pSys) || !_nekoRmapiStartupCold())
+        _nekoStartupInvalid();
+    return status;""",
+            "verify actual reached-stage rollback and commit only genuine initialized owners")
     return source, changes
 
 
@@ -348,11 +618,14 @@ def generate(source, out, verify):
     patched, changes = derive(original.decode("utf-8"))
     derivative = patched.encode("utf-8")
     result = {"vendor_version": VERSION,
-              "purpose": "native RM API lock allocation/retirement and global registry/TLS prerequisites; raw-only acquired native lock unwind on TLS-entry refusal",
+              "purpose": "native RM API lock lifecycle; raw-only actual native lock unwind and exclusive empty-owned startup rollback",
               "generator_sha256": digest(Path(__file__).read_bytes()),
               "evidence_inputs": EVIDENCE,
               "raw_tls_acquire_failure": {"runtime_proved": False,
                   "limitation": "source and compile only; no actual full SYS or API lock acquisition in the signed fixture"},
+              "raw_rmapi_startup_rollback": {"runtime_proved": False,
+                  "required_future_gate": "neko_nv_full_rm_startup_exclusive",
+                  "limitation": "source and compile only; actual complete catalogue retained, no full SYS/client execution; normal rmapiShutdown unchanged"},
               "units": [{"original": RELATIVE, "original_sha256": actual,
                          "generated": "rmapi.c", "generated_sha256": digest(derivative),
                          "changes": changes}]}
