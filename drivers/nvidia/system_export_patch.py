@@ -39,6 +39,12 @@ EVIDENCE = {
     "arch/nvalloc/unix/include/nv.h": "3af6bbd7e441bc4b7de6c3ae01651f6e5044aa96198c281d11c09062e61443d8",
     "../../kernel-open/common/inc/nv.h": "d662d734a90790fbdf0a2ae2562ab06fb31427f6c3e8f3aca89ae74fcc42f75a",
     # Raw late failure: actual kernel-client allocation/free and reached parent stages.
+    "src/libraries/tls/tls.c": "93616683de4ac1c51d458c7c3f25f7ecee3ddae06e3c22e2bae7a84fd61c8f9c",
+    "src/kernel/diagnostics/nvlog.c": "03c9b5a1d79ded64b53f2fd069d2e20a9ecb889ec6f89f1d18ff851482c1c624",
+    "inc/libraries/nvlog/nvlog.h": "c1646a10fc1ba59c08fbf4403fa4199c7ed4f76e590ef7a1b3d30274427daa82",
+    "src/kernel/platform/cpu.c": "a7e96f291b99c67d535473447871e36fdce48496cf1880b746d3f6a6c558555a",
+    "src/kernel/os/os_init.c": "4ad9881215cd1ca5dd814ad4568a55008f2920fd3c0c5b642c3403de4ed6d287",
+    "inc/kernel/core/thread_state.h": "f53c235fb50f681d54e8bd90b39fffd044757156f8ee163af9d022faa87c1ca0",
     "src/kernel/rmapi/rmapi_finn.c": "145093f64a5f05eceef22945e68076f96b89ffea7e76f3a8780f238664a1e0b9",
     "src/kernel/rmapi/client_resource.c": "47242cc34a3243996de7307bbc5c917a1f81361db7c43cf5065722ed55805c8a",
     "src/libraries/resserv/src/rs_resource.c": "3d12bd6b6fe779c96820536bd2191baacbdf77499c95399912b30683739068e0",
@@ -757,13 +763,22 @@ failed_late:
 
     // Keep the original SYS and registry alive through every dependent
     // owner release, and preserve the original failure status throughout.
-    uint32_t tlsBefore = neko_nv_tls_native_refs();
-    if (!tlsBefore)
+    // The exclusive receipt prevents new producers, but does NOT prove
+    // that existing entries are gone. Check the actual owned DB arrays
+    // and both actual TLS maps BEFORE the destructive global free.
+    // This pinned startup owns exactly two TLS refs: the DB and NvLog.
+    // Never erase a retained entry or guess an independent third owner.
+    if (!_nativeLateSysParents(pSys, registryGeneration) ||
+        !neko_nv_nvlog_native_ready() ||
+        !neko_nv_thread_native_drain_ready(pSys) ||
+        !neko_nv_tls_native_entries_empty(pSys, 2))
         _nativeLateSysInvalid();
     threadStateGlobalFree();
+    // Actual non-last tlsShutdown decrements just the DB's reference.
+    // Preserve the genuine surviving NvLog owner and empty live TLS.
     if (!_nativeLateSysOwner(pSys, registryGeneration) ||
-        !neko_nv_thread_native_idle() ||
-        neko_nv_tls_native_refs() != tlsBefore - 1 ||
+        !neko_nv_thread_native_idle() || !neko_nv_nvlog_native_ready() ||
+        !neko_nv_tls_native_entries_empty(pSys, 1) ||
         !neko_nv_rm_locks_native_owned() || !neko_nv_gpu_lock_native_empty_ready())
         _nativeLateSysInvalid();
     rmLocksFree(pSys);
@@ -815,6 +830,9 @@ def generate(source, out, verify):
         "purpose": "actual typed system memory-export cache storage; raw-only early child and exclusive late post-RMAPI rollback; no full SYS execution",
         "raw_late_failure": {"runtime_proved": False,
             "required_future_gate": "neko_nv_full_rm_startup_exclusive",
+            "required_pre_retirement_observers": ["neko_nv_thread_native_drain_ready",
+                "neko_nv_tls_native_entries_empty", "neko_nv_nvlog_native_ready"],
+            "tls_ref_transition": [2, 1],
             "limitation": "only late failures after successful actual RMAPI initialization; pre-RMAPI failures and normal destructor retain original paths; no full SYS/client execution"},
         "generator_sha256": digest(Path(__file__).read_bytes()),
         "evidence_inputs": EVIDENCE,
