@@ -1448,9 +1448,56 @@ loader/compositor IPC 240/0 и два strict dedicated 243/0;
 явных будущих gate), 24 source replacements. Нет новых module
 imports/kernel-resolved имён, сокращения missing ABI или допуска
 full startup. Не доказаны общий callback drain, выгрузка живого
-NVIDIA, устройство/IRQ/DMA/GSP/VRAM/3D readiness. Новый hosted run
-этого среза ещё не подтверждён; CI34 для предыдущего опубликованного
-среза подтверждён выше.
+NVIDIA, устройство/IRQ/DMA/GSP/VRAM/3D readiness. Hosted GitHub
+CI run 35 (51814278273, опубликованный `193f4d7` после `fb7aa6d`)
+действительно завершился успешно.
+
+**Actual native CPU worker post-switch retirement.** В `60e49b6`
+обычные CPU diagnostics/queue/timer callback owners используют
+отдельную caller-owned native `WorkerJoin` receipt. Scheduler
+связывает принятый kernel worker с receipt до runnable admission,
+проверяет точную identity и публикует retired только после настоящего
+выхода callback, context switch на incoming stack и unlink из списка.
+`try_join` потребляет фактическое retirement ровно один раз;
+уведомление, завершённый счётчик, timeout или numeric TID сами по себе
+не освобождают callback data. Diagnostic TID остаётся только
+информационным значением. Прежний обычный owner сохраняет data до
+join; pending/self/invalid не заменяют подтверждённое retirement.
+Это ограниченная native CPU lifecycle основа, не новый user handle,
+arbitrary producer admission или общий unload callback drain.
+
+Полная последовательная проверка `60e49b6` **status 0**:
+host **127/0** (31 ASan/UBSan команды, прежнее custom-stack warning,
+без sanitizer errors), native build/audit, все **26/26** свежих
+BIOS/UEFI 25.12.2026 18:48:12–18:56:08 local. В каждом из 16
+signed NVIDIA гостей (14 прежних + два dedicated rollback) реально
+наблюдался один маркер
+`[nvidia] actual clock handoff CPU worker joined before diagnostic owner release`
+в существующем d035 и точно 16 маркеров
+`[nvidia] actual contention CPU workers joined before diagnostic owner release`
+в существующих d022, по одному перед каждой из 16 следующих
+typed compound/scatter backing receipts d023. Это 256 фактических
+contention и 16 clock receipt по всей матрице, без новых guest
+invocations; подтверждены их точный порядок, старые deferred/timer
+checks и полный настоящий guest success, а не только успешные
+subchecks. Все 16 signed 243/0, четыре ordinary/MMIO 239/0,
+шесть OSS loader/compositor IPC 240/0. Прежние root/firmware/guest,
+native image warm/negative receipts, UART и wait checks сохранены,
+оба dedicated checker прошли заново.
+
+Raw native audit во всех трёх scopes изменился ровно на пять
+kernel-resolved worker imports — `spawn_joinable`, `worker_owned`,
+`worker_is_current`, `worker_diagnostic_id`, `try_join`
+— вместо прежних resolved `spawn` и `for_each_thread`. Новая
+`native_foundations` запись сверяет реальные worker imports в
+os/platform_os/rm_timer_os/rm_work_os. 207/209/266 − 150 =
+**57/59/116** (56/56/113 ABI + 1/3/3 явных будущих gate).
+Все exact missing rows/future gates, roots/retained providers,
+combined link и 24 source replacements неизменны против `fb7aa6d`.
+Raw deferred domain не исполнялся; наличие символов не доказывает
+его runtime. Не утверждается полный unload NVIDIA, допуск RM,
+arbitrary producer, device owner, IRQ/DMA/GSP/VRAM/3D readiness.
+Новый hosted run этого среза пока не подтверждён.
 
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
@@ -1693,17 +1740,18 @@ read-only/uncached отображение и снятие отдельного *
   символы компилятора, зависящие от флагов.
 
 * **Актуальный нативный аудит** (срез с отдельным аудитом пути устройства,
-  `fb7aa6d`, hidden native module image storage; весь raw JSON точно
-  совпадает с `b220492`, missing ABI/future gates с `07edd36`). В
+  `60e49b6`, actual native CPU WorkerJoin; пять resolved scheduler
+  imports вместо двух прежних resolved roots, exact missing ABI/future
+  gates неизменны против `fb7aa6d`). В
   `build/nvidia/audit/native/native.json` сравнивайте именно
   `actual_missing_after_kernel_export_table` в каждой компоновке, а не
   вычитание имён из эталонного Linux-объекта:
 
-  | Область аудита | Внешних имён до учёта ядра | После 147 экспортов ядра |
+  | Область аудита | Внешних имён до учёта ядра | После 150 экспортов ядра |
   |---|---:|---:|
-  | `raw_combined_link`: глобальные startup/driver roots | 204 | **57** |
-  | `raw_runtime_extended_link`: расширенный runtime/очередь | 206 | **59** |
-  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 263 | **116** |
+  | `raw_combined_link`: глобальные startup/driver roots | 207 | **57** |
+  | `raw_runtime_extended_link`: расширенный runtime/очередь | 209 | **59** |
+  | `raw_device_path_link`: vendor PCI dGPU probe/private state, init/stop, IRQ/timer, клиентские ABI | 266 | **116** |
 
   Глобальная компоновка требует одно новое **явное будущее условие
   интеграции** `neko_nv_full_rm_startup_exclusive`; расширенный набор
@@ -1716,7 +1764,11 @@ read-only/uncached отображение и снятие отдельного *
   `neko::drivers::published_load_epoch`.
   В `fb7aa6d` native audit JSON целиком совпадает с `b220492`;
   hidden native image-storage calls не добавляют module/kernel export
-  imports. Прежние missing ABI/gates и разрешённые имена сохранены. Число реальных отсутствующих vendor/native ABI
+  imports. `60e49b6` заменил два resolved numeric-worker imports
+  `spawn`/ `for_each_thread` пятью resolved WorkerJoin imports
+  (`spawn_joinable`, `worker_owned`, `worker_is_current`,
+  `worker_diagnostic_id`, `try_join`); exact missing ABI/gates
+  сохранены. Число реальных отсутствующих vendor/native ABI
   осталось 56 для global/extended: 38 device ownership/runtime, 11 desktop/client,
   7 optional feature contracts. Путь устройства требует ещё 57 имён сверх
   расширенного набора (113 vendor/native ABI + те же 3 будущих условия;
