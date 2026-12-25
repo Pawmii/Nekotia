@@ -4,6 +4,7 @@
 #include <nv.h>
 #include <os-interface.h>
 #include <os/nv_memory_type.h>
+#include <mem_mgr/io_vaspace.h>
 #include "pages.h"
 #include "dma_domain.h"
 #include "adapter_state.h"
@@ -102,38 +103,76 @@ struct nv_dma_device {
     DmaConstraint requested;
 };
 
-static int state_matches(const nv_state_t *nv, const nv_dma_device_t *dev)
+// Call only with an exact constructor/closing view, or a held live view.
+// The pending pointer and nv_state_t are registry-proven before this helper
+// dereferences either. Neither reservation nor width denotes a device owner.
+static int unbound_native(const NekoNvAdapterView *view)
 {
-    if (!nv || !dev || nv->dma_dev != dev || dev->native != nv || (nv->flags & NV_FLAG_CONTROL) ||
+    const nv_state_t *nv = view->native;
+    return view->owner && nv && nv->os_state == view->owner && nv->handle &&
+           !(nv->flags & NV_FLAG_CONTROL) && !nv->niso_dma_dev && !nv->dma_mask &&
+           nv->iovaspace_id == NV_IOVA_DOMAIN_NONE;
+}
+
+static int state_matches(const NekoNvAdapterView *view)
+{
+    if (!view->pending || !unbound_native(view)) return 0;
+    const nv_state_t *nv = view->native;
+    const nv_dma_device_t *dev = view->pending;
+    if (nv->dma_dev != dev || dev->native != nv ||
         dev->requirement.state != NEKO_NV_DMA_REPORTED_ONLY)
         return 0;
     const NekoNvDmaRequirement *r = &dev->requirement;
     return r->domain == nv->pci_info.domain && r->bus == nv->pci_info.bus &&
            r->slot == nv->pci_info.slot && r->function == nv->pci_info.function &&
-           r->vendor == nv->pci_info.vendor_id && r->device == nv->pci_info.device_id;
+           r->vendor == 0x10deu && r->device == 0x2504u &&
+           r->vendor == nv->pci_info.vendor_id && r->device == nv->pci_info.device_id &&
+           r->chip_id == 0x176u && r->architecture_bits == GA106_DMA_BITS &&
+           r->architecture_limit == (((NvU64)1 << GA106_DMA_BITS) - 1);
+}
+
+static void release_adapter(NekoNvAdapterRef *ref)
+{
+    if (!neko_nv_adapter_ref_release(ref)) neko_nv_adapter_lifetime_fault();
 }
 
 void NV_API_CALL nv_set_dma_address_size(nv_state_t *nv, NvU32 bits)
 {
-    if (!nv || !state_matches(nv, nv->dma_dev)) {
+    NekoNvAdapterRef ref = {0};
+    NekoNvAdapterView view = {0};
+    // The pointer itself is only an equality key until an exact hold.
+    if (!neko_nv_adapter_hold_native(nv, &ref)) {
         neko_nv_log("[nvidia] RM DMA width request without a native adapter state\n");
         return;
     }
-    nv_dma_device_t *dev = nv->dma_dev;
-    // As upstream osDmaSetAddressSize documents, initialization is serialized;
-    // no live mappings can be held before this domain service is implemented.
-    // Never report a usable OS mask and don't write a hardware configuration.
-    nv->dma_mask = 0;
-    if (!set_request(&dev->requested, dev->requirement.architecture_bits, bits))
-        neko_nv_log("[nvidia] invalid RM DMA width request\n");
-    else
-        neko_nv_log("[nvidia] RM DMA width recorded; platform domain unavailable\n");
+    int matched = 0, ok = 0;
+    if (neko_nv_adapter_ref_view(&ref, &view) && view.native == nv) {
+        neko_nv_dma_metadata_lock();
+        matched = state_matches(&view);
+        if (matched) {
+            nv_dma_device_t *dev = view.pending;
+            // Only the requested metadata is mutable while published.
+            // Do NOT overwrite even a zero operating mask; any nonzero
+            // mask or assigned IOVA domain is an incompatible owner state.
+            ok = set_request(&dev->requested, dev->requirement.architecture_bits, bits);
+        }
+        neko_nv_dma_metadata_unlock();
+    }
+    release_adapter(&ref);
+    if (!matched) neko_nv_log("[nvidia] RM DMA width request without a native adapter state\n");
+    else if (!ok) neko_nv_log("[nvidia] invalid RM DMA width request\n");
+    else neko_nv_log("[nvidia] RM DMA width recorded; platform domain unavailable\n");
 }
 
-NV_STATUS neko_nv_dma_attach_pending(nv_state_t *nv, NvU32 chip_id)
+NV_STATUS neko_nv_dma_prepare_pending(const NekoNvAdapterBuild *build, NvU32 chip_id)
 {
-    if (!nv || (nv->flags & NV_FLAG_CONTROL) || nv->dma_dev || nv->niso_dma_dev)
+    NekoNvAdapterView view = {0};
+    // Entirely private construction: no live callback acquisition or
+    // public raw nv access before the actual registry binds this owner.
+    if (!neko_nv_adapter_construct_view(build, &view) || view.pending || !unbound_native(&view))
         return NV_ERR_INVALID_STATE;
+    nv_state_t *nv = view.native;
+    if (nv->dma_dev) return NV_ERR_INVALID_STATE;
     NekoNvDmaRequirement requirement;
     if (!neko_nv_dma_report_ga106(nv->pci_info.domain, nv->pci_info.bus,
                                   nv->pci_info.slot, nv->pci_info.function,
@@ -146,35 +185,90 @@ NV_STATUS neko_nv_dma_attach_pending(nv_state_t *nv, NvU32 chip_id)
     portMemSet(dev, 0, sizeof(*dev));
     dev->native = nv;
     dev->requirement = requirement;
-    nv->dma_dev = dev;
-    // Mirror osinit.c's architecture-width request, but only record it. The
-    // actual upstream initialization cannot progress to its consumers until
-    // the kernel grants device ownership, aperture, and DMA mappings.
-    nv_set_dma_address_size(nv, requirement.architecture_bits);
-    if (!dev->requested.valid) {
-        neko_nv_dma_detach_pending(nv);
+    // Mirror osinit.c's actual architecture-width request directly in the
+    // private pending metadata. The live vendor setter is not used here.
+    if (!set_request(&dev->requested, requirement.architecture_bits, requirement.architecture_bits) ||
+        !neko_nv_adapter_bind_pending(build, dev)) {
+        portMemFree(dev); // never bound or exposed
         return NV_ERR_INVALID_STATE;
     }
+    // No fallible operation after exact registry binding. Terminal reclaim
+    // now owns this separate allocation, not the pending detach helper.
+    nv->dma_dev = dev;
     return NV_OK;
 }
 
-void neko_nv_dma_detach_pending(nv_state_t *nv)
+static int pending_request_held(const NekoNvAdapterView *view, uint32_t *bits, uint64_t *ceiling)
 {
-    if (!nv || !nv->dma_dev || nv->dma_dev->native != nv) return;
-    nv_dma_device_t *dev = nv->dma_dev;
-    nv->dma_dev = NULL;
-    nv->dma_mask = 0;
-    portMemFree(dev);
+    int ok = 0;
+    neko_nv_dma_metadata_lock();
+    if (state_matches(view)) {
+        const nv_dma_device_t *dev = view->pending;
+        if (dev->requested.valid) {
+            *bits = dev->requested.requestedBits;
+            *ceiling = dev->requested.ceiling;
+            ok = 1;
+        }
+    }
+    neko_nv_dma_metadata_unlock();
+    return ok;
+}
+
+int neko_nv_dma_prepared_request(const NekoNvAdapterBuild *build, uint32_t *bits, uint64_t *ceiling)
+{
+    NekoNvAdapterView view = {0};
+    if (!bits || !ceiling || !neko_nv_adapter_construct_view(build, &view)) return 0;
+    return pending_request_held(&view, bits, ceiling);
+}
+
+static int detach_metadata(const NekoNvAdapterView *view)
+{
+    int ok = 0;
+    // Actual constructing/terminal zero-reference ticket excludes live
+    // consumers. Require exact pending identity and unbound metadata; an
+    // invalid requested width alone is not a reason to leak a sound owner.
+    neko_nv_dma_metadata_lock();
+    if (state_matches(view)) {
+        nv_state_t *nv = view->native;
+        nv_dma_device_t *dev = view->pending;
+        nv->dma_dev = NULL;
+        *dev = (nv_dma_device_t){0};
+        ok = 1;
+    }
+    neko_nv_dma_metadata_unlock();
+    // Never portMemFree here. The registry retains the actual tombstone
+    // storage through every detach, then frees it exactly once at reclaim.
+    return ok;
+}
+
+int neko_nv_dma_detach_build(const NekoNvAdapterBuild *build)
+{
+    NekoNvAdapterView view = {0};
+    return neko_nv_adapter_construct_view(build, &view) && detach_metadata(&view);
+}
+
+int neko_nv_dma_detach_close(const NekoNvAdapterClose *close)
+{
+    NekoNvAdapterView view = {0};
+    return neko_nv_adapter_close_view(close, &view) && detach_metadata(&view);
 }
 
 int neko_nv_dma_pending_request(const nv_state_t *nv, uint32_t *bits, uint64_t *ceiling)
 {
-    if (!nv || !bits || !ceiling || !state_matches(nv, nv->dma_dev) ||
-        !nv->dma_dev->requested.valid || nv->dma_mask)
-        return 0;
-    *bits = nv->dma_dev->requested.requestedBits;
-    *ceiling = nv->dma_dev->requested.ceiling;
-    return 1;
+    NekoNvAdapterRef ref = {0};
+    NekoNvAdapterView view = {0};
+    if (!bits || !ceiling || !neko_nv_adapter_hold_native(nv, &ref)) return 0;
+    uint32_t requested;
+    uint64_t limit;
+    const int ok = neko_nv_adapter_ref_view(&ref, &view) && view.native == nv &&
+                   pending_request_held(&view, &requested, &limit) &&
+                   neko_nv_adapter_ref_current(&ref);
+    if (ok) {
+        *bits = requested;
+        *ceiling = limit;
+    }
+    release_adapter(&ref);
+    return ok;
 }
 
 typedef struct {
@@ -521,10 +615,12 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 count, NvU64 pageSize
     // low-4GiB CPU allocator is an independent prerequisite; it is NOT a
     // force_dma32_alloc/device address-size grant.
     if (nv) {
+        NekoNvAdapterRef ref = {0};
+        if (!neko_nv_adapter_hold_native(nv, &ref)) return NV_ERR_INVALID_DEVICE;
         void *pci_handle = NULL;
-        if (neko_nv_adapter_pci_provenance(nv, &pci_handle) != NEKO_NV_PCI_OK || !pci_handle)
-            return NV_ERR_INVALID_DEVICE;
-        return NV_ERR_NOT_READY;
+        const int known = neko_nv_adapter_ref_pci(&ref, &pci_handle) == NEKO_NV_PCI_OK && pci_handle;
+        release_adapter(&ref);
+        return known ? NV_ERR_NOT_READY : NV_ERR_INVALID_DEVICE;
     }
     if (pageSize != os_page_size || cache != NV_MEMORY_CACHED || node != -1 || unencrypted)
         return NV_ERR_NOT_SUPPORTED;
@@ -715,6 +811,26 @@ int neko_nv_mapping_cpu_frame(void *handle, void *address, void *mapping,
     return 1;
 }
 
+// This is a truthful unavailable device-bound service, not a translation.
+// An unknown raw pointer is rejected by the actual registry before reading
+// any descriptor field. Valid pending metadata still has no DMA aperture.
+static NV_STATUS pending_dma_status(nv_dma_device_t *dev)
+{
+    if (!dev) return NV_ERR_NOT_READY;
+    NekoNvAdapterRef ref = {0};
+    NekoNvAdapterView view = {0};
+    if (!neko_nv_adapter_hold_dma(dev, &ref)) return NV_ERR_INVALID_DEVICE;
+    NV_STATUS status = NV_ERR_NOT_READY;
+    if (neko_nv_adapter_ref_view(&ref, &view)) {
+        neko_nv_dma_metadata_lock();
+        if (view.pending != dev || !state_matches(&view) || !dev->requested.valid)
+            status = NV_ERR_INVALID_STATE;
+        neko_nv_dma_metadata_unlock();
+    }
+    release_adapter(&ref);
+    return status;
+}
+
 NV_STATUS NV_API_CALL nv_dma_map_alloc(nv_dma_device_t *dev, NvU64 count, NvU64 *addresses,
                                         NvBool contiguous, NvBool readOnly, void **handle)
 {
@@ -724,13 +840,10 @@ NV_STATUS NV_API_CALL nv_dma_map_alloc(nv_dma_device_t *dev, NvU64 count, NvU64 
     int valid = a && count == a->count && contiguous == a->contiguous;
     neko_nv_page_registry_unlock();
     if (!valid) return NV_ERR_INVALID_ARGUMENT;
-    if (readOnly) return NV_ERR_NOT_SUPPORTED;
-    // A valid requested width or a PCI probe is not a DMA grant. No DMAR/
-    // IVRS/IOMMU domain service or device ownership exists yet, so no mapping
-    // may overwrite the caller's page array or the original allocation handle.
-    if (dev && dev->native && (!state_matches(dev->native, dev) || !dev->requested.valid))
-        return NV_ERR_INVALID_STATE;
-    return NV_ERR_NOT_READY;
+    // A valid requested width or PCI probe is not a DMA grant. No device
+    // mapping may overwrite the page array or original allocation handle.
+    if (dev) return pending_dma_status(dev);
+    return readOnly ? NV_ERR_NOT_SUPPORTED : NV_ERR_NOT_READY;
 }
 
 NV_STATUS NV_API_CALL nv_dma_unmap_alloc(nv_dma_device_t *dev, NvU64 count,
@@ -738,7 +851,7 @@ NV_STATUS NV_API_CALL nv_dma_unmap_alloc(nv_dma_device_t *dev, NvU64 count,
 {
     if (!handle || !*handle || !addresses || !count) return NV_ERR_INVALID_ARGUMENT;
     // No device-bound mapping can be created without a platform DMA grant.
-    return NV_ERR_NOT_READY;
+    return pending_dma_status(dev);
 }
 
 // Exercise the shared width/intersection/range rules with physical host RAM
@@ -802,11 +915,12 @@ static int check_constraints(void)
     NekoNvDmaRequirement report;
     uint32_t pendingBits = 123;
     uint64_t pendingCeiling = 456;
-    if (neko_nv_dma_attach_pending(NULL, 0x176u) != NV_ERR_INVALID_STATE ||
+    if (neko_nv_dma_prepare_pending(NULL, 0x176u) != NV_ERR_INVALID_STATE ||
+        neko_nv_dma_prepared_request(NULL, &pendingBits, &pendingCeiling) ||
         neko_nv_dma_pending_request(NULL, &pendingBits, &pendingCeiling) ||
+        neko_nv_dma_detach_build(NULL) || neko_nv_dma_detach_close(NULL) ||
         pendingBits != 123 || pendingCeiling != 456)
         return 0;
-    neko_nv_dma_detach_pending(NULL);
     // Invalid BDF and invalid chip checks use actual report validation, not
     // a dummy adapter masquerading as an identified GPU.
     if (neko_nv_dma_report_ga106(0x10000u, 0, 0, 0, 0x176u, &report) ||
@@ -915,14 +1029,16 @@ static int check_pages(NvBool contiguous)
     if (nv_alloc_kernel_mapping(NULL, owner, 2, 1, os_page_size, &bad) ||
         nv_alloc_kernel_mapping(NULL, owner, 0, 0, ~(NvU64)0, &bad)) goto done;
     void *candidate = owner;
-    // No actual RM device, and no DMA grant on a pending descriptor. The
-    // real ABI must leave all inputs untouched, not hand out CPU addresses.
-    nv_dma_device_t pending = {0};
+    // No actual RM device. A real nonmember object is NOT a pending
+    // descriptor; neither a NULL device nor that foreign identity may
+    // change the original allocation/CPU metadata or grant addresses.
+    nv_dma_device_t nonmember = {0};
     if (nv_dma_map_alloc(NULL, 3, addresses, contiguous, NV_FALSE, &candidate) !=
             NV_ERR_NOT_READY ||
-        nv_dma_map_alloc(&pending, 3, addresses, contiguous, NV_FALSE, &candidate) !=
-            NV_ERR_NOT_READY ||
-        nv_dma_unmap_alloc(&pending, 3, addresses, &candidate) != NV_ERR_NOT_READY ||
+        nv_dma_map_alloc(&nonmember, 3, addresses, contiguous, NV_FALSE, &candidate) !=
+            NV_ERR_INVALID_DEVICE ||
+        nv_dma_unmap_alloc(&nonmember, 3, addresses, &candidate) != NV_ERR_INVALID_DEVICE ||
+        nv_dma_unmap_alloc(NULL, 3, addresses, &candidate) != NV_ERR_NOT_READY ||
         candidate != owner || addresses[0] != 1 || addresses[1] != 2 || addresses[2] != 3)
         goto done;
     domain.aperture.last = pte[0] + os_page_size - 2;

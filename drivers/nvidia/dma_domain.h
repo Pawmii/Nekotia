@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "adapter_lifetime.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,13 +28,17 @@ int neko_nv_dma_report_ga106(uint32_t domain, uint8_t bus, uint8_t slot, uint8_t
                              uint32_t chip_id, NekoNvDmaRequirement *out);
 
 #ifdef _NV_H_
-// C-only native adapter helpers. The state must come from a real identified
-// PCI function. NV_OK here means a pending request record was allocated and
-// initialized, NOT hardware ownership or a successful DMA domain setup.
-NV_STATUS neko_nv_dma_attach_pending(nv_state_t *nv, NvU32 chip_id);
-void neko_nv_dma_detach_pending(nv_state_t *nv);
-// Requested bit width and hardware/width intersection ceiling; no operating
-// DMA aperture can be queried until the native domain service exists.
+// Private adapter constructor/retirement receipts only. Prepare binds the
+// actual separate allocated pending owner to the Constructing registry
+// before assigning nv->dma_dev; NV_OK is metadata, never a DMA grant.
+// Detach invalidates exactly that metadata, but DOES NOT free its storage:
+// actual private abort/terminal zero-ticket registry reclaim owns the free.
+NV_STATUS neko_nv_dma_prepare_pending(const NekoNvAdapterBuild *build, NvU32 chip_id);
+int neko_nv_dma_prepared_request(const NekoNvAdapterBuild *build, uint32_t *bits, uint64_t *ceiling);
+int neko_nv_dma_detach_build(const NekoNvAdapterBuild *build);
+int neko_nv_dma_detach_close(const NekoNvAdapterClose *close);
+// Live request only: acquire exact native registry identity before reading
+// it. Return requested width/intersection ceiling, never an operating mask.
 int neko_nv_dma_pending_request(const nv_state_t *nv, uint32_t *bits, uint64_t *ceiling);
 #endif
 

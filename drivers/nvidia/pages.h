@@ -50,6 +50,10 @@ uint32_t neko_nv_compound_pages(uint32_t count, int contiguous);
 // allocate/free PMM backing or call VMM while holding this lock.
 void neko_nv_page_registry_lock(void);
 void neko_nv_page_registry_unlock(void);
+// Separate native lock for the actual pending adapter width metadata.
+// Never take registry/PCI/display/allocator locks or log while held.
+void neko_nv_dma_metadata_lock(void);
+void neko_nv_dma_metadata_unlock(void);
 // Snapshot of published allocator-backed system RAM, not GPU VRAM or a
 // general system memory-availability report. In-flight returns to PMM are
 // not a reusable page pool. The direct-release allocator retains no idle

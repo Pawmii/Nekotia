@@ -23,6 +23,7 @@ struct Range {
 };
 sync::SpinLock lock{};
 sync::SpinLock registry_lock{};
+sync::SpinLock dma_metadata_lock{}; // pending request metadata only, never CPU backing
 Range* ranges;
 uint64_t next_identity = 1; // under lock; exhaustion refuses, never recycles
 
@@ -59,6 +60,8 @@ extern "C" uint32_t neko_nv_compound_pages(uint32_t count, int contiguous) {
 }
 extern "C" void neko_nv_page_registry_lock() { registry_lock.lock(); }
 extern "C" void neko_nv_page_registry_unlock() { registry_lock.unlock(); }
+extern "C" void neko_nv_dma_metadata_lock() { dma_metadata_lock.lock(); }
+extern "C" void neko_nv_dma_metadata_unlock() { dma_metadata_lock.unlock(); }
 
 extern "C" int neko_nv_backing_acquire(const void* owner, uint32_t count, int contiguous,
                                        int low_only, NekoNvBacking* out) {

@@ -40,22 +40,31 @@ static int belongs(const nv_state_t *nv, const struct NekoNvScreenSnapshot *s)
             in_aperture(s->physical, s->bytes, &nv->bars[NV_GPU_BAR_INDEX_IMEM], IMEM_CONSOLE_OFFSET));
 }
 
-static int live_state(nv_state_t *nv)
+static int same_screen(const struct NekoNvScreenSnapshot *a, const struct NekoNvScreenSnapshot *b)
 {
-    if (!nv || !nv->os_state || !nv->handle ||
-        nv->pci_info.vendor_id != 0x10de || nv->pci_info.device_id != 0x2504)
-        return 0;
-    // Registry identity and a fresh read-only PCI snapshot from the native
-    // adapter layer. Its lifetime is serialized by module load/diagnostics.
-    struct NekoNvAdapterState *state = nv->os_state;
-    return neko_nv_adapter_native(state) == nv && neko_nv_adapter_state_check(state);
+    return a->state == b->state && a->width == b->width && a->height == b->height &&
+           a->pitch == b->pitch && a->depth == b->depth &&
+           a->physical == b->physical && a->bytes == b->bytes;
 }
 
-static int attributable(nv_state_t *nv, const struct NekoNvScreenSnapshot *s)
+static int attributable(const NekoNvAdapterRef *ref, const struct NekoNvScreenSnapshot *s)
 {
-    return live_state(nv) && belongs(nv, s) &&
-           neko_nv_screen_unique(nv->pci_info.domain, nv->pci_info.bus, nv->pci_info.slot,
-                                  nv->pci_info.function, s->physical, s->bytes);
+    NekoNvAdapterView view = {0};
+    // Only an already held real adapter view supplies a native pointer.
+    // Fresh PCI/BAR provenance precedes every screen attribution, while
+    // the held ticket spans the complete checks and copy.
+    if (!neko_nv_adapter_ref_view(ref, &view) || !view.native ||
+        !neko_nv_adapter_ref_state_check(ref)) return 0;
+    const nv_state_t *nv = view.native;
+    if (!belongs(nv, s) ||
+        !neko_nv_screen_unique(nv->pci_info.domain, nv->pci_info.bus, nv->pci_info.slot,
+                               nv->pci_info.function, s->physical, s->bytes)) return 0;
+    // Reject an observed display replacement or geometry change while
+    // checking the PCI inventory. This is still only point-in-time
+    // framebuffer metadata, not a live scanout or display-owner lease.
+    struct NekoNvScreenSnapshot current;
+    neko_nv_screen_snapshot(&current);
+    return same_screen(s, &current) && neko_nv_adapter_ref_current(ref);
 }
 
 void NV_API_CALL nv_get_screen_info(nv_state_t *nv, NvU64 *physical, NvU32 *width, NvU32 *height,
@@ -70,15 +79,20 @@ void NV_API_CALL nv_get_screen_info(nv_state_t *nv, NvU64 *physical, NvU32 *widt
     if (pitch) *pitch = 0;
     if (size) *size = 0;
     if (!physical || !width || !height || !depth || !pitch || !size) return;
+    NekoNvAdapterRef ref = {0};
+    // Do not even inspect a raw nv->os_state or BAR before real membership.
+    if (!neko_nv_adapter_hold_native(nv, &ref)) return;
     struct NekoNvScreenSnapshot s;
     neko_nv_screen_snapshot(&s);
-    if (!attributable(nv, &s)) return;
-    *physical = s.physical;
-    *width = s.width;
-    *height = s.height;
-    *depth = s.depth;
-    *pitch = s.pitch;
-    *size = s.bytes;
+    if (attributable(&ref, &s)) {
+        *physical = s.physical;
+        *width = s.width;
+        *height = s.height;
+        *depth = s.depth;
+        *pitch = s.pitch;
+        *size = s.bytes;
+    }
+    if (!neko_nv_adapter_ref_release(&ref)) neko_nv_adapter_lifetime_fault();
 }
 
 static int outputs_equal(nv_state_t *nv, const struct NekoNvScreenSnapshot *expected)
@@ -161,9 +175,17 @@ int neko_nv_screen_check(void)
 
 int neko_nv_screen_check_adapter(struct NekoNvAdapterState *adapter)
 {
-    nv_state_t *nv = neko_nv_adapter_native(adapter);
-    if (!live_state(nv)) return 0;
-    struct NekoNvScreenSnapshot s;
-    neko_nv_screen_snapshot(&s);
-    return outputs_equal(nv, attributable(nv, &s) ? &s : NULL);
+    NekoNvAdapterRef ref = {0};
+    NekoNvAdapterView view = {0};
+    if (!neko_nv_adapter_hold_state(adapter, &ref)) return 0;
+    int ok = 0;
+    if (neko_nv_adapter_ref_view(&ref, &view) && view.native &&
+        neko_nv_adapter_ref_state_check(&ref)) {
+        struct NekoNvScreenSnapshot s;
+        neko_nv_screen_snapshot(&s);
+        ok = outputs_equal(view.native, attributable(&ref, &s) ? &s : NULL) &&
+             neko_nv_adapter_ref_current(&ref);
+    }
+    if (!neko_nv_adapter_ref_release(&ref)) neko_nv_adapter_lifetime_fault();
+    return ok;
 }
