@@ -2,12 +2,15 @@
 """Source-bound native system memory-export cache storage lifecycle.
 
 Only the two actual cache storage fields participate in the typed helper.
-The separate real export-client constructor, counter, access rules, NVOC
-class and all actual system initialization stay upstream. The original
+The actual export-client AllocWithHandle/Free operations, counter, access
+rules, NVOC classes and resource catalogue remain upstream. The original
 osRmInitRm failure boundary (also used by the raw OS-init audit) is intact.
 A private typed empty fixture never publishes or constructs OBJSYS.
 The subsequent raw-only early child-failure ownership correction does not
-change later startup/rollback or execute the full system constructor.
+change earlier ownership. Raw-only late failure after successful RMAPI
+initialization also preserves actual exclusive startup ownership through
+verified export-client and parent retirement. The full startup gate is
+intentionally unresolved; no full system construction is executed.
 """
 import argparse
 import hashlib
@@ -35,6 +38,36 @@ EVIDENCE = {
     # Actual nv.h selected by the native vendor compile include order.
     "arch/nvalloc/unix/include/nv.h": "3af6bbd7e441bc4b7de6c3ae01651f6e5044aa96198c281d11c09062e61443d8",
     "../../kernel-open/common/inc/nv.h": "d662d734a90790fbdf0a2ae2562ab06fb31427f6c3e8f3aca89ae74fcc42f75a",
+    # Raw late failure: actual kernel-client allocation/free and reached parent stages.
+    "src/kernel/rmapi/rmapi_finn.c": "145093f64a5f05eceef22945e68076f96b89ffea7e76f3a8780f238664a1e0b9",
+    "src/kernel/rmapi/client_resource.c": "47242cc34a3243996de7307bbc5c917a1f81361db7c43cf5065722ed55805c8a",
+    "src/libraries/resserv/src/rs_resource.c": "3d12bd6b6fe779c96820536bd2191baacbdf77499c95399912b30683739068e0",
+    "inc/kernel/rmapi/client_resource.h": "20cf555a8f3d1b6ded94cb0721ca2796e3e8f4c98d67a2f10730513893aa6b94",
+    "inc/libraries/containers/map.h": "a558fd93b36e8dfbd64d8ec6d54643b762cb499ff92aeb7de646cd6daebfc4a2",
+    "src/kernel/rmapi/rmapi.c": "3d58ca588e3724726c0f8c896e2f23b83d4e0a0fed95ea6aa72de521f9061146",
+    "src/kernel/rmapi/alloc_free.c": "8286269c4e0976e412edb49d26ed01012c5b97549e4b714843824fefea2c4e2a",
+    "src/kernel/rmapi/client.c": "354fe72957311759894dde4a68f566f811b39d17717fa58c0a82e57f5e94a347",
+    "src/kernel/rmapi/param_copy.c": "dc531fc5b24ed724034d5550ab9ef35bb83e763d6186d8faef6170ba01933dc5",
+    "src/kernel/rmapi/entry_points.h": "0ab351520f42e7dc9006bd57cc4b69faa9da501dd093adb6c85c611caefa8177",
+    "src/kernel/rmapi/resource_list.h": "016712d5f7f8af20ca9a02caefe22e39200872b7a055ceb773bfc23a9b688235",
+    "src/libraries/resserv/src/rs_server.c": "05686ef2fd24b3744c958b6ff0826376cfef42d64076243eda1b2c22c5c5f48d",
+    "src/libraries/resserv/src/rs_client.c": "84d19974a66cedc86d828bafc000e551b9db15412a4266a262734f4f1565636c",
+    "generated/g_rs_server_nvoc.h": "2fcdb72126a3c3962dd7a269b8115e3f2c342293a9b08ec208076ecc275d9086",
+    "generated/g_rs_client_nvoc.h": "e5ed7021efc08b87c090ee4c8aacbdb571310542841cbee6427960212783d53a",
+    "generated/g_rs_resource_nvoc.h": "f55109769342a8531ffcd322e1b430be99ef63e495ae3de51f48cb582fef0695",
+    "generated/g_client_nvoc.h": "6141d1de010537e6590afe4bd8990ec28cddd2eb55d83d0bdd763816c1fd08db",
+    "generated/g_client_resource_nvoc.h": "2f157322c7a1fdbe0fbef73f86816c24d3d57fd785e661680a2af66dbe452857",
+    "generated/g_resserv_nvoc.h": "8e68935bd6fb1544e494070b1c1c1203c716431d7bc4773528007ed3f96e032e",
+    "src/kernel/diagnostics/op_event_log.c": "e7f1d04005b56a6e0b206e036b1e36315c86eaa50c4d7b99edf425514b5b5aa0",
+    "src/kernel/core/thread_state.c": "bf8738910a40463632d1ffb42d63689318152858e228ca9376b6d3ddbba569de",
+    "src/kernel/core/locks_common.c": "ad3b81b1a07b7248d894439ed4e749c3a6b28b9c6b9391e93407c1b5dd08a5f0",
+    "src/kernel/core/locks.c": "5fe7602495678926921119c3c69a03b4febc243fc53e7e52000bc661a3a5ee62",
+    "arch/nvalloc/unix/src/osinit.c": "5553d4ec16eccf46a1a3da16b0396e576ffd3c5bb7073a66b73c0c863a780847",
+    "arch/nvalloc/unix/src/registry.c": "aaf57cff951cf235a9a1a0a62592a00f1b8f08157a74b4f1b738d8180c908485",
+    "arch/nvalloc/unix/include/osapi.h": "1b022b455f5cba3c3f51b65ba3f33a09200ad81c5105b49ccc0de4da1ba4c902",
+    "src/libraries/containers/list.c": "3758b82c26dd95daa47be41a6bbe9ffb690b417d1599182b5fdc77fd6e298edc",
+    "inc/libraries/containers/list.h": "1a9d50463b9356fd4e90feda7412e02b9577b07c9e232c8f218da0c037bc58d2",
+    "inc/libraries/containers/multimap.h": "9425b606882c48d145652a99ba83cdc2e1155f49979eea08b05a028d4df1502e",
 }
 
 
@@ -340,6 +373,425 @@ int neko_nv_sys_export_cache_fixture_free(void)
         return status;
     }""",
             "raw-only early child failure retires actual owned children/capability descendants before original status return")
+    # The future native loader must keep this real owner receipt from
+    # actual generated SYS construction through all late rollback/return.
+    # No satisfying provider exists in the signed probe or this derivative.
+    replace('#include "caps_os.h"\n',
+            '#include "caps_os.h"\n#include "rmapi_lock_boot.h"\n'
+            '#include "rmapi_cache_os.h"\n#include "server_boot.h"\n'
+            '#include "registry_boot.h"\n#include "native_init_patch.h"\n'
+            '#include "gpu_lock_boot.h"\n#include "rm_locks_boot.h"\n'
+            '#include "oplog_boot.h"\n#include "rmapi/client_resource.h"\n'
+            '#include "rmapi/rmapi.h"\n#include "src/kernel/rmapi/entry_points.h"\n'
+            '#include <osapi.h>\n',
+            "raw late actual owner, parent and upstream API declarations")
+    replace("""    g_pSys = pSys;
+
+    RMTRACE_INIT();""",
+            """    if (!pSys || !neko_nv_full_rm_startup_exclusive(pSys))
+    {
+        NV_ASSERT_FAILED("full system startup-exclusive owner absent");
+        neko_nv_bugcheck(NV_ERR_INVALID_STATE);
+    }
+    g_pSys = pSys;
+
+    RMTRACE_INIT();""",
+            "raw constructor requires future actual startup-exclusive receipt before mutation")
+    replace("""    NV_STATUS          status;
+    NvU32              sec = 0;
+    NvU32              uSec = 0;""",
+            """    NV_STATUS          status;
+    NvU32              sec = 0;
+    NvU32              uSec = 0;
+    uint64_t           registryGeneration = 0;
+    NvBool             exportCacheOwned = NV_FALSE;
+    NvBool             exportClientOwned = NV_FALSE;""",
+            "local receipts for actual successful late export stages")
+    replace("""    status = osRmInitRm();
+    if (status != NV_OK)
+        goto failed;
+
+    _sysNvSwitchDetection(pSys);""",
+            """    // The full OS stage creates its own global registry. Never
+    // adopt a previously live registry or manufacture a generation.
+    if (!neko_nv_full_rm_startup_exclusive(pSys) || g_pSys != pSys ||
+        !neko_nv_registry_native_idle())
+    {
+        NV_ASSERT_FAILED("system OS stage requires actual cold registry");
+        neko_nv_bugcheck(NV_ERR_INVALID_STATE);
+    }
+    status = osRmInitRm();
+    if (status != NV_OK)
+        goto failed;
+
+    registryGeneration = neko_nv_registry_native_generation();
+    if (!registryGeneration || !neko_nv_full_rm_startup_exclusive(pSys) ||
+        g_pSys != pSys)
+    {
+        NV_ASSERT_FAILED("system OS stage lost actual registry owner");
+        neko_nv_bugcheck(NV_ERR_INVALID_STATE);
+    }
+
+    _sysNvSwitchDetection(pSys);""",
+            "capture actual registry generation only after original OS success")
+
+    replace("""static NV_STATUS
+_sysInitMemExportClient(OBJSYS *pSys)
+{
+    RM_API *pRmApi;
+    NV_STATUS status;
+
+    // Acquire lock to keep rmapiGetInterface() happy.
+    status = rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_INIT);
+    if (status != NV_OK)
+        return status;
+
+    pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
+
+    status = pRmApi->AllocWithHandle(pRmApi, NV01_NULL_OBJECT,
+                                     NV01_NULL_OBJECT, NV01_NULL_OBJECT,
+                                     NV01_ROOT, &pSys->hSysMemExportClient,
+                                     sizeof(pSys->hSysMemExportClient));
+
+    rmapiLockRelease();
+
+    return status;
+}""",
+            """// These are private late-startup observations only. A zero-GPU
+// acquisition is not exclusion: the real future loader must already
+// close all asynchronous producers and preserve the exact SYS receipt.
+static NvBool _nativeLateSysOwner(OBJSYS *pSys, uint64_t generation)
+{
+    return pSys && g_pSys == pSys && generation &&
+           neko_nv_full_rm_startup_exclusive(pSys) &&
+           neko_nv_registry_native_generation() == generation &&
+           portIsInitialized() && neko_nv_can_sleep();
+}
+
+static NvBool _nativeLateSysParents(OBJSYS *pSys, uint64_t generation)
+{
+    return _nativeLateSysOwner(pSys, generation) &&
+           neko_nv_tls_native_ready() && neko_nv_thread_native_ready() &&
+           neko_nv_rm_locks_native_owned() && neko_nv_gpu_lock_native_empty_ready();
+}
+
+static void _nativeLateSysInvalid(void)
+{
+    NV_ASSERT_FAILED("actual late SYS startup ownership inconsistent or uncertain");
+    neko_nv_bugcheck(NV_ERR_INVALID_STATE);
+}
+
+static RM_API *_nativeExportApi(void)
+{
+    RM_API *pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
+    if (!pRmApi || !pRmApi->bHasDefaultSecInfo ||
+        pRmApi->defaultSecInfo.privLevel != RS_PRIV_LEVEL_KERNEL ||
+        pRmApi->defaultSecInfo.paramLocation != PARAM_LOCATION_KERNEL ||
+        pRmApi->defaultSecInfo.clientOSInfo || pRmApi->defaultSecInfo.pProcessToken ||
+        !pRmApi->bTlsInternal || !pRmApi->bApiLockInternal || !pRmApi->bGpuLockInternal ||
+        pRmApi->AllocWithHandle != rmapiAllocWithHandle || pRmApi->Free != rmapiFree)
+        _nativeLateSysInvalid();
+    return pRmApi;
+}
+
+static NvBool _nativeSoleExportClient(OBJSYS *pSys, uint64_t generation)
+{
+    // Same startup-exclusive owner and genuine API writer throughout:
+    // no assumption that empty GPU-lock masks protect the side containers.
+    if (!_nativeLateSysParents(pSys, generation) || !rmapiLockIsWriteOwner() ||
+        !neko_nv_rmapi_cache_native_empty_owned() || !g_resServ.bConstructed ||
+        !g_resServ.pAllocator || !g_resServ.pClientSortedList ||
+        !g_resServ.pClientListLock || g_resServ.bPerClientLockDisabled ||
+        serverGetClientCount(&g_resServ) != 1 || serverGetResourceCount(&g_resServ) != 1)
+        return NV_FALSE;
+    NvHandle h = pSys->hSysMemExportClient;
+    if (!h || !serverIsClientInternal(&g_resServ, h))
+        return NV_FALSE;
+
+    // Actual complete bucket inventory and sole live, unheld client entry.
+    // Check list geometry before obtaining the typed pointer.
+    CLIENT_ENTRY *pEntry = NULL;
+    for (NvU32 i = 0; i < RS_CLIENT_HANDLE_BUCKET_COUNT; ++i)
+    {
+        RsClientList *pBucket = &g_resServ.pClientSortedList[i];
+        if (pBucket->real.base.nodeOffset != NV_OFFSETOF(CLIENT_ENTRY, node))
+            return NV_FALSE;
+        if (i != (h & RS_CLIENT_HANDLE_BUCKET_MASK))
+        {
+            if (pBucket->real.base.pHead || pBucket->real.base.pTail ||
+                pBucket->real.base.count)
+                return NV_FALSE;
+            continue;
+        }
+        if (pBucket->real.base.count != 1 || !pBucket->real.base.pHead ||
+            pBucket->real.base.pHead != pBucket->real.base.pTail)
+            return NV_FALSE;
+        pEntry = listHead(pBucket);
+        if (!pEntry || pEntry->node.pPrev || pEntry->node.pNext ||
+            pEntry->hClient != h || !pEntry->pLock || !pEntry->pClient ||
+            pEntry->bPendingFree || pEntry->refCount != 1 ||
+            pEntry->lockOwnerTid != ~(NvU64)0 || pEntry->lockReadOwnerCnt)
+            return NV_FALSE;
+    }
+
+    RsClient *pClient = NULL;
+    if (!pEntry || serverGetClientUnderLock(&g_resServ, h, &pClient) != NV_OK ||
+        pClient != pEntry->pClient || pClient->hClient != h ||
+        pClient->type != CLIENT_TYPE_KERNEL || !pClient->bActive || pClient->bDisabled ||
+        pClient->pAllocator != g_resServ.pAllocator ||
+        pClient->resourceMap.real.pAllocator != g_resServ.pAllocator ||
+        pClient->resourceMap.real.valueSize != sizeof(RsResourceRef) ||
+        pClient->resourceMap.real.base.nodeOffset != (NvS32)(0 - sizeof(MapNode)) ||
+        !pClient->resourceMap.real.base.pRoot || mapCount(&pClient->resourceMap) != 1)
+        return NV_FALSE;
+    RmClient *pRmClient = dynamicCast(pClient, RmClient);
+    if (!pRmClient || pRmClient->cachedPrivilege != RS_PRIV_LEVEL_KERNEL ||
+        !(pRmClient->Flags & RMAPI_CLIENT_FLAG_RM_INTERNAL_CLIENT) ||
+        pRmClient->bIsRootNonPriv || pRmClient->pOSInfo || pRmClient->pUserInfo ||
+        pRmClient->pSecurityToken)
+        return NV_FALSE;
+
+    RsResourceRef *pRef = NULL;
+    if (clientGetResourceRef(pClient, h, &pRef) != NV_OK || !pRef ||
+        pRef->pClient != pClient || pRef->hResource != h || pRef->pParentRef ||
+        pRef->depth || pRef->childRefMap.base.pRoot || pRef->childRefMap.base.count ||
+        pRef->externalClassId != NV01_ROOT || pRef->internalClassId != classId(RmClientResource) ||
+        (pRef->flags & RS_RESOURCE_REF_INVALIDATED) || !pRef->pResource ||
+        pRef->pResource->pResourceRef != pRef ||
+        !dynamicCast(pRef->pResource, RmClientResource))
+        return NV_FALSE;
+
+    // The real pinned kernel client registers key 0 even for NULL OSInfo.
+    // Observe only the exact actual sole shadow entry, never assume empty
+    // item count also proves absence of residual submaps.
+    PORT_MEM_ALLOCATOR *pAllocator = g_resServ.pAllocator;
+    const NonIntrusiveList *pShadow = &g_clientListBehindGpusLock.real;
+    const NonIntrusiveList *pUsers = &g_userInfoList.real;
+    const MultimapBase *pMap = &g_osInfoList.real.base;
+    if (pShadow->pAllocator != pAllocator || pShadow->valueSize != sizeof(RmClient *) ||
+        pShadow->base.nodeOffset != (NvS32)(0 - sizeof(ListNode)) ||
+        pShadow->base.count != 1 || !pShadow->base.pHead ||
+        pShadow->base.pHead != pShadow->base.pTail ||
+        pShadow->base.pHead->pPrev || pShadow->base.pHead->pNext ||
+        pUsers->pAllocator != pAllocator || pUsers->valueSize != sizeof(UserInfo *) ||
+        pUsers->base.nodeOffset != (NvS32)(0 - sizeof(ListNode)) ||
+        pUsers->base.count || pUsers->base.pHead || pUsers->base.pTail ||
+        pMap->map.pAllocator != pAllocator ||
+        pMap->map.valueSize != sizeof(OsInfoMapSubmap) ||
+        pMap->map.base.nodeOffset != (NvS32)(0 - sizeof(MapNode)) ||
+        pMap->multimapNodeOffset != NV_OFFSETOF(OsInfoMapLeaf, node) ||
+        pMap->itemSize != sizeof(RmClient *) || !pMap->map.base.pRoot ||
+        multimapCountSubmaps(&g_osInfoList) != 1 ||
+        multimapCountItems(&g_osInfoList) != 1)
+        return NV_FALSE;
+    RmClient **ppShadow = listHead(&g_clientListBehindGpusLock);
+    OsInfoMapSubmap *pSubmap = multimapFindSubmap(&g_osInfoList, 0);
+    if (!ppShadow || *ppShadow != pRmClient || !pSubmap ||
+        pSubmap->real.base.nodeOffset != NV_OFFSETOF(OsInfoMapLeaf, node.submapNode) ||
+        !pSubmap->real.base.pRoot ||
+        multimapCountSubmapItems(&g_osInfoList, pSubmap) != 1)
+        return NV_FALSE;
+    RmClient **ppOs = multimapFindItem(&g_osInfoList, 0, h);
+    return ppOs && *ppOs == pRmClient && _nativeLateSysParents(pSys, generation) &&
+           rmapiLockIsWriteOwner();
+}
+
+static NV_STATUS
+_sysInitMemExportClient(OBJSYS *pSys, uint64_t generation)
+{
+    if (!_nativeLateSysParents(pSys, generation) || pSys->hSysMemExportClient ||
+        !neko_nv_rmapi_empty_owned(pSys) || rmapiLockIsOwner())
+        _nativeLateSysInvalid();
+
+    // Original genuine API lock and exact internal kernel AllocWithHandle.
+    NV_STATUS status = rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_INIT);
+    if (status != NV_OK)
+    {
+        if (!_nativeLateSysParents(pSys, generation) || rmapiLockIsOwner() ||
+            !neko_nv_rmapi_empty_owned(pSys))
+            _nativeLateSysInvalid();
+        return status;
+    }
+    if (!rmapiLockIsWriteOwner() || !neko_nv_rmapi_empty_owned(pSys))
+        _nativeLateSysInvalid();
+
+    RM_API *pRmApi = _nativeExportApi();
+    status = pRmApi->AllocWithHandle(pRmApi, NV01_NULL_OBJECT,
+                                     NV01_NULL_OBJECT, NV01_NULL_OBJECT,
+                                     NV01_ROOT, &pSys->hSysMemExportClient,
+                                     sizeof(pSys->hSysMemExportClient));
+    if (status == NV_OK)
+    {
+        if (!_nativeSoleExportClient(pSys, generation))
+            _nativeLateSysInvalid();
+    }
+    else
+    {
+        // The real kernel parameter is written before client proxy/bucket
+        // publication completes. A failed status or nonzero scalar alone
+        // cannot be a receipt. Clear it only after actual full absence.
+        if (!_nativeLateSysParents(pSys, generation) || !rmapiLockIsWriteOwner() ||
+            !neko_nv_rmapi_empty_owned(pSys))
+            _nativeLateSysInvalid();
+        pSys->hSysMemExportClient = 0;
+    }
+    rmapiLockRelease();
+    if (!_nativeLateSysParents(pSys, generation) || rmapiLockIsOwner())
+        _nativeLateSysInvalid();
+    return status;
+}
+
+static void _nativeRetireLateExportClient(OBJSYS *pSys, uint64_t generation)
+{
+    if (!_nativeLateSysParents(pSys, generation) || !pSys->hSysMemExportClient ||
+        rmapiLockIsOwner())
+        _nativeLateSysInvalid();
+    NV_STATUS status = rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_DESTROY);
+    if (status != NV_OK || !_nativeSoleExportClient(pSys, generation))
+        _nativeLateSysInvalid();
+
+    // Only the actual sole successful startup client. Preserve its handle
+    // and parents if the real Free result or structural absence is uncertain.
+    RM_API *pRmApi = _nativeExportApi();
+    NvHandle h = pSys->hSysMemExportClient;
+    status = pRmApi->Free(pRmApi, h, h);
+    if (status != NV_OK || pSys->hSysMemExportClient != h ||
+        !_nativeLateSysParents(pSys, generation) || !rmapiLockIsWriteOwner() ||
+        !neko_nv_rmapi_empty_owned(pSys))
+        _nativeLateSysInvalid();
+    pSys->hSysMemExportClient = 0;
+    rmapiLockRelease();
+    if (!_nativeLateSysParents(pSys, generation) || rmapiLockIsOwner())
+        _nativeLateSysInvalid();
+}""",
+            "actual exclusive internal root allocation and late checked release, never infer ownership from a scalar")
+    replace("""    status = rmapiInitialize();
+    if (status != NV_OK)
+        goto failed;
+
+    status = _sysInitMemExportCache(pSys);
+    if (status != NV_OK)
+        goto failed;
+
+    status = _sysInitMemExportClient(pSys);
+    if (status != NV_OK)
+        goto failed;
+
+    status = opEventLogConstruct();
+    if (status != NV_OK)
+        goto failed;
+
+    bindataInitialize();
+
+    return NV_OK;
+
+failed:""",
+            """    status = rmapiInitialize();
+    if (status != NV_OK)
+        goto failed;
+
+    // Only after actual RMAPI success does this late rollback route own
+    // the initialized server. Never consume a prior event-log owner.
+    if (!_nativeLateSysParents(pSys, registryGeneration) ||
+        !neko_nv_rmapi_empty_owned(pSys) || !neko_nv_oplog_native_idle() ||
+        pSys->hSysMemExportClient ||
+        !_nativeSysExportCacheCold(&pSys->sysMemExportCache, pSys->pSysMemExportModuleLock))
+        _nativeLateSysInvalid();
+
+    status = _sysInitMemExportCache(pSys);
+    if (status != NV_OK)
+        goto failed_late;
+    exportCacheOwned = NV_TRUE;
+
+    status = _sysInitMemExportClient(pSys, registryGeneration);
+    if (status != NV_OK)
+        goto failed_late;
+    exportClientOwned = NV_TRUE;
+
+    if (!_nativeLateSysParents(pSys, registryGeneration) || !neko_nv_oplog_native_idle())
+        _nativeLateSysInvalid();
+    status = opEventLogConstruct();
+    if (status != NV_OK)
+        goto failed_late;
+    if (!_nativeLateSysParents(pSys, registryGeneration) || !neko_nv_oplog_native_empty())
+        _nativeLateSysInvalid();
+
+    bindataInitialize();
+
+    return NV_OK;
+
+failed_late:
+    // opEventLogConstruct failed before publishing its owner, or was
+    // never entered. A noncold singleton is not ours to retire here.
+    if (!_nativeLateSysParents(pSys, registryGeneration) ||
+        !neko_nv_oplog_native_idle() || rmapiLockIsOwner())
+        _nativeLateSysInvalid();
+
+    if (exportClientOwned)
+    {
+        if (!exportCacheOwned)
+            _nativeLateSysInvalid();
+        _nativeRetireLateExportClient(pSys, registryGeneration);
+    }
+    if (pSys->hSysMemExportClient || !neko_nv_rmapi_empty_owned(pSys))
+        _nativeLateSysInvalid();
+
+    if (exportCacheOwned)
+    {
+        if (!pSys->pSysMemExportModuleLock ||
+            !_nativeSysExportCacheInitializedEmpty(&pSys->sysMemExportCache))
+            _nativeLateSysInvalid();
+        _sysDestroyMemExportCache(pSys);
+    }
+    if (!_nativeSysExportCacheCold(&pSys->sysMemExportCache, pSys->pSysMemExportModuleLock))
+        _nativeLateSysInvalid();
+
+    // Actual global side containers must retire while the real server
+    // allocator still exists. The shared raw RMAPI helper verifies this
+    // exact empty owner and retires the server, control cache and API lock.
+    neko_nv_rmapi_shutdown_empty_owned(pSys);
+    if (!_nativeLateSysParents(pSys, registryGeneration) ||
+        !neko_nv_server_storage_cold(&g_resServ) ||
+        !neko_nv_rmapi_cache_native_idle() || !neko_nv_rmapi_lock_native_idle())
+        _nativeLateSysInvalid();
+
+    // Keep the original SYS and registry alive through every dependent
+    // owner release, and preserve the original failure status throughout.
+    uint32_t tlsBefore = neko_nv_tls_native_refs();
+    if (!tlsBefore)
+        _nativeLateSysInvalid();
+    threadStateGlobalFree();
+    if (!_nativeLateSysOwner(pSys, registryGeneration) ||
+        !neko_nv_thread_native_idle() ||
+        neko_nv_tls_native_refs() != tlsBefore - 1 ||
+        !neko_nv_rm_locks_native_owned() || !neko_nv_gpu_lock_native_empty_ready())
+        _nativeLateSysInvalid();
+    rmLocksFree(pSys);
+    if (!_nativeLateSysOwner(pSys, registryGeneration) ||
+        neko_nv_rm_locks_native_owned() || !neko_nv_gpu_lock_native_idle())
+        _nativeLateSysInvalid();
+
+    _sysDeleteChildObjects(pSys);
+    if (!_nativeLateSysOwner(pSys, registryGeneration) || pSys->pOsRmCaps ||
+        objGetChild(staticCast(pSys, Object)) || nvidia_caps_root != pCapsRoot)
+        _nativeLateSysInvalid();
+    if (RmDestroyRegistry(NULL) != NV_OK || !neko_nv_registry_native_idle() ||
+        !neko_nv_full_rm_startup_exclusive(pSys) || g_pSys != pSys)
+        _nativeLateSysInvalid();
+
+    // Only our exact generated caller's SYS ownership may now be cleared.
+    // The future loader receipt must still span the caller's actual object
+    // retirement, even though the public singleton is now absent.
+    g_pSys = NULL;
+    if (!neko_nv_full_rm_startup_exclusive(pSys) ||
+        (pCapsRoot != NULL && !neko_nv_caps_root_check()))
+        _nativeLateSysInvalid();
+    RMTRACE_DESTROY();
+    RMTRACE_DESTROY_NEW();
+    return status;
+
+failed:""",
+            "raw-only post-RMAPI failure retires actual export client/cache and all reached parent stages in dependency order")
     boundary = "    status = osRmInitRm();\n    if (status != NV_OK)\n        goto failed;"
     if source.count(boundary) != 1:
         raise RuntimeError("original checked osRmInitRm caller boundary changed")
@@ -360,7 +812,10 @@ def generate(source, out, verify):
     generated = derived.encode("utf-8")
     result = {
         "vendor_version": VERSION,
-        "purpose": "actual typed system memory-export cache storage and raw-only early child failure ownership; no full SYS execution",
+        "purpose": "actual typed system memory-export cache storage; raw-only early child and exclusive late post-RMAPI rollback; no full SYS execution",
+        "raw_late_failure": {"runtime_proved": False,
+            "required_future_gate": "neko_nv_full_rm_startup_exclusive",
+            "limitation": "only late failures after successful actual RMAPI initialization; pre-RMAPI failures and normal destructor retain original paths; no full SYS/client execution"},
         "generator_sha256": digest(Path(__file__).read_bytes()),
         "evidence_inputs": EVIDENCE,
         "units": [{
