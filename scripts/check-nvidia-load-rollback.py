@@ -14,6 +14,10 @@ CONTEXT = ("[drivers] isolated TCG flat PCI fixture and no enumerated NVIDIA fun
 INCOMPLETE = "[drivers] firmware-wide PCI inventory remains incomplete; using the closed emulated profile only"
 PREPUB = ("[nvidia] actual control File prepublication empty nvfp ownership, "
           "independent locks and last-close verified; no RM admission or event channel")
+TLS_PARENT = ("[nvidia] actual probe-only empty NvLog, thread DB and TLS retirement "
+              "verified (TLS refs 2 -> 1 -> 0); no OBJSYS")
+PROBE_RESTART = ("[nvidia] actual independent NVPort, control event, native sink and vendor "
+                 "NvLog/DBG owners drained and restarted; no OBJSYS")
 RECEIPT = "[drivers] authenticated NVIDIA load invocation owner verified and retired; no full RM admission"
 ACTIVE = "[nvidia] actual active load epoch denied named control open; zero native File owners verified"
 COMMITTED = ("[drivers] actual retired-precommit NVIDIA control open denied, committed same Device and File "
@@ -54,6 +58,12 @@ def check(log: bytes, firmware: int):
         return found
 
     first, second = positions(PREPUB, 2)
+    parent_first, parent_negative, parent_retry = positions(TLS_PARENT, 3)
+    restart_first, restart_retry = positions(PROBE_RESTART, 2)
+    need([line for line in lines if line.startswith("[nvidia] actual probe-only empty NvLog, thread DB and TLS retirement")]
+         == [TLS_PARENT] * 3, "duplicate or malformed private parent retirement receipt")
+    need([line for line in lines if line.startswith("[nvidia] actual independent NVPort, control event, native sink")]
+         == [PROBE_RESTART] * 2, "duplicate or malformed private parent restart receipt")
     receipt1, receipt2 = positions(RECEIPT, 2)
     active, = positions(ACTIVE, 1)
     committed, = positions(COMMITTED, 1)
@@ -114,7 +124,12 @@ def check(log: bytes, firmware: int):
     need(len(summaries) == 1 and summaries[0][1] == "selftest: ok — 243 passed, 0 failed",
          "complete actual 243/0 ordinary integration selftest required")
     summary = summaries[0][0]
-    sequence = [uart, drain, context, first, receipt1, fail, second, active, receipt2, committed,
+    # Both authenticated callbacks execute one real private stop/restart.
+    # Only the first then has a real unpublished negative cleanup before
+    # returning to its loader, accounting for the third retirement receipt.
+    sequence = [uart, drain, context, parent_first, restart_first, first,
+                parent_negative, receipt1, fail, parent_retry, restart_retry,
+                second, active, receipt2, committed,
                 negative_image, retry, loaded, heading, msi_selftest, warm_image, driver_selftest,
                 emfile, boot, opener, ram, acpi[0], clock_join, bar,
                 *worker_pairs, nvtest_done, summary]
