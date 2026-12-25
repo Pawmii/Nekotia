@@ -1174,6 +1174,22 @@ version-only poll/epoll denial проверки. Нет попыток гонк�
 Сохранились прежние UART, ordinary wait, root/file/backing/firmware
 проверки; реальный RM/GPU/GUI этап ещё не готов.
 
+**Проверка hosted CI link fix.** GitHub CI run 27 остановился до hosted
+execution: отсутствовало hosted определение `sysinfo::integration_test_requested`.
+В `5dca4d6` добавлен настоящий hosted accessor, возвращающий false для
+native integration-only admission (не допуск hardware fixtures).
+Отдельный локальный чистый `make run-host` с неизменёнными
+ASan/UBSan (`-fsanitize=address,undefined`) действительно завершился
+status 0; исходный CI grep и точный `selftest: ok — 127 passed, 0 failed`
+подтверждены. В `build/host-ci-check-run.log` есть предупреждение ASan
+об `__asan_handle_no_return` при собственном переключении стека, но
+нет ошибок санитайзеров/UBSan runtime error или проваленных selftests.
+На этом же срезе отдельно пройдены свежие обычные BIOS/UEFI **239/0**
+и stock NVIDIA BIOS/UEFI **243/0** с прежними UART/named control gates.
+Это четыре новых native regression прогона и один hosted run; полные 24
+прогона `ee97342` остаются отдельным историческим результатом. Новый
+успешный GitHub CI run ещё не подтверждён, аппаратной вехи нет.
+
 **Изолированный тест writable MMIO виртуального устройства.** Цель
 `make test-owned-mmio` собирает отдельный NVIDIA=0 образ
 `build/nvidia-owned-mmio/`; код fixture присутствует только с
