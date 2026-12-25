@@ -684,7 +684,47 @@ SYSTEM_EXPORT_EVIDENCE = {
     "arch/nvalloc/unix/src/os.c": "b773ec615228c5bc8188b14ec69036e47b55e83c60c6deaf23f5514eb77328c5",
     "arch/nvalloc/unix/include/nv.h": "3af6bbd7e441bc4b7de6c3ae01651f6e5044aa96198c281d11c09062e61443d8",
     "../../kernel-open/common/inc/nv.h": "d662d734a90790fbdf0a2ae2562ab06fb31427f6c3e8f3aca89ae74fcc42f75a",
+    "src/libraries/tls/tls.c": "93616683de4ac1c51d458c7c3f25f7ecee3ddae06e3c22e2bae7a84fd61c8f9c",
+    "src/kernel/diagnostics/nvlog.c": "03c9b5a1d79ded64b53f2fd069d2e20a9ecb889ec6f89f1d18ff851482c1c624",
+    "inc/libraries/nvlog/nvlog.h": "c1646a10fc1ba59c08fbf4403fa4199c7ed4f76e590ef7a1b3d30274427daa82",
+    "src/kernel/platform/cpu.c": "a7e96f291b99c67d535473447871e36fdce48496cf1880b746d3f6a6c558555a",
+    "src/kernel/os/os_init.c": "4ad9881215cd1ca5dd814ad4568a55008f2920fd3c0c5b642c3403de4ed6d287",
+    "inc/kernel/core/thread_state.h": "f53c235fb50f681d54e8bd90b39fffd044757156f8ee163af9d022faa87c1ca0",
+    "src/kernel/rmapi/rmapi_finn.c": "145093f64a5f05eceef22945e68076f96b89ffea7e76f3a8780f238664a1e0b9",
+    "src/kernel/rmapi/client_resource.c": "47242cc34a3243996de7307bbc5c917a1f81361db7c43cf5065722ed55805c8a",
+    "src/libraries/resserv/src/rs_resource.c": "3d12bd6b6fe779c96820536bd2191baacbdf77499c95399912b30683739068e0",
+    "inc/kernel/rmapi/client_resource.h": "20cf555a8f3d1b6ded94cb0721ca2796e3e8f4c98d67a2f10730513893aa6b94",
+    "inc/libraries/containers/map.h": "a558fd93b36e8dfbd64d8ec6d54643b762cb499ff92aeb7de646cd6daebfc4a2",
+    "src/kernel/rmapi/rmapi.c": "3d58ca588e3724726c0f8c896e2f23b83d4e0a0fed95ea6aa72de521f9061146",
+    "src/kernel/rmapi/alloc_free.c": "8286269c4e0976e412edb49d26ed01012c5b97549e4b714843824fefea2c4e2a",
+    "src/kernel/rmapi/client.c": "354fe72957311759894dde4a68f566f811b39d17717fa58c0a82e57f5e94a347",
+    "src/kernel/rmapi/param_copy.c": "dc531fc5b24ed724034d5550ab9ef35bb83e763d6186d8faef6170ba01933dc5",
+    "src/kernel/rmapi/entry_points.h": "0ab351520f42e7dc9006bd57cc4b69faa9da501dd093adb6c85c611caefa8177",
+    "src/kernel/rmapi/resource_list.h": "016712d5f7f8af20ca9a02caefe22e39200872b7a055ceb773bfc23a9b688235",
+    "src/libraries/resserv/src/rs_server.c": "05686ef2fd24b3744c958b6ff0826376cfef42d64076243eda1b2c22c5c5f48d",
+    "src/libraries/resserv/src/rs_client.c": "84d19974a66cedc86d828bafc000e551b9db15412a4266a262734f4f1565636c",
+    "generated/g_rs_server_nvoc.h": "2fcdb72126a3c3962dd7a269b8115e3f2c342293a9b08ec208076ecc275d9086",
+    "generated/g_rs_client_nvoc.h": "e5ed7021efc08b87c090ee4c8aacbdb571310542841cbee6427960212783d53a",
+    "generated/g_rs_resource_nvoc.h": "f55109769342a8531ffcd322e1b430be99ef63e495ae3de51f48cb582fef0695",
+    "generated/g_client_nvoc.h": "6141d1de010537e6590afe4bd8990ec28cddd2eb55d83d0bdd763816c1fd08db",
+    "generated/g_client_resource_nvoc.h": "2f157322c7a1fdbe0fbef73f86816c24d3d57fd785e661680a2af66dbe452857",
+    "generated/g_resserv_nvoc.h": "8e68935bd6fb1544e494070b1c1c1203c716431d7bc4773528007ed3f96e032e",
+    "src/kernel/diagnostics/op_event_log.c": "e7f1d04005b56a6e0b206e036b1e36315c86eaa50c4d7b99edf425514b5b5aa0",
+    "src/kernel/core/thread_state.c": "bf8738910a40463632d1ffb42d63689318152858e228ca9376b6d3ddbba569de",
+    "src/kernel/core/locks_common.c": "ad3b81b1a07b7248d894439ed4e749c3a6b28b9c6b9391e93407c1b5dd08a5f0",
+    "src/kernel/core/locks.c": "5fe7602495678926921119c3c69a03b4febc243fc53e7e52000bc661a3a5ee62",
+    "arch/nvalloc/unix/src/osinit.c": "5553d4ec16eccf46a1a3da16b0396e576ffd3c5bb7073a66b73c0c863a780847",
+    "arch/nvalloc/unix/src/registry.c": "aaf57cff951cf235a9a1a0a62592a00f1b8f08157a74b4f1b738d8180c908485",
+    "arch/nvalloc/unix/include/osapi.h": "1b022b455f5cba3c3f51b65ba3f33a09200ad81c5105b49ccc0de4da1ba4c902",
+    "src/libraries/containers/list.c": "3758b82c26dd95daa47be41a6bbe9ffb690b417d1599182b5fdc77fd6e298edc",
+    "inc/libraries/containers/list.h": "1a9d50463b9356fd4e90feda7412e02b9577b07c9e232c8f218da0c037bc58d2",
+    "inc/libraries/containers/multimap.h": "9425b606882c48d145652a99ba83cdc2e1155f49979eea08b05a028d4df1502e",
 }
+SYSTEM_LATE_PRE_RETIRE_OBSERVERS = ["neko_nv_thread_native_drain_ready",
+                                    "neko_nv_tls_native_entries_empty", "neko_nv_nvlog_native_ready"]
+SYSTEM_LATE_RAW_IMPORTS = {"neko_nv_full_rm_startup_exclusive", "neko_nv_rmapi_empty_owned",
+                           "neko_nv_rmapi_shutdown_empty_owned", "rmapiAllocWithHandle",
+                           "rmapiFree", "RmDestroyRegistry", *SYSTEM_LATE_PRE_RETIRE_OBSERVERS}
 SYSTEM_EXPORT_CALLER = "    status = osRmInitRm();\n    if (status != NV_OK)\n        goto failed;"
 
 
@@ -699,10 +739,15 @@ def system_export_provenance(manifest, source_dir, raw_by_name):
         raise RuntimeError("actual typed system cache derivative, fixture and provenance required")
     data = json.loads(manifest.read_text())
     rows = data.get("units", [])
+    raw_late = data.get("raw_late_failure", {})
     if (data.get("vendor_version") != "620.73.04" or len(rows) != 1 or
             data.get("generator_sha256") != hashlib.sha256(
                 (source_dir / "system_export_patch.py").read_bytes()).hexdigest() or
-            data.get("evidence_inputs") != SYSTEM_EXPORT_EVIDENCE):
+            data.get("evidence_inputs") != SYSTEM_EXPORT_EVIDENCE or
+            raw_late.get("runtime_proved") is not False or
+            raw_late.get("required_future_gate") != RMAPI_STARTUP_GATE or
+            raw_late.get("required_pre_retirement_observers") != SYSTEM_LATE_PRE_RETIRE_OBSERVERS or
+            raw_late.get("tls_ref_transition") != [2, 1]):
         raise RuntimeError("unverified pinned system cache generator/evidence provenance")
     row = rows[0]
     generated = manifest.parent / "system.c"
@@ -715,13 +760,15 @@ def system_export_provenance(manifest, source_dir, raw_by_name):
             row.get("raw_early_child_failure_runtime_proved") is not False or
             generated.read_text().count(SYSTEM_EXPORT_CALLER) != 1 or
             not {"neko_nv_caps_root_check", "nvidia_caps_root", "objGetChild_IMPL"} <= set(nm(obj, undefined=True)) or
+            not all(nm(obj, undefined=True).get(n) == "U" for n in SYSTEM_LATE_RAW_IMPORTS) or
             nm(obj).get("g_pSys") != "B" or
             not source_identity(helper, "sys_export_cache_boot.c") or
             not all(nm(helper).get(n) == "T" for n in ("neko_nv_sys_export_cache_boot_check",
                 "neko_nv_sys_export_cache_boot_clean", "neko_nv_sys_export_cache_alloc_fault",
                 "neko_nv_sys_export_cache_fixture_allowed"))):
         raise RuntimeError("unverified exact native typed system cache fixture/derivative")
-    return {obj.name: {**row, "pinned_evidence_inputs": data["evidence_inputs"]}}
+    return {obj.name: {**row, "pinned_evidence_inputs": data["evidence_inputs"],
+                       "raw_late_failure": raw_late}}
 
 
 # Actual private resource-server storage is retained in the signed adapter;
@@ -1687,7 +1734,10 @@ def main():
         full_system = {"coreInitializeRm", "coreShutdownRm", "RmInitRm", "RmDestroyRm",
                        "sysConstruct_IMPL", "sysDestruct_IMPL", "rmapiInitialize", "rmapiShutdown",
                        "osRmInitRm", "RmShutdownRm", "memoryexportConstruct_IMPL", "memoryexportControl_IMPL",
-                       "memoryexportCtrlExportMem_IMPL", "memoryexportCtrlImportMem_IMPL", "serverAllocClient"}
+                       "memoryexportCtrlExportMem_IMPL", "memoryexportCtrlImportMem_IMPL", "serverAllocClient",
+                       "rmapiAllocWithHandle", "rmapiFree", "neko_nv_rmapi_empty_owned",
+                       "neko_nv_rmapi_shutdown_empty_owned", "neko_nv_thread_native_drain_ready",
+                       "neko_nv_tls_native_entries_empty", RMAPI_STARTUP_GATE}
         if full_system & (set(prelink) | set(final)):
             raise RuntimeError("full system/client/memory export operations retained in signed probe")
         report["native_foundations"].append({
@@ -1703,6 +1753,16 @@ def main():
             "raw_early_child_failure_runtime_proved": False,
             "runtime_proved": False,
             "limitation": "source-bound early owned child/capability rollback only, same genuine system source and unchanged checked registry status caller; full root entry/late unwind and activation not executed or admitted in signed probe"})
+        report["native_foundations"].append({
+            "facility": "pinned-raw-only-late-system-export-failure-ownership",
+            "raw_replacement_source": SYSTEM_EXPORT_SOURCE,
+            "same_compiled_system_provider": "system-export-native.o",
+            "required_future_gate": RMAPI_STARTUP_GATE,
+            "required_pre_retirement_observers": SYSTEM_LATE_PRE_RETIRE_OBSERVERS,
+            "tls_ref_transition": [2, 1],
+            "raw_late_failure_runtime_proved": False,
+            "runtime_proved": False,
+            "limitation": "source-verified and compiled only; real late failure after successful RMAPI, actual sole internal root client and checked Free, exact empty-owned parent rollback with thread and TLS entry absence before retirement; full SYS/client not executed, pre-RMAPI common failure and normal destructor unchanged"})
     if any(p.name == "oplog-native.o" for p in a.raw_provider):
         oplog_roots = {"opEventLogConstruct", "opEventLogDestruct",
                        "neko_nv_oplog_native_idle", "neko_nv_oplog_native_empty",

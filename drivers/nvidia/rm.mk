@@ -170,11 +170,29 @@ $(OUTPUTDIR)/port.o: $(NEKO_NV)/oplog_boot.h
 # Single actual system.c derivative, including the existing genuine g_pSys
 # symbol. Only the private typed empty cache lifecycle is signed-retained.
 NEKO_SYSTEM_EXPORT_SRC := $(OUTPUTDIR)/system-export-src
-$(NEKO_SYSTEM_EXPORT_SRC)/system.c $(NEKO_SYSTEM_EXPORT_SRC)/manifest.json &: $(NEKO_NV)/system_export_patch.py $(NEKO_NV)/sys_export_cache_boot.h src/kernel/core/system.c generated/g_system_nvoc.h generated/g_system_nvoc.c src/libraries/containers/multimap.c src/libraries/containers/map.c src/kernel/mem_mgr/mem_export.c generated/g_object_nvoc.c src/libraries/nvoc/src/runtime.c inc/kernel/diagnostics/tracer.h arch/nvalloc/unix/src/os.c arch/nvalloc/unix/include/nv.h ../../kernel-open/common/inc/nv.h
+NEKO_SYSTEM_EXPORT_EVIDENCE := \
+    generated/g_system_nvoc.h generated/g_system_nvoc.c src/libraries/containers/multimap.c \
+    src/libraries/containers/map.c src/kernel/mem_mgr/mem_export.c generated/g_object_nvoc.c \
+    src/libraries/nvoc/src/runtime.c inc/kernel/diagnostics/tracer.h arch/nvalloc/unix/src/os.c \
+    arch/nvalloc/unix/include/nv.h ../../kernel-open/common/inc/nv.h src/libraries/tls/tls.c \
+    src/kernel/diagnostics/nvlog.c inc/libraries/nvlog/nvlog.h src/kernel/platform/cpu.c \
+    src/kernel/os/os_init.c inc/kernel/core/thread_state.h src/kernel/rmapi/rmapi_finn.c \
+    src/kernel/rmapi/client_resource.c src/libraries/resserv/src/rs_resource.c \
+    inc/kernel/rmapi/client_resource.h inc/libraries/containers/map.h src/kernel/rmapi/rmapi.c \
+    src/kernel/rmapi/alloc_free.c src/kernel/rmapi/client.c src/kernel/rmapi/param_copy.c \
+    src/kernel/rmapi/entry_points.h src/kernel/rmapi/resource_list.h \
+    src/libraries/resserv/src/rs_server.c src/libraries/resserv/src/rs_client.c \
+    generated/g_rs_server_nvoc.h generated/g_rs_client_nvoc.h generated/g_rs_resource_nvoc.h \
+    generated/g_client_nvoc.h generated/g_client_resource_nvoc.h generated/g_resserv_nvoc.h \
+    src/kernel/diagnostics/op_event_log.c src/kernel/core/thread_state.c src/kernel/core/locks_common.c \
+    src/kernel/core/locks.c arch/nvalloc/unix/src/osinit.c arch/nvalloc/unix/src/registry.c \
+    arch/nvalloc/unix/include/osapi.h src/libraries/containers/list.c inc/libraries/containers/list.h \
+    inc/libraries/containers/multimap.h
+$(NEKO_SYSTEM_EXPORT_SRC)/system.c $(NEKO_SYSTEM_EXPORT_SRC)/manifest.json &: $(NEKO_NV)/system_export_patch.py $(NEKO_NV)/sys_export_cache_boot.h src/kernel/core/system.c $(NEKO_SYSTEM_EXPORT_EVIDENCE)
 	python3 -I $(NEKO_NV)/system_export_patch.py --source $(CURDIR) --out $(NEKO_SYSTEM_EXPORT_SRC)
 $(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_SYSTEM_EXPORT_SRC)/system.c,$(OUTPUTDIR)/system-export-native.o))
 $(OUTPUTDIR)/system-export-native.o: CFLAGS += -I$(NEKO_NV) -I$(CURDIR)/src/kernel/core
-$(OUTPUTDIR)/system-export-native.o: $(NEKO_SYSTEM_EXPORT_SRC)/manifest.json $(NEKO_NV)/sys_export_cache_boot.h $(NEKO_NV)/platform_os.h $(NEKO_NV)/port.h $(NEKO_NV)/caps_os.h
+$(OUTPUTDIR)/system-export-native.o: $(NEKO_SYSTEM_EXPORT_SRC)/manifest.json $(NEKO_NV)/sys_export_cache_boot.h $(NEKO_NV)/platform_os.h $(NEKO_NV)/port.h $(NEKO_NV)/caps_os.h $(NEKO_NV)/rmapi_lock_boot.h $(NEKO_NV)/rmapi_cache_os.h $(NEKO_NV)/server_boot.h $(NEKO_NV)/registry_boot.h $(NEKO_NV)/native_init_patch.h $(NEKO_NV)/gpu_lock_boot.h $(NEKO_NV)/rm_locks_boot.h $(NEKO_NV)/oplog_boot.h
 $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/sys_export_cache_boot.c))
 $(OUTPUTDIR)/sys_export_cache_boot.o: $(NEKO_NV)/sys_export_cache_boot.h $(NEKO_NV)/registry_boot.h $(NEKO_NV)/native_init_patch.h $(NEKO_NV)/rm_start.h $(NEKO_NV)/port.h $(NEKO_NV)/log.h $(NEKO_NV)/bridge.h
 $(OUTPUTDIR)/port.o: $(NEKO_NV)/sys_export_cache_boot.h
