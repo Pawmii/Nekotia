@@ -742,6 +742,168 @@ cleanup:
     return 0;
 }
 
+// These private integration-only views are ordinary anonymous RAM Files.
+// No user-selected backing, device memory, or NVIDIA RM mmap is involved.
+enum { VIEW_PAGE=4096, VIEW_SOURCE=3*VIEW_PAGE, VIEW_CAPACITY=64 };
+static int ram_view_reservation_check(int control,int before) {
+    int filler[VIEW_CAPACITY],used=0,ok=1;
+    while (used<VIEW_CAPACITY-before-3) {
+        int fd=open("/dev/null",O_RDONLY|O_CLOEXEC);
+        if (fd<0) { ok=0;break; }
+        filler[used++]=fd;
+    }
+    if (ok) {
+        // Three free slots cannot hold the actual four-File publication.
+        // No partial result or hidden live slot is acceptable.
+        ok=own_fd_count(VIEW_CAPACITY)==VIEW_CAPACITY-3 &&
+           ioctl(control,0xd05b,0UL)==-1 && errno==EMFILE &&
+           own_fd_count(VIEW_CAPACITY)==VIEW_CAPACITY-3;
+        for (int i=0;i<used;++i) if (fcntl(filler[i],F_GETFD)!=FD_CLOEXEC) ok=0;
+    }
+    while (used) if (close(filler[--used])!=0) ok=0;
+    return ok && own_fd_count(VIEW_CAPACITY)==before;
+}
+static int ram_view_map_denied(int fd,size_t length,int prot,int flags,off_t offset,int error) {
+    void *p=mmap(NULL,length,prot,flags,fd,offset);
+    if (p==MAP_FAILED) return errno==error;
+    // Unexpected success is failure, but clean up the actual own mapping.
+    (void)munmap(p,length);
+    return 0;
+}
+static int ram_view_fd(int fd,int access,int backing) {
+    struct stat st;
+    return fcntl(fd,F_GETFD)==0 && (fcntl(fd,F_GETFL)&O_ACCMODE)==access &&
+           fstat(fd,&st)==0 && (backing ? S_ISREG(st.st_mode) && st.st_size==VIEW_SOURCE :
+                                                   S_ISCHR(st.st_mode));
+}
+static int ram_view_wait_byte(int fd,char expected) {
+    struct pollfd p={.fd=fd,.events=POLLIN};
+    char value=0;
+    return poll(&p,1,3000)==1 && (p.revents&POLLIN) &&
+           read(fd,&value,1)==1 && value==expected;
+}
+static int ram_view_inherited_shrink(int alias,int a,int b,uint8_t *view) {
+    // At entry only this one frontend mapping remains. No direct backing
+    // mapping (including source B) can account for the shrink refusal.
+    int ready[2],gate[2];
+    CHECK(pipe(ready)==0);
+    if (pipe(gate)!=0) { close(ready[0]);close(ready[1]);return 1; }
+    pid_t child=fork();
+    if (!child) {
+        close(ready[0]);close(gate[1]);
+        // The inherited native map retains its own exact pair of Files
+        // after every inherited fixture FD in this child is closed.
+        if (close(alias)!=0 || close(a)!=0 || close(b)!=0 ||
+            view[0]!=0x71 || view[VIEW_PAGE-1]!=0x72 ||
+            write(ready[1],"R",1)!=1) _exit(120);
+        close(ready[1]);
+        if (!ram_view_wait_byte(gate[0],'G')) _exit(121);
+        close(gate[0]);
+        if (view[0]!=0x71 || view[VIEW_PAGE-1]!=0x72 ||
+            munmap(view,VIEW_PAGE)!=0) _exit(122);
+        _exit(0);
+    }
+    close(ready[1]);close(gate[0]);
+    int ok=child>0 && ram_view_wait_byte(ready[0],'R');
+    close(ready[0]);
+    if (munmap(view,VIEW_PAGE)!=0) ok=0; // retire parent regardless
+    // The child owns the sole remaining map; the parent's alias is an
+    // ordinary open File, not a mapping lease.
+    if (ok && !(ftruncate(a,VIEW_PAGE)==-1 && errno==EBUSY)) ok=0;
+    if (ok && write(gate[1],"G",1)!=1) ok=0;
+    close(gate[1]); // bounded child poll also exits on failure/HUP
+    if (child>0) {
+        int status;
+        if (waitpid(child,&status,0)!=child || !WIFEXITED(status) || WEXITSTATUS(status)!=0) ok=0;
+    }
+    CHECK(ok);
+    CHECK(ftruncate(a,VIEW_PAGE)==0);
+    struct stat st;
+    CHECK(fstat(a,&st)==0 && st.st_size==VIEW_PAGE &&
+          ram_view_map_denied(alias,VIEW_PAGE,PROT_READ,MAP_SHARED,0,EINVAL));
+    // Real growth covers the immutable view again; the removed ordinary
+    // page is newly zeroed storage, not the old contents or another File.
+    CHECK(ftruncate(a,2*VIEW_PAGE)==0);
+    uint8_t *fresh=mmap(NULL,VIEW_PAGE,PROT_READ,MAP_SHARED,alias,0);
+    CHECK(fresh!=MAP_FAILED);
+    int zero=1;
+    for (size_t i=0;i<VIEW_PAGE;++i) if (fresh[i]) zero=0;
+    CHECK(munmap(fresh,VIEW_PAGE)==0 && zero && ftruncate(a,0)==0);
+    return 0;
+}
+static int per_open_ram_checks(int control) {
+    struct rlimit limit;
+    CHECK(getrlimit(RLIMIT_NOFILE,&limit)==0 &&
+          limit.rlim_cur==VIEW_CAPACITY && limit.rlim_max==VIEW_CAPACITY);
+    int before=own_fd_count(VIEW_CAPACITY);
+    CHECK(before>=3 && before<=VIEW_CAPACITY-7); // three fixture fds plus two pipe pairs
+    CHECK(ioctl(control,0xd05b,1UL)==-1 && errno==EINVAL);
+    CHECK(ram_view_reservation_check(control,before));
+
+    // Observe only current test slot occupancy, before calling the
+    // kernel's fixed own-object constructor. No arbitrary user fd input.
+    int free_slot[VIEW_CAPACITY];
+    for (int i=0;i<VIEW_CAPACITY;++i) {
+        free_slot[i]=closed_fd(i);
+        if (free_slot[i]) CHECK(i!=control);
+    }
+    int packed=ioctl(control,0xd05b,0UL);
+    CHECK(packed>=0 && own_fd_count(VIEW_CAPACITY)==before+4);
+    int returned[4];
+    for (unsigned i=0;i<4;++i) {
+        int fd=(int)(((unsigned)packed>>(8*i))&255U);
+        CHECK(fd>=3 && fd<VIEW_CAPACITY && free_slot[fd]);
+        free_slot[fd]=0;
+        returned[i]=fd;
+    }
+    int rw=returned[0],a=returned[1],ro=returned[2],b=returned[3];
+    CHECK(ram_view_fd(rw,O_RDWR,0) && ram_view_fd(a,O_RDWR,1) &&
+          ram_view_fd(ro,O_RDONLY,0) && ram_view_fd(b,O_RDWR,1));
+    CHECK(ram_view_map_denied(rw,1,PROT_READ,MAP_SHARED,0,EINVAL));
+    CHECK(ram_view_map_denied(rw,VIEW_PAGE-1,PROT_READ,MAP_SHARED,0,EINVAL));
+    CHECK(ram_view_map_denied(rw,2*VIEW_PAGE,PROT_READ,MAP_SHARED,0,EINVAL));
+    CHECK(ram_view_map_denied(rw,VIEW_PAGE,PROT_READ,MAP_SHARED,VIEW_PAGE,EINVAL));
+    CHECK(ram_view_map_denied(rw,VIEW_PAGE,PROT_READ,MAP_PRIVATE,0,EOPNOTSUPP));
+    CHECK(ram_view_map_denied(rw,VIEW_PAGE,PROT_READ|PROT_EXEC,MAP_SHARED,0,EOPNOTSUPP));
+    CHECK(ram_view_map_denied(ro,VIEW_PAGE,PROT_READ|PROT_WRITE,MAP_SHARED,0,EACCES));
+
+    uint8_t *pa=mmap(NULL,VIEW_SOURCE,PROT_READ|PROT_WRITE,MAP_SHARED,a,0);
+    uint8_t *pb=mmap(NULL,VIEW_SOURCE,PROT_READ|PROT_WRITE,MAP_SHARED,b,0);
+    CHECK(pa!=MAP_FAILED && pb!=MAP_FAILED);
+    for (size_t i=0;i<VIEW_SOURCE;++i) CHECK(pa[i]==0 && pb[i]==0);
+    memset(pa,0x11,VIEW_PAGE);memset(pa+VIEW_PAGE,0x22,VIEW_PAGE);memset(pa+2*VIEW_PAGE,0x33,VIEW_PAGE);
+    memset(pb,0x44,VIEW_PAGE);memset(pb+VIEW_PAGE,0x55,VIEW_PAGE);memset(pb+2*VIEW_PAGE,0x66,VIEW_PAGE);
+
+    int alias=dup(rw);
+    CHECK(alias>=0 && close(rw)==0);
+    uint8_t *va=mmap(NULL,VIEW_PAGE,PROT_READ|PROT_WRITE,MAP_SHARED,alias,0);
+    uint8_t *vb=mmap(NULL,VIEW_PAGE,PROT_READ,MAP_SHARED,ro,0);
+    CHECK(va!=MAP_FAILED && vb!=MAP_FAILED);
+    for (size_t i=0;i<VIEW_PAGE;++i) CHECK(va[i]==0x22 && vb[i]==0x55);
+    va[0]=0x71;va[VIEW_PAGE-1]=0x72;
+    CHECK(pa[VIEW_PAGE]==0x71 && pa[2*VIEW_PAGE-1]==0x72 &&
+          pa[VIEW_PAGE-1]==0x11 && pa[2*VIEW_PAGE]==0x33 &&
+          pb[VIEW_PAGE]==0x55 && pb[2*VIEW_PAGE-1]==0x55);
+    // Observe genuine enforced RO permission without attempting a CPU
+    // faulting store. An ordinary copyout must fail and leave it intact.
+    CHECK(mprotect(vb,VIEW_PAGE,PROT_READ|PROT_WRITE)==-1 && errno==EFAULT);
+    int zero=open("/dev/zero",O_RDONLY|O_CLOEXEC);
+    CHECK(zero>=0 && read(zero,vb,1)==-1 && errno==EFAULT);
+    CHECK(close(zero)==0 && vb[0]==0x55 && pb[VIEW_PAGE]==0x55);
+    // RO view's last open descriptor closes while its mapping remains
+    // readable and pins its independent ordinary backing.
+    CHECK(close(ro)==0 && vb[VIEW_PAGE-1]==0x55);
+    CHECK(munmap(pb,VIEW_SOURCE)==0);
+    CHECK(ftruncate(b,VIEW_PAGE)==-1 && errno==EBUSY);
+    CHECK(munmap(vb,VIEW_PAGE)==0 && ftruncate(b,VIEW_PAGE)==0);
+    CHECK(munmap(pa,VIEW_SOURCE)==0);
+    CHECK(ram_view_inherited_shrink(alias,a,b,va)==0);
+    CHECK(close(alias)==0 && close(a)==0 && close(b)==0 &&
+          own_fd_count(VIEW_CAPACITY)==before);
+    puts("nvtest: actual bounded per-open ordinary RAM views, rights, independent backing and inherited retirement verified; no GPU mapping");
+    return 0;
+}
+
 // Only the integration ISO with the stock QEMU machine promises no NVIDIA adapter.
 // Manual invocations on real hardware still check the PCI query bounds.
 int main(int argc, char **argv) {
@@ -983,6 +1145,7 @@ int main(int argc, char **argv) {
     if (no_gpu) CHECK(vendor_pin_abi_checks(fd)==0);
     if (no_gpu) CHECK(fd_lifecycle_checks(fd)==0);
     if (no_gpu) CHECK(principal_checks(fd)==0);
+    if (no_gpu) CHECK(per_open_ram_checks(fd)==0);
     if (no_gpu) CHECK(reservation_checks(fd)==0);
     CHECK(ioctl(fd,0xd040,0UL)==1); // real completed probe/control lifecycle only; no full RM state
     CHECK(ioctl(fd,0xd040,1UL)==-1 && errno==EINVAL);
