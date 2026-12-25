@@ -6,6 +6,7 @@
 #endif
 #include <optional/monocypher-ed25519.h>
 #include "public.hpp"
+#include "module_image_internal.hpp"
 
 extern "C" const uint8_t __symbols_start[];
 
@@ -14,6 +15,7 @@ namespace neko::irq { bool selftest_msi_lifetime(); } // x86 integration tests o
 namespace neko::drivers {
 namespace {
 using namespace proc;
+namespace image_storage = vmm::module_image;
 constexpr uint32_t kPage = pmm::kPageSize, kSignature = 64;
 // Generated from the preliminary links, bound to signed images by the kernel hash.
 constexpr uint64_t kBases[] = {
@@ -37,9 +39,10 @@ struct Module {
     uint32_t size;
     int64_t (*unload)();
     int64_t (*ioctl)(uint64_t, uint64_t);
+    image_storage::Lease image;
 };
 Module modules[] = {
-#define DRIVER(name) {#name, "/lib/drivers/" #name ".drv", "/dev/drivers/" #name, 0, nullptr, nullptr},
+#define DRIVER(name) {#name, "/lib/drivers/" #name ".drv", "/dev/drivers/" #name, 0, nullptr, nullptr, {}},
 #include "catalog.inc"
 #undef DRIVER
 };
@@ -125,6 +128,7 @@ void commit_invocation(const LoadInvocation& completed, Module& module, LoadEntr
     if (!(irq.flags & (1u << 9)) || !completed.epoch || completed.epoch == ~uint64_t(0) ||
         next_invocation != completed.epoch + 1 || completed.module != &module || completed.entry != entry ||
         !completed.thread || completed.thread != initializer_thread() || !module.size || !module.ioctl || !module.unload ||
+        !module.image.generation ||
         !invocation_empty_locked() || !publication_empty_locked())
         panic("drivers: NVIDIA committed load owner not established");
     // Only after actual successful callback return AND dispatcher publication.
@@ -236,20 +240,17 @@ struct Image {
     }
 };
 
-void release(uint64_t base, uint32_t size) {
-    for (uint32_t offset = 0; offset < size; offset += kPage) {
-        uint64_t page = base + offset;
-        auto* frame = pmm::phys_to_virt(vmm::translate(page));
-        if (!vmm::unmap(page)) panic("driver page missing");
-        pmm::free_page(frame);
-    }
-}
-
 // Called at boot before publication, or under lock. No second read from the
 // filesystem after verification. Zero-filled frames supply .bss and padding.
 int64_t load(size_t i) {
     auto& m = modules[i];
-    if (m.size) return kErrExists;
+    if (m.size) {
+        if (!m.ioctl || !m.unload || !image_storage::live(&m, m.image))
+            panic("drivers: missing native live image owner");
+        return kErrExists;
+    }
+    if (m.ioctl || m.unload || m.image.generation || m.image.slot || !image_storage::idle(&m, uint32_t(i)))
+        panic("drivers: native image slot not retired");
     Image image;
     auto r = image.read(i);
     if (r < 0) return r;
@@ -257,15 +258,17 @@ int64_t load(size_t i) {
     r = image.verify(i, h);
     if (r < 0) return r;
     uint64_t base = kBases[i];
-    using F = vmm::PageFlags;
-    if (!vmm::map_fresh(base, h.size, F::Write)) return kErrNoMemory;
-    mem::copy(reinterpret_cast<void*>(base), image.data + sizeof(h), image.length - sizeof(h) - kSignature);
-    for (uint32_t offset = 0; offset < h.ro_end; offset += kPage) {
-        if (!vmm::protect(base + offset, offset < h.rx_end ? F::Execute : F::None)) {
-            release(base, h.size);
-            return kErrIo;
-        }
+    image_storage::Lease owned{};
+    switch (image_storage::acquire(&m, uint32_t(i), owned)) {
+        case image_storage::Result::Ok: break;
+        case image_storage::Result::NoMemory: return kErrNoMemory;
+        case image_storage::Result::Limit: return kErrLimit;
+        case image_storage::Result::Unavailable: return kErrIo;
     }
+    mem::copy(reinterpret_cast<void*>(base), image.data + sizeof(h), image.length - sizeof(h) - kSignature);
+    // Actual private exact RX/R/RW alias transition and checked local +
+    // remote invalidation before executing the authenticated entry.
+    image_storage::seal(&m, owned, h.rx_end, h.ro_end);
     const auto entry = reinterpret_cast<LoadEntry>(base + h.load);
     const auto wrong_entry = reinterpret_cast<LoadEntry>(base + h.unload);
     const bool nvidia = str::equals(m.name, "nvidia");
@@ -292,7 +295,7 @@ int64_t load(size_t i) {
     }
     if (r < 0) {
         if (nvidia && !publication_empty()) panic("drivers: NVIDIA negative load has a committed owner");
-        release(base, h.size);
+        image_storage::retire(&m, owned);
         return r;
     }
     if (nvidia) {
@@ -301,6 +304,8 @@ int64_t load(size_t i) {
         if (r || !completed.epoch) panic("drivers: invalid successful NVIDIA load receipt");
         if (sysinfo::integration_test_requested()) precommit_node = check_uncommitted_control(entry, wrong_entry);
     }
+    m.image = owned;
+    owned = {};
     m.unload = reinterpret_cast<decltype(m.unload)>(base + h.unload);
     m.ioctl = reinterpret_cast<decltype(m.ioctl)>(base + h.ioctl);
     m.size = h.size;
@@ -337,15 +342,13 @@ bool path_absent(const char* path) {
     return vfs::stat(path, st) == kErrNotFound;
 }
 
-bool rollback_image_pages(size_t i, bool mapped) {
-    const uint64_t base = kBases[i], bytes = image_size(i);
-    if (!bytes || bytes % kPage || vmm::translate(base - kPage) != ~uint64_t(0) ||
-        vmm::translate(base + bytes) != ~uint64_t(0)) return false;
-    // Observe every actual image PTE and both guard pages; this is not a
-    // separate strict SMP TLB acknowledgement or global PMM leak test.
-    for (uint64_t offset = 0; offset < bytes; offset += kPage)
-        if ((vmm::translate(base + offset) != ~uint64_t(0)) != mapped) return false;
-    return true;
+bool rollback_image_pages(size_t i, bool mapped, uint64_t* retired = nullptr) {
+    auto& m = modules[i];
+    // Exact native image and guard PTEs plus the actual backing receipt.
+    // A retired generation is recorded only after checked TLB completion
+    // and actual PMM return; not a global PMM counter/leak measurement.
+    return mapped ? image_storage::live(&m, m.image) :
+        !m.image.generation && !m.image.slot && image_storage::idle(&m, uint32_t(i), retired);
 }
 
 bool rollback_dir(uint32_t generation, vfs::Stat& st) {
@@ -400,8 +403,9 @@ int64_t load_rollback_fixture(size_t i) {
     sync::MutexGuard guard(lock);
     auto& m = modules[i];
     const uint64_t before = cold_next_invocation();
+    uint64_t before_image = 0;
     if (m.size || m.ioctl || m.unload || !publication_empty() || !before || before > ~uint64_t(0) - 2 ||
-        !rollback_image_pages(i, false) || !path_absent(rollback_control_path) ||
+        !rollback_image_pages(i, false, &before_image) || !path_absent(rollback_control_path) ||
         !path_absent(rollback_caps_parent) || !path_absent(rollback_caps_path))
         return rollback_fixture_failed("module, invocation or namespace not cold");
 
@@ -418,8 +422,9 @@ int64_t load_rollback_fixture(size_t i) {
     // the module's existing negative return guards before image release.
     const int64_t rejected = load(i);
     const uint64_t after_rejection = cold_next_invocation();
+    uint64_t retired_image = 0;
     const bool unpublished = !m.size && !m.ioctl && !m.unload && after_rejection &&
-        publication_empty() && rollback_image_pages(i, false);
+        publication_empty() && rollback_image_pages(i, false, &retired_image) && retired_image > before_image;
     const bool same_dir = rollback_dir(generation, remaining) && remaining.id == original.id;
     if (!unpublished || !same_dir)
         return rollback_fixture_failed("first load did not leave an unmapped image and exact conflict owner");
@@ -443,12 +448,14 @@ int64_t load_rollback_fixture(size_t i) {
     }
     vfs::Stat fresh{};
     if (cold_next_invocation() != after_rejection + 1 || !verified_publication(m, after_rejection) ||
-        m.size != image_size(i) || !m.ioctl || !m.unload || !rollback_image_pages(i, true) ||
+        m.size != image_size(i) || !m.ioctl || !m.unload || m.image.generation <= retired_image ||
+        !rollback_image_pages(i, true) ||
         vfs::stat(rollback_control_path, fresh) != 0 || fresh.type != vfs::Type::Device || !fresh.id || fresh.id == original.id ||
         vfs::check_owned(rollback_control_path, &rollback_owner, generation) != kErrAccess ||
         m.ioctl(0xd000, 0) != 1 || m.ioctl(0xd001, 0) != 0 || m.ioctl(0xd040, 0) != 1)
         return rollback_fixture_failed("fresh image, native receipt or probe-only control state not verified");
     load_rollback_verified = true;
+    term::write("\n[drivers] negative module image strict retirement and fresh native lease verified\n");
     term::write("\n[drivers] actual NVIDIA control namespace collision, failed load image unmapped and fresh authenticated re-entry verified; no full RM admission\n");
     return 0;
 }
@@ -457,6 +464,8 @@ int64_t load_rollback_fixture(size_t i) {
 int64_t unload(size_t i) {
     auto& m = modules[i];
     if (!m.size) return kErrNotFound;
+    if (!m.unload || !m.ioctl || !image_storage::live(&m, m.image))
+        panic("drivers: native module image owner missing on unload");
     auto r = m.unload();
     if (r < 0) return r;
     // NVIDIA currently returns Busy. A future successful unload must
@@ -466,7 +475,7 @@ int64_t unload(size_t i) {
         panic("drivers: NVIDIA published admission still live on unload");
     m.ioctl = nullptr;
     m.unload = nullptr;
-    release(kBases[i], m.size);
+    image_storage::retire(&m, m.image);
     m.size = 0;
     return 0;
 }
@@ -511,13 +520,22 @@ uint64_t published_load_epoch(int64_t (*entry)()) {
 }
 
 void early_init() {
+    // Actual pre-AP platform phase: reserve the exact linked catalogue
+    // and its guards while the native BSP is the only admitted CPU.
+    const void* owners[kCount];
+    for (size_t i = 0; i < kCount; ++i) owners[i] = &modules[i];
+    image_storage::register_catalogue(kBases, owners, uint32_t(kCount));
     // Required by the generated keyboard IRQ, RTC syscall and boot adapters.
     int64_t r = load(0);
     report(modules[0], r);
     if (r < 0) panic("required platform.drv missing, incompatible or untrusted");
+    image_storage::finish_early();
 }
 
 void init() {
+    // Boot's sole AP-start phase has completed. No later call can
+    // re-enter the early BSP-only image lifetime.
+    image_storage::enter_runtime();
     vfs::mkdir("/dev/drivers");
     for (size_t i = 0; i < kCount; ++i) {
         auto& m = modules[i];
@@ -565,19 +583,23 @@ bool selftest() {
                        : "[irq] MSI callback lifetime FAILED\n");
     if (!msi_ok) return false;
     sync::MutexGuard guard(lock);
+    bool warm_image_verified = false;
     for (size_t i = 0; i < kCount; ++i) {
         auto& m = modules[i];
-        if (!m.ioctl || m.ioctl(0xd000, 0) != 1) return false;
-        if (vmm::translate(kBases[i] + m.size - kPage) == ~uint64_t(0) ||
-            vmm::translate(kBases[i] + m.size) != ~uint64_t(0)) return false;
+        if (!image_storage::live(&m, m.image) || !m.ioctl || m.ioctl(0xd000, 0) != 1) return false;
         display::Info info{};
         if (str::equals(m.name, "bochs") && display::info(0, info) && str::equals(info.driver, "bochs")) {
             vfs::File* fb = nullptr;
             if (vfs::open("/dev/fb0", vfs::kRead, fb)) return false;
+            const uint64_t old_image = m.image.generation;
             auto busy = unload(i);
             vfs::close(fb);
-            if (busy != kErrBusy || unload(i) || !display::info(0, info) || !str::equals(info.driver, "bootfb") ||
-                load(i) || !display::info(0, info) || !str::equals(info.driver, "bochs")) return false;
+            uint64_t retired = 0;
+            if (busy != kErrBusy || m.image.generation != old_image || !image_storage::live(&m, m.image) ||
+                unload(i) || !image_storage::idle(&m, uint32_t(i), &retired) || retired != old_image ||
+                !display::info(0, info) || !str::equals(info.driver, "bootfb") ||
+                load(i) || m.image.generation <= retired || !image_storage::live(&m, m.image) ||
+                !display::info(0, info) || !str::equals(info.driver, "bochs")) return false;
         }
         if (!str::equals(m.name, "stopwatch")) continue;
         Image img;
@@ -588,11 +610,17 @@ bool selftest() {
         img.data[sizeof(h)] ^= 1;
         img.data[img.length - 1] ^= 1;
         if (img.verify(i, h) != kErrAccess) return false;
-        if (unload(0) != kErrBusy || unload(i) || vmm::translate(kBases[i]) != ~uint64_t(0) ||
-            unload(i) != kErrNotFound || load(i) || load(i) != kErrExists || m.ioctl(0xd011, 0) ||
+        const uint64_t old_image = m.image.generation;
+        uint64_t retired = 0;
+        if (unload(0) != kErrBusy || unload(i) || m.image.generation || m.image.slot ||
+            !image_storage::idle(&m, uint32_t(i), &retired) || retired != old_image ||
+            unload(i) != kErrNotFound || load(i) || m.image.generation <= retired ||
+            !image_storage::live(&m, m.image) || load(i) != kErrExists || m.ioctl(0xd011, 0) ||
             m.ioctl(0xd010, 0) < 0 || m.ioctl(0xffff, 0) != kErrNotSupported) return false;
+        warm_image_verified = true; // actual stopwatch cycle, never an absent catalogue item
     }
-    if (!publication_selftest_complete()) return false;
+    if (!warm_image_verified || !publication_selftest_complete()) return false;
+    term::write("\n[drivers] native module image strict retirement and fresh lease verified\n");
 #if defined(NEKO_NV_LOAD_ROLLBACK_FIXTURE) && NEKO_NV_LOAD_ROLLBACK_FIXTURE
     // The dedicated profile must also prove the actual negative and fresh
     // load, even if the ordinary driver checks all succeeded.

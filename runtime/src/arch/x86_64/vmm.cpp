@@ -7,6 +7,7 @@
 // then enables EFER.NXE and CR0.WP and switches CR3. Limine's tables are not used afterwards.
 #include "arch.hpp"
 #include "device_mmio_internal.hpp"
+#include "module_image_internal.hpp"
 
 #include <neko/process.hpp>
 #include <neko/sched.hpp>
@@ -53,6 +54,46 @@ uint64_t g_stack_guards[64];
 uint32_t g_stack_count = 0;
 uint64_t g_kernel_phys = 0;
 sync::SpinLock g_vm_lock;  // recursive: the heap grower maps pages while holding it
+
+// Fixed authenticated module catalogue. The exact span includes the guard
+// before the first image, every inter-image guard, and the final guard.
+// All changes and ordinary-API exclusion serialize with g_vm_lock.
+constexpr uint64_t kModuleBase = 0xffffffffa0000000ull;
+constexpr uint64_t kModuleLimit = 0xffffffffc0000000ull; // same kernel PD
+constexpr uint32_t kModuleSlots = 64;
+constexpr uint32_t kModuleTables = 257; // preceding 2MiB + at most 512MiB
+constexpr uint64_t kAccessed = 1ull << 5;
+constexpr uint64_t kLeafMutable = kAccessed | (1ull << 6);
+enum class ImagePhase : uint8_t { Cold, Early, Between, Runtime };
+enum class ImageState : uint8_t { Idle, Allocating, Writable, Sealed, Quarantined };
+struct ImageSlot {
+    const void* owner;
+    uint64_t base, generation, retired;
+    uint32_t pages, allocated, installed, rx_pages, ro_pages;
+    ImageState state;
+    void** frames;
+};
+struct ImageTable {
+    uint64_t link; // immutable parent entry apart from hardware A
+    uint64_t* table;
+};
+ImagePhase g_image_phase{};
+uint64_t g_image_start, g_image_end, g_image_next = 1;
+uint64_t g_image_top_link, g_image_pd_link;
+uint64_t* g_image_pdpt;
+uint64_t* g_image_pd;
+uint32_t g_image_count, g_image_first_table, g_image_table_count, g_image_cpus;
+ImageSlot g_images[kModuleSlots];
+ImageTable g_image_tables[kModuleTables];
+ImageSlot* g_image_allocating;
+
+bool module_image_va(uint64_t virt) {
+    return g_image_start && virt >= g_image_start && virt < g_image_end;
+}
+bool module_image_overlap(uint64_t virt, uint64_t bytes) {
+    return g_image_start && bytes && virt < g_image_end &&
+        (virt >= g_image_start || bytes > g_image_start - virt);
+}
 
 // This arena owns only fresh native RAM. Keep it distinct from the
 // ordinary temporary VMM arena and from all physical MMIO/probe services.
@@ -391,7 +432,7 @@ void invalidate_mapping(uint64_t virt) {
 
 bool map(uint64_t virt, uint64_t phys, PageFlags flags) {
     sync::ScopedLock vm_guard(g_vm_lock);
-    if (nvidia_ram_va(virt)) return false;
+    if (nvidia_ram_va(virt) || module_image_va(virt)) return false;
 #if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
     if (owned_arena_va(virt) || owned_physical(phys & kAddress, kPage)) return false;
 #endif
@@ -408,7 +449,7 @@ bool map(uint64_t virt, uint64_t phys, PageFlags flags) {
 
 bool unmap(uint64_t virt) {
     sync::ScopedLock vm_guard(g_vm_lock);
-    if (nvidia_ram_va(virt)) return false;
+    if (nvidia_ram_va(virt) || module_image_va(virt)) return false;
 #if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
     if (owned_arena_va(virt)) return false;
 #endif
@@ -421,7 +462,7 @@ bool unmap(uint64_t virt) {
 
 bool protect(uint64_t virt, PageFlags flags) {
     sync::ScopedLock vm_guard(g_vm_lock);
-    if (nvidia_ram_va(virt)) return false;
+    if (nvidia_ram_va(virt) || module_image_va(virt)) return false;
 #if defined(NEKO_MMIO_FIXTURE) && NEKO_MMIO_FIXTURE
     if (owned_arena_va(virt)) return false;
 #endif
@@ -453,7 +494,8 @@ bool map_fresh(uint64_t virt, size_t size, PageFlags flags) {
     sync::ScopedLock vm_guard(g_vm_lock);
     if (size > ~uint64_t(0) - (kPage - 1)) return false;
     uint64_t pages = (size + kPage - 1) / kPage;
-    if (nvidia_ram_overlap(virt & ~(kPage - 1), pages * kPage)) return false;
+    if (nvidia_ram_overlap(virt & ~(kPage - 1), pages * kPage) ||
+        module_image_overlap(virt & ~(kPage - 1), pages * kPage)) return false;
     for (uint64_t i = 0; i < pages; ++i) {
         void* frame = pmm::alloc_page();
         if (!frame || !map(virt + i * kPage, pmm::virt_to_phys(frame), flags)) {
@@ -479,7 +521,9 @@ void* map_mmio(uint64_t phys, size_t size) {
     uint64_t first = phys & ~(kPage - 1);
     uint64_t last = (phys + size + kPage - 1) & ~(kPage - 1);
     if (first > ~uint64_t(0) - g_hhdm || last > ~uint64_t(0) - g_hhdm ||
-        nvidia_ram_overlap(g_hhdm + first, last - first)) return nullptr;
+        nvidia_ram_overlap(g_hhdm + first, last - first) ||
+        module_image_overlap(g_hhdm + first, last - first) ||
+        module_image_va(g_hhdm + phys)) return nullptr;
     for (uint64_t p = first; p < last; p += kPage) {
         uint64_t* pte = entry(g_hhdm + p, 0, true);
         if (!pte || (*pte & kPresent)) continue;  // already reachable (RAM in the HHDM, or mapped earlier)
@@ -488,6 +532,435 @@ void* map_mmio(uint64_t phys, size_t size) {
     }
     return reinterpret_cast<void*>(g_hhdm + phys);
 }
+
+// ------------------------------------------------ authenticated native module image storage
+namespace module_image {
+namespace {
+constexpr uint32_t image_top = (kModuleBase >> 39) & 0x1ff;
+constexpr uint32_t image_middle = (kModuleBase >> 30) & 0x1ff;
+static_assert(((kModuleBase - kPage) >> 30) == (kModuleBase >> 30));
+static_assert(((kModuleLimit - 1) >> 30) == (kModuleBase >> 30));
+static_assert((kKernelVirtualBase >> 30) == (kModuleBase >> 30));
+
+[[noreturn]] void uncertain(ImageSlot& slot, const char* why) {
+    slot.state = ImageState::Quarantined;
+    panic(why); // never return detached or uncertain backing to PMM
+}
+
+bool valid_frame(const void* frame) {
+    if (!frame || (reinterpret_cast<uint64_t>(frame) & (kPage - 1))) return false;
+    const uint64_t phys = pmm::virt_to_phys(frame);
+    return phys && !(phys & ~kAddress) && phys <= ~uint64_t(0) - g_hhdm &&
+        pmm::phys_to_virt(phys) == frame;
+}
+
+bool valid_parent(uint64_t e) {
+    // Native boot tables are writable, present and WB. Intermediate U is
+    // legitimate; supervisor-only protection is decided by the leaf.
+    constexpr uint64_t allowed = kAddress | kPresent | kWritable | kUser | kAccessed;
+    return (e & (kPresent | kWritable)) == (kPresent | kWritable) &&
+        !(e & ~allowed) && valid_frame(table(e));
+}
+
+// These table pointers are native boot-created or freshly allocated by
+// register_catalogue. Compare the *actual* parent identity before using a
+// saved child. Never follow a new/unknown, huge or nonpresent ancestor.
+// CR3 is the current actual native root; its high-half entry is shared.
+bool image_ancestry() {
+    auto* current = table(cpu::read_cr3());
+    return g_pml4 && g_image_pdpt && g_image_pd &&
+        valid_frame(current) &&
+        (g_pml4[image_top] & ~kAccessed) == g_image_top_link &&
+        (current[image_top] & ~kAccessed) == g_image_top_link &&
+        (g_image_pdpt[image_middle] & ~kAccessed) == g_image_pd_link;
+}
+
+uint64_t* image_pte(uint64_t va) {
+    if (!module_image_va(va) || (va & (kPage - 1)) || !image_ancestry()) return nullptr;
+    const uint32_t index = (va >> 21) & 0x1ff;
+    if (index < g_image_first_table || index - g_image_first_table >= g_image_table_count) return nullptr;
+    const auto& pt = g_image_tables[index - g_image_first_table];
+    if (!pt.table || (g_image_pd[index] & ~kAccessed) != pt.link) return nullptr;
+    return &pt.table[(va >> 12) & 0x1ff];
+}
+
+bool zero_leaf(uint64_t va) {
+    const auto* pte = image_pte(va);
+    return pte && !*pte;
+}
+
+bool guards_clear(const ImageSlot& slot) {
+    return zero_leaf(slot.base - kPage) && zero_leaf(slot.base + uint64_t(slot.pages) * kPage);
+}
+
+bool slot_absent(const ImageSlot& slot) {
+    if (!guards_clear(slot)) return false;
+    for (uint32_t i = 0; i < slot.pages; ++i)
+        if (!zero_leaf(slot.base + uint64_t(i) * kPage)) return false;
+    return true;
+}
+
+PageFlags expected_flags(const ImageSlot& slot, uint32_t i) {
+    if (slot.state == ImageState::Writable) return PageFlags::Write;
+    return i < slot.rx_pages ? PageFlags::Execute :
+           i < slot.ro_pages ? PageFlags::None : PageFlags::Write;
+}
+
+bool slot_mapped(const ImageSlot& slot) {
+    if ((slot.state != ImageState::Writable && slot.state != ImageState::Sealed) ||
+        !slot.generation || !slot.frames || slot.allocated != slot.pages ||
+        slot.installed != slot.pages || !guards_clear(slot)) return false;
+    if (slot.state == ImageState::Sealed &&
+        (!slot.rx_pages || slot.rx_pages > slot.ro_pages || slot.ro_pages > slot.pages)) return false;
+    for (uint32_t i = 0; i < slot.pages; ++i) {
+        const auto* pte = image_pte(slot.base + uint64_t(i) * kPage);
+        if (!pte || !valid_frame(slot.frames[i]) ||
+            (*pte & ~kLeafMutable) !=
+                (pmm::virt_to_phys(slot.frames[i]) | leaf_flags(expected_flags(slot, i), false))) return false;
+    }
+    return true;
+}
+
+bool slot_idle(const ImageSlot& slot) {
+    return slot.state == ImageState::Idle && !slot.generation && !slot.frames &&
+        !slot.allocated && !slot.installed && !slot.rx_pages && !slot.ro_pages && slot_absent(slot);
+}
+
+ImageSlot* slot_for(const void* owner, uint32_t index) {
+    return owner && index < g_image_count && g_images[index].owner == owner ? &g_images[index] : nullptr;
+}
+
+ImageSlot* lease_for(const void* owner, Lease lease) {
+    auto* slot = slot_for(owner, lease.slot);
+    return slot && lease.generation && slot->generation == lease.generation ? slot : nullptr;
+}
+
+// Boot.cpp calls the actual early platform loader BEFORE constructors,
+// sti and smp_start. The one-way later transition is in drivers::init,
+// after the sole AP-start call. A count of one alone never selects Early.
+// Every actually launched CPU must be online before and after a runtime
+// flush. Late/unacknowledged APs cannot authorize image-frame reuse.
+bool complete_cpus() {
+    if (!smp::g_percpu_ready || !g_image_cpus || g_image_cpus > smp::kMaxCpus ||
+        smp::cpu_count() != g_image_cpus) return false;
+    for (uint32_t i = 0; i < smp::kMaxCpus; ++i) {
+        const bool online = __atomic_load_n(&smp::g_cpus[i].online, __ATOMIC_ACQUIRE);
+        if (online != (i < g_image_cpus) ||
+            (online && (smp::g_cpus[i].self != &smp::g_cpus[i] || smp::g_cpus[i].index != i))) return false;
+    }
+    auto* current = smp::this_cpu();
+    return current && current->index < g_image_cpus && current == &smp::g_cpus[current->index];
+}
+
+bool context(const ImageSlot& slot, uint64_t flags) {
+    if (!complete_cpus() || exc::state()->irq_depth) return false;
+    if (g_image_phase == ImagePhase::Early)
+        return &slot == &g_images[0] && !(flags & (1u << 9)) && smp::cpu_index() == 0;
+    return g_image_phase == ImagePhase::Runtime && (flags & (1u << 9));
+}
+
+// Caller holds the IRQ-masking VMM SpinLock, from local invalidation
+// through checked remote generation acknowledgement. No generic void
+// shootdown and no return of frames on uncertain acknowledgement.
+void flush(ImageSlot& slot) {
+    if (!complete_cpus()) uncertain(slot, "vmm: module image CPU set uncertain");
+    smp::tlb_flush_local(slot.base, slot.pages);
+    if (!smp::tlb_shootdown_range_checked(slot.base, slot.pages) || !complete_cpus())
+        uncertain(slot, "vmm: module image strict TLB acknowledgement failed");
+}
+
+// Sort only the private, not-yet-mapped actual PMM frame ledger. Ordering
+// the fresh zeroed pages is immaterial to the subsequent image copy. An
+// allocation-free heapsort avoids a quadratic IRQ-off duplicate scan.
+void sift_frames(void** a, uint32_t root, uint32_t n) {
+    while (root < n / 2) {
+        uint32_t child = 2 * root + 1;
+        if (child + 1 < n && reinterpret_cast<uint64_t>(a[child]) < reinterpret_cast<uint64_t>(a[child + 1])) ++child;
+        if (reinterpret_cast<uint64_t>(a[root]) >= reinterpret_cast<uint64_t>(a[child])) break;
+        void* tmp = a[root]; a[root] = a[child]; a[child] = tmp;
+        root = child;
+    }
+}
+void sort_frames(void** a, uint32_t n) {
+    for (uint32_t i = n / 2; i; --i) sift_frames(a, i - 1, n);
+    for (uint32_t i = n; i > 1; --i) {
+        void* tmp = a[0]; a[0] = a[i - 1]; a[i - 1] = tmp;
+        sift_frames(a, 0, i - 1);
+    }
+}
+
+bool table_frame(const void* frame) {
+    if (frame == g_pml4 || frame == g_image_pdpt || frame == g_image_pd ||
+        frame == table(cpu::read_cr3())) return true;
+    for (uint32_t i = 0; i < g_image_table_count; ++i)
+        if (frame == g_image_tables[i].table) return true;
+    return false;
+}
+
+bool ledger_known(const ImageSlot& slot) {
+    if (!slot.frames || slot.allocated > slot.pages) return false;
+    for (uint32_t i = 0; i < slot.allocated; ++i)
+        if (!valid_frame(slot.frames[i]) || table_frame(slot.frames[i]) ||
+            (i && reinterpret_cast<uint64_t>(slot.frames[i - 1]) >= reinterpret_cast<uint64_t>(slot.frames[i]))) return false;
+    // Distinct backing across all actual outstanding module leases, too.
+    for (uint32_t k = 0; k < g_image_count; ++k) {
+        const auto& other = g_images[k];
+        if (&other == &slot) continue;
+        if (other.state == ImageState::Idle) {
+            if (other.frames || other.generation || other.allocated || other.installed ||
+                other.rx_pages || other.ro_pages) return false;
+            continue;
+        }
+        if (!other.frames || !other.generation || other.allocated != other.pages ||
+            other.installed != other.pages ||
+            (other.state != ImageState::Writable && other.state != ImageState::Sealed)) return false;
+        uint32_t i = 0, j = 0;
+        while (i < slot.allocated && j < other.allocated) {
+            const auto a = reinterpret_cast<uint64_t>(slot.frames[i]);
+            const auto b = reinterpret_cast<uint64_t>(other.frames[j]);
+            if (a == b) return false;
+            if (a < b) ++i; else ++j;
+        }
+    }
+    return true;
+}
+
+// Under VMM lock, only after actual leaf absence and checked retirement,
+// or never-mapped allocation failure. Free actual saved pointers, not a
+// physical address recovered from a translation. Heap storage is returned
+// separately, outside g_vm_lock (heap growth itself uses VMM).
+void** return_frames(ImageSlot& slot, bool retired_image) {
+    if (!slot.generation || slot.generation <= slot.retired || !slot_absent(slot) || !ledger_known(slot))
+        uncertain(slot, "vmm: module image backing ownership uncertain");
+    void** ledger = slot.frames;
+    for (uint32_t i = 0; i < slot.allocated; ++i) pmm::free_page(ledger[i]);
+    if (retired_image) slot.retired = slot.generation;
+    slot.frames = nullptr;
+    slot.generation = 0;
+    slot.allocated = slot.installed = slot.rx_pages = slot.ro_pages = 0;
+    slot.state = ImageState::Idle;
+    return ledger;
+}
+} // namespace
+
+void register_catalogue(const uint64_t* bases, const void* const* owners, uint32_t count) {
+    cpu::InterruptGuard irq;
+    sync::ScopedLock guard(g_vm_lock);
+    if (g_image_phase != ImagePhase::Cold || !g_ready || !g_pml4 || !smp::g_percpu_ready ||
+        (irq.flags & (1u << 9)) || smp::cpu_index() || exc::state()->irq_depth ||
+        !bases || !owners || !count || count > kModuleSlots || bases[0] != kModuleBase ||
+        bases[count] > kModuleLimit || table(cpu::read_cr3()) != g_pml4)
+        panic("vmm: invalid early native module catalogue");
+    g_image_cpus = 1;
+    if (!complete_cpus()) panic("vmm: module catalogue not in pre-AP BSP phase");
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!owners[i] || (bases[i + 1] & (kPage - 1)) || bases[i + 1] <= bases[i] ||
+            bases[i + 1] - bases[i] < 2 * kPage || bases[i + 1] > kModuleLimit ||
+            bases[i + 1] - bases[i] - kPage > ~uint32_t(0))
+            panic("vmm: invalid native module catalogue extent");
+        for (uint32_t j = 0; j < i; ++j)
+            if (owners[i] == owners[j]) panic("vmm: duplicate native module slot owner");
+        g_images[i].owner = owners[i];
+        g_images[i].base = bases[i];
+        g_images[i].pages = uint32_t((bases[i + 1] - bases[i]) / kPage - 1);
+    }
+    g_image_count = count;
+    g_image_start = bases[0] - kPage;
+    g_image_end = bases[count];
+    // The shared PML4/PDPT/PD path was built by vmm::init for the actual
+    // kernel sections. Do not adopt an unknown existing module PT, even
+    // if a leaf translation appears absent. The exact intersected PDEs
+    // must be zero, outside the kernel and its symbols.
+    if (reinterpret_cast<uint64_t>(__symbols_end) > (g_image_start & ~(kLargePage - 1)) ||
+        !valid_parent(g_pml4[image_top])) panic("vmm: module image kernel ancestry invalid");
+    g_image_top_link = g_pml4[image_top] & ~kAccessed;
+    g_image_pdpt = table(g_image_top_link);
+    if (g_image_pdpt == g_pml4 || !valid_parent(g_image_pdpt[image_middle])) panic("vmm: module image PD ancestry invalid");
+    g_image_pd_link = g_image_pdpt[image_middle] & ~kAccessed;
+    g_image_pd = table(g_image_pd_link);
+    if (g_image_pd == g_pml4 || g_image_pd == g_image_pdpt)
+        panic("vmm: module image table ancestry aliases");
+    g_image_first_table = (g_image_start >> 21) & 0x1ff;
+    const uint32_t last = ((g_image_end - 1) >> 21) & 0x1ff;
+    if (last < g_image_first_table || last - g_image_first_table >= kModuleTables)
+        panic("vmm: module image table extent invalid");
+    const uint32_t tables = last - g_image_first_table + 1;
+    for (uint32_t i = 0; i < tables; ++i)
+        if (g_image_pd[g_image_first_table + i]) panic("vmm: module image catalogue overlaps a native table");
+    // Keep these actual lower tables for the kernel lifetime, as for
+    // existing non-temporary kernel mappings. Table OOM remains fatal
+    // during boot; no module data frame or leaf is yet admitted.
+    for (uint32_t i = 0; i < tables; ++i) {
+        auto* pt = new_table();
+        if (!valid_frame(pt) || table_frame(pt)) panic("vmm: invalid module image PT backing");
+        for (uint32_t j = 0; j < 512; ++j)
+            if (pt[j]) panic("vmm: nonzero fresh module image PT");
+        const uint64_t link = pmm::virt_to_phys(pt) | kPresent | kWritable | kUser;
+        g_image_tables[i] = {link, pt};
+        g_image_pd[g_image_first_table + i] = link;
+        ++g_image_table_count;
+    }
+    for (uint32_t i = 0; i < count; ++i)
+        if (!slot_idle(g_images[i])) panic("vmm: populated native module image or guard before load");
+    g_image_phase = ImagePhase::Early;
+}
+
+void finish_early() {
+    cpu::InterruptGuard irq;
+    sync::ScopedLock guard(g_vm_lock);
+    if (g_image_phase != ImagePhase::Early || !context(g_images[0], irq.flags) ||
+        g_image_allocating || g_images[0].state != ImageState::Sealed || !slot_mapped(g_images[0]))
+        panic("vmm: early platform image ownership invalid");
+    g_image_phase = ImagePhase::Between;
+}
+
+void enter_runtime() {
+    cpu::InterruptGuard irq;
+    sync::ScopedLock guard(g_vm_lock);
+    const uint32_t started = smp::cpu_count();
+    if (g_image_phase != ImagePhase::Between || !g_ready || !smp::g_percpu_ready ||
+        !(irq.flags & (1u << 9)) || exc::state()->irq_depth || !started || started > smp::kMaxCpus)
+        panic("vmm: invalid native module runtime phase");
+    g_image_cpus = started;
+    g_image_phase = ImagePhase::Runtime;
+}
+
+Result acquire(const void* owner, uint32_t index, Lease& out) {
+    uint32_t pages;
+    {
+        cpu::InterruptGuard irq;
+        sync::ScopedLock guard(g_vm_lock);
+        auto* slot = slot_for(owner, index);
+        if (!slot || out.generation || out.slot || g_image_allocating || !slot_idle(*slot))
+            panic("vmm: duplicate or unknown native module image owner");
+        if (!context(*slot, irq.flags)) return Result::Unavailable;
+        if (!g_image_next || g_image_next == ~uint64_t(0)) return Result::Limit;
+        pages = slot->pages;
+    }
+    // Actual frame ledger and zeroed data frames are allocated outside the
+    // VMM lock, before any image leaf is installed. No table allocation or
+    // other fallible operation remains once leaf installation begins.
+    auto** frames = static_cast<void**>(heap::alloc_zeroed(uint64_t(pages) * sizeof(void*)));
+    if (!frames) return Result::NoMemory;
+    ImageSlot* slot;
+    {
+        sync::ScopedLock guard(g_vm_lock);
+        slot = slot_for(owner, index);
+        if (!slot || slot->pages != pages || g_image_allocating || !slot_idle(*slot) ||
+            !g_image_next || g_image_next == ~uint64_t(0))
+            panic("vmm: module image owner changed before allocation");
+        slot->frames = frames;
+        slot->generation = g_image_next++;
+        slot->state = ImageState::Allocating;
+        g_image_allocating = slot;
+    }
+    // Actual loader serialization and the Allocating reservation ensure
+    // only this caller writes the private ledger until it is complete.
+    uint32_t allocated = 0;
+    for (; allocated < pages; ++allocated) {
+        frames[allocated] = pmm::alloc_page();
+        if (!frames[allocated]) break;
+    }
+    sort_frames(frames, allocated);
+    Result result = Result::NoMemory;
+    {
+        cpu::InterruptGuard irq;
+        sync::ScopedLock guard(g_vm_lock);
+        slot->allocated = allocated;
+        if (g_image_allocating != slot || slot->state != ImageState::Allocating ||
+            slot->frames != frames || !slot_absent(*slot) || !ledger_known(*slot))
+            uncertain(*slot, "vmm: module image allocation ownership uncertain");
+        const bool authorized = context(*slot, irq.flags);
+        if (allocated == pages && authorized) {
+            for (uint32_t i = 0; i < pages; ++i) {
+                auto* pte = image_pte(slot->base + uint64_t(i) * kPage);
+                if (!pte || *pte) uncertain(*slot, "vmm: module image leaf changed during installation");
+                *pte = pmm::virt_to_phys(frames[i]) | leaf_flags(PageFlags::Write, false);
+                ++slot->installed;
+            }
+            slot->state = ImageState::Writable;
+            if (!slot_mapped(*slot)) uncertain(*slot, "vmm: module image writable layout invalid");
+            flush(*slot);
+            g_image_allocating = nullptr;
+            out = {slot->generation, index};
+            return Result::Ok;
+        }
+        // No leaf was installed. Even a partial PMM allocation is
+        // returned only after validating every actual obtained frame.
+        if (!authorized) result = Result::Unavailable;
+        frames = return_frames(*slot, false);
+        g_image_allocating = nullptr;
+    }
+    heap::free(frames);
+    return result;
+}
+
+void seal(const void* owner, Lease lease, uint32_t rx_end, uint32_t ro_end) {
+    cpu::InterruptGuard irq;
+    sync::ScopedLock guard(g_vm_lock);
+    auto* slot = lease_for(owner, lease);
+    if (!slot) panic("vmm: unknown native module image seal owner");
+    if (!context(*slot, irq.flags) || g_image_allocating ||
+        slot->state != ImageState::Writable || !slot_mapped(*slot) ||
+        !rx_end || rx_end > ro_end || ro_end > uint64_t(slot->pages) * kPage ||
+        ((rx_end | ro_end) & (kPage - 1)))
+        uncertain(*slot, "vmm: native module image seal state invalid");
+    slot->rx_pages = rx_end / kPage;
+    slot->ro_pages = ro_end / kPage;
+    slot->state = ImageState::Sealed;
+    for (uint32_t i = 0; i < slot->ro_pages; ++i) {
+        auto* pte = image_pte(slot->base + uint64_t(i) * kPage);
+        if (!pte || (*pte & ~kLeafMutable) !=
+            (pmm::virt_to_phys(slot->frames[i]) | leaf_flags(PageFlags::Write, false)))
+            uncertain(*slot, "vmm: module image leaf changed during sealing");
+        *pte = pmm::virt_to_phys(slot->frames[i]) | leaf_flags(expected_flags(*slot, i), false);
+    }
+    if (!slot_mapped(*slot)) uncertain(*slot, "vmm: sealed native module image invalid");
+    flush(*slot); // exact verified RX/R/RW module aliases, before calling entry
+}
+
+void retire(const void* owner, Lease& lease) {
+    void** frames;
+    {
+        cpu::InterruptGuard irq;
+        sync::ScopedLock guard(g_vm_lock);
+        auto* slot = lease_for(owner, lease);
+        if (!slot) panic("vmm: unknown native module image retirement owner");
+        if (!context(*slot, irq.flags) || g_image_allocating || slot->state != ImageState::Sealed ||
+            !slot_mapped(*slot) || !ledger_known(*slot))
+            uncertain(*slot, "vmm: native module image retirement state invalid");
+        // All leaves/guards/owners validated BEFORE clearing any. Keep
+        // the known shared lower tables installed and their neighbors
+        // untouched. Only the actual complete checked TLB acknowledgement
+        // permits data-frame return and reuse of this fixed VA slot.
+        for (uint32_t i = 0; i < slot->pages; ++i) {
+            auto* pte = image_pte(slot->base + uint64_t(i) * kPage);
+            if (!pte || (*pte & ~kLeafMutable) !=
+                (pmm::virt_to_phys(slot->frames[i]) | leaf_flags(expected_flags(*slot, i), false)))
+                uncertain(*slot, "vmm: module image leaf changed during retirement");
+            *pte = 0;
+        }
+        if (!slot_absent(*slot)) uncertain(*slot, "vmm: native module image withdrawal invalid");
+        flush(*slot);
+        frames = return_frames(*slot, true);
+        lease = {};
+    }
+    heap::free(frames);
+}
+
+bool idle(const void* owner, uint32_t index, uint64_t* retired_generation) {
+    sync::ScopedLock guard(g_vm_lock);
+    auto* slot = slot_for(owner, index);
+    if (!slot || !slot_idle(*slot)) return false;
+    if (retired_generation) *retired_generation = slot->retired;
+    return true;
+}
+bool live(const void* owner, Lease lease) {
+    sync::ScopedLock guard(g_vm_lock);
+    auto* slot = lease_for(owner, lease);
+    return slot && slot->state == ImageState::Sealed && slot_mapped(*slot);
+}
+} // namespace module_image
 
 // ------------------------------------------------------------------ owned native scatter RAM
 namespace nvidia_ram {
@@ -1356,6 +1829,7 @@ bool space_protect(uint64_t* pml4, uint64_t virt, PageFlags flags) {
 
 void space_add_flags(uint64_t* pml4, uint64_t virt, PageFlags flags) {
     sync::ScopedLock vm_guard(g_vm_lock);
+    if (module_image_va(virt)) return;
     uint64_t* pte = entry_in(pml4, virt & ~(kPage - 1), 0, false);
     if (!pte || !(*pte & kPresent)) return;
     if (has(flags, PageFlags::Write)) *pte |= kWritable;
