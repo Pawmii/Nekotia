@@ -32,6 +32,12 @@ EMFILE = "nvtest: actual named control File EMFILE rollback, fresh open and hist
 OPENER = "nvtest: exact control opener subject/image across dup, fork, failed and successful exec verified; no authority"
 RAM = ("nvtest: actual bounded per-open ordinary RAM views, rights, independent backing "
        "and inherited retirement verified; no GPU mapping")
+CLOCK_JOIN = "[nvidia] actual clock handoff CPU worker joined before diagnostic owner release"
+CONTENTION_JOIN = "[nvidia] actual contention CPU workers joined before diagnostic owner release"
+TYPED_BACKING = "[nvidia] native typed compound/scatter CPU backing owner and exact map-frame metadata verified; no DMA grant"
+ACPI_CONFIG = "nvtest: ACPI namespace service unavailable, battery unknown; private upstream static config "
+BAR = "nvtest: QEMU pci-testdev BAR mapping and teardown passed"
+NVTEST_DONE = "nvtest: version negotiation, PCI, firmware staging, NVPort, host-page mappings and RM TLS passed"
 
 
 def need(condition, message):
@@ -69,6 +75,28 @@ def check(log: bytes, firmware: int):
     emfile, = positions(EMFILE, 1)
     opener, = positions(OPENER, 1)
     ram, = positions(RAM, 1)
+    acpi = [i for i, line in enumerate(lines) if line.startswith(ACPI_CONFIG)]
+    need(len(acpi) == 1 and lines[acpi[0]] in
+         (ACPI_CONFIG + "checked", ACPI_CONFIG + "blocked by platform readiness"),
+         "expected one actual platform/ACPI diagnostic receipt")
+    clock_join, = positions(CLOCK_JOIN, 1)
+    bar, = positions(BAR, 1)
+    contention = positions(CONTENTION_JOIN, 16)
+    backing = positions(TYPED_BACKING, 16)
+    for prefix, receipt, count in (
+        ("[nvidia] actual clock handoff CPU worker joined", CLOCK_JOIN, 1),
+        ("[nvidia] actual contention CPU workers joined", CONTENTION_JOIN, 16),
+        ("[nvidia] native typed compound/scatter CPU backing owner and exact map-frame metadata", TYPED_BACKING, 16),
+        ("nvtest: QEMU pci-testdev BAR mapping and teardown", BAR, 1),
+        ("nvtest: version negotiation, PCI, firmware staging, NVPort, host-page mappings and RM TLS", NVTEST_DONE, 1),
+    ):
+        need([line for line in lines if line.startswith(prefix)] == [receipt] * count,
+             f"unexpected duplicate or malformed diagnostic receipt: {prefix}")
+    # nvtest invokes d035 once and then sixteen d022/d023/d025 blocks.
+    # Each contention join must precede its own typed backing receipt;
+    # neither subcheck alone substitutes for the final full guest success.
+    worker_pairs = [index for pair in zip(contention, backing) for index in pair]
+    nvtest_done, = positions(NVTEST_DONE, 1)
     boot, = positions(f"nvtest: firmware boot type {firmware}", 1)
     heading, = positions("selftest:", 1)
     msi_selftest, = positions(MSI_SELFTEST, 1)
@@ -88,7 +116,8 @@ def check(log: bytes, firmware: int):
     summary = summaries[0][0]
     sequence = [uart, drain, context, first, receipt1, fail, second, active, receipt2, committed,
                 negative_image, retry, loaded, heading, msi_selftest, warm_image, driver_selftest,
-                emfile, boot, opener, ram, summary]
+                emfile, boot, opener, ram, acpi[0], clock_join, bar,
+                *worker_pairs, nvtest_done, summary]
     need(all(a < b for a, b in zip(sequence, sequence[1:])),
          "actual rollback/re-entry/publication/guest marker order differs")
     need(not any(line.startswith("[panic-early]") or "NEKOTIA HAS STOPPED" in line
