@@ -1545,6 +1545,62 @@ def main():
             "raw_closure_kernel_resolved_scopes": [],
             "limitation": "actual committed authenticated load identity for named version-only File admission, separate from the active initializer; not a caller privilege, a revocable operation or unload lease, full SYS startup-exclusive owner, real RM client, GPU or DMA grant; symbol presence alone is not runtime proof"}
         report["native_foundations"].append(publication_receipt_report)
+    # Exact actual CPU-worker receipt imports. The existing ordinary
+    # scheduler APIs remain available to other kernel code; these native
+    # worker objects no longer rely on a naked TID or list polling to join.
+    worker_imports = {
+        "spawn": "_ZN4neko5sched14spawn_joinableEPKcPFvmEmRNS0_10WorkerJoinENS0_8PriorityE",
+        "owned": "_ZN4neko5sched12worker_ownedERKNS0_10WorkerJoinE",
+        "is_current": "_ZN4neko5sched17worker_is_currentERKNS0_10WorkerJoinE",
+        "diagnostic_id": "_ZN4neko5sched20worker_diagnostic_idERKNS0_10WorkerJoinE",
+        "try_join": "_ZN4neko5sched8try_joinERNS0_10WorkerJoinE",
+    }
+    worker_all = set(worker_imports.values())
+    worker_basic = worker_all - {worker_imports["diagnostic_id"]}
+    worker_obsolete = {
+        "_ZN4neko5sched5spawnEPKcPFvmEmNS0_8PriorityE",
+        "_ZN4neko5sched15for_each_threadEPNS_4proc7ProcessEPFvPNS0_6ThreadEPvES6_",
+    }
+    worker_signed_units = {
+        "nvidia.os.o": worker_basic,
+        "nvidia.platform_os.o": worker_basic - {worker_imports["is_current"]},
+        "nvidia.rm_timer_os.o": worker_all,
+    }
+    worker_raw_unit = "nvidia.rm_work_os.o"
+    worker_receipt_report = None
+    if any(p.name in worker_signed_units for p in providers) or any(p.name == worker_raw_unit for p in raw_only):
+        def worker_unit_imports(paths, name, expected):
+            units = [p for p in paths if p.name == name]
+            if len(units) != 1:
+                raise RuntimeError("actual native worker source object missing or duplicated: " + name)
+            undefined = nm(units[0], undefined=True)
+            if (set(undefined) & worker_all != expected or
+                    not all(undefined.get(n) == "U" for n in expected) or
+                    worker_obsolete & set(undefined)):
+                raise RuntimeError("actual worker receipt imports incomplete or old numeric join retained: " + name)
+            return sorted(expected)
+
+        actual_worker_units = {
+            name: worker_unit_imports(providers, name, names)
+            for name, names in worker_signed_units.items()
+        }
+        if a.raw_extra_root or any(p.name == worker_raw_unit for p in raw_only):
+            actual_worker_units[worker_raw_unit] = worker_unit_imports(raw_only, worker_raw_unit, worker_basic)
+        signed_undefined = nm(a.prelink, undefined=True)
+        if (not all(signed_undefined.get(n) == "U" and final.get(n) == "A" and n in kernel
+                    for n in worker_all) or
+                worker_all & set(prelink) or worker_obsolete & set(signed_undefined)):
+            raise RuntimeError("actual signed CPU-worker retirement receipts missing or prior numeric join retained")
+        worker_receipt_report = {
+            "facility": "kernel-exact-cpu-worker-post-switch-retirement-receipt",
+            "exact_native_kernel_imports": sorted(worker_all),
+            "actual_worker_object_imports": actual_worker_units,
+            "old_numeric_worker_imports_absent": sorted(worker_obsolete),
+            "kernel_export_table_resolved": True,
+            "raw_closure_kernel_resolved_scopes": [],
+            "limitation": "actual private scheduler receipt imports for existing CPU contention, clock, deferred and timer diagnostics; no worker pointer or user API, arbitrary producer admission, device ownership or full RM readiness; the raw deferred domain is not executed and symbol presence alone is not runtime proof",
+        }
+        report["native_foundations"].append(worker_receipt_report)
     named_file_units = [p for p in providers if p.name == "nvidia.file_state.o"]
     empty_file_units = [p for p in a.raw_provider if p.name == "rm_file_private.o"]
     if named_file_units or empty_file_units:
@@ -2028,6 +2084,16 @@ def main():
                         publication_receipt not in closure["resolved_by_kernel_exports"]):
                     raise RuntimeError("actual NVIDIA committed publication query not resolved by kernel export table in " + scope)
                 publication_receipt_report["raw_closure_kernel_resolved_scopes"].append(scope)
+
+    if worker_receipt_report is not None:
+        for scope in ("raw_combined_link", "raw_runtime_extended_link", "raw_device_path_link"):
+            closure = report.get(scope)
+            if closure is not None:
+                if (closure["status"] != "relocatable-only-not-a-driver" or
+                        not worker_all <= set(closure["resolved_by_kernel_exports"]) or
+                        worker_obsolete & {x["symbol"] for x in closure["unresolved"]}):
+                    raise RuntimeError("actual new kernel worker receipts not resolved or old numeric join retained in " + scope)
+                worker_receipt_report["raw_closure_kernel_resolved_scopes"].append(scope)
 
     (a.out / "native.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     (a.out / "startup-native.imports").write_text("".join(n+"\n" for n in sorted(imports)))

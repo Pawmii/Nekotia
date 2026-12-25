@@ -35,6 +35,11 @@ KERNEL_LDFLAGS += -u _ZN4neko4proc20per_open_ram_fixtureEm
 KERNEL_LDFLAGS += -u _ZN4neko7drivers18current_load_epochEPFlvE
 # Exact committed load identity for the named version-only control open.
 KERNEL_LDFLAGS += -u _ZN4neko7drivers20published_load_epochEPFlvE
+# Exact native scheduler retirement receipts for the existing CPU workers.
+# No numeric TID join, user interface, or full RM producer admission.
+KERNEL_LDFLAGS += -u _ZN4neko5sched14spawn_joinableEPKcPFvmEmRNS0_10WorkerJoinENS0_8PriorityE \
+    -u _ZN4neko5sched12worker_ownedERKNS0_10WorkerJoinE -u _ZN4neko5sched17worker_is_currentERKNS0_10WorkerJoinE \
+    -u _ZN4neko5sched20worker_diagnostic_idERKNS0_10WorkerJoinE -u _ZN4neko5sched8try_joinERNS0_10WorkerJoinE
 # Integration-only private-user backing pin tests, not RM memory import.
 KERNEL_LDFLAGS += -u _ZN4neko8user_pin24diagnostic_begin_currentEm -u _ZN4neko8user_pin15diagnostic_stepEm
 # Actual private-current CPU lease only; no RM mapping/authority interface.
@@ -150,7 +155,7 @@ $(MOD)/nvidia.rm.o $(MOD)/nvidia.port.o &: $(NV_ROOT)/.ready drivers/nvidia/rm.m
 	cp $(NV_RM)/_out/neko/probe.o $(MOD)/nvidia.rm.o
 	cp $(NV_RM)/_out/neko/neko-runtime.o $(MOD)/nvidia.port.o
 
-$(MOD)/nvidia.os.o: drivers/nvidia/os.cpp drivers/nvidia/port.h drivers/nvidia/rm_work_os.hpp
+$(MOD)/nvidia.os.o: drivers/nvidia/os.cpp drivers/nvidia/port.h drivers/nvidia/rm_work_os.hpp drivers/nvidia/worker_join.h runtime/include/neko/sched.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
@@ -186,7 +191,7 @@ $(MOD)/nvidia.screen.o: drivers/nvidia/screen_os.cpp drivers/nvidia/screen_os.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
-$(MOD)/nvidia.platform_os.o: drivers/nvidia/platform_os.cpp drivers/nvidia/platform_os.h $(GEN_CPP)
+$(MOD)/nvidia.platform_os.o: drivers/nvidia/platform_os.cpp drivers/nvidia/platform_os.h $(GEN_CPP) drivers/nvidia/worker_join.h runtime/include/neko/sched.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
@@ -234,7 +239,7 @@ $(MOD)/nvidia.rm_file_private.o: drivers/nvidia/rm_file_private.cpp drivers/nvid
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
-$(MOD)/nvidia.rm_timer_os.o: drivers/nvidia/rm_timer_os.cpp drivers/nvidia/rm_timer_os.h runtime/include/neko/sched.hpp
+$(MOD)/nvidia.rm_timer_os.o: drivers/nvidia/rm_timer_os.cpp drivers/nvidia/rm_timer_os.h runtime/include/neko/sched.hpp drivers/nvidia/worker_join.h
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
@@ -273,7 +278,7 @@ NV_RAW_WORK_ROOTS := os_queue_work_item os_flush_work_queue os_is_queue_flush_on
     neko_nv_rm_work_drain_before_shutdown neko_nv_rm_work_shutdown_complete \
     neko_nv_rm_work_attach neko_nv_rm_work_detach
 
-$(NV_NATIVE_AUDIT)/nvidia.rm_work_os.o: drivers/nvidia/rm_work_os.cpp drivers/nvidia/rm_work_os.h drivers/nvidia/rm_work_os.hpp drivers/nvidia/port.h
+$(NV_NATIVE_AUDIT)/nvidia.rm_work_os.o: drivers/nvidia/rm_work_os.cpp drivers/nvidia/rm_work_os.h drivers/nvidia/rm_work_os.hpp drivers/nvidia/port.h drivers/nvidia/worker_join.h runtime/include/neko/sched.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(KERNEL_FLAGS) -c $< -o $@
 
