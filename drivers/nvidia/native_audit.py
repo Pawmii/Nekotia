@@ -235,9 +235,11 @@ COMPILED_REPLACEMENTS = {
     "core.o": ("port-core-native.o", "core.c",
                ("portInitialize", "portShutdown", "portIsInitialized", "neko_nv_port_native_refs")),
     "tls.o": ("tls-native.o", "tls.c",
-              ("tlsInitialize", "tlsShutdown", "neko_nv_tls_native_refs", "neko_nv_tls_native_idle")),
+              ("tlsInitialize", "tlsShutdown", "neko_nv_tls_native_refs", "neko_nv_tls_native_idle",
+               "neko_nv_tls_native_entries_empty")),
     "thread_state.o": ("thread-state-native.o", "thread_state.c",
-                       ("threadStateGlobalAlloc", "threadStateGlobalFree", "neko_nv_thread_native_idle")),
+                       ("threadStateGlobalAlloc", "threadStateGlobalFree", "neko_nv_thread_native_idle",
+                        "neko_nv_thread_native_drain_ready")),
     "os_stubs.o": ("os-stubs-native.o", "os_stubs.c",
                    ("osInitGetAcpiTable", "osGetAcpiTable")),
     "g_fabric_nvoc.o": ("g-fabric-native.o", "g_fabric_nvoc.c",
@@ -315,6 +317,21 @@ NATIVE_INIT_HASHES = {
 }
 
 
+NATIVE_DRAIN_EVIDENCE = {
+    'src/kernel/platform/cpu.c': 'a7e96f291b99c67d535473447871e36fdce48496cf1880b746d3f6a6c558555a',
+    'src/kernel/os/os_init.c': '4ad9881215cd1ca5dd814ad4568a55008f2920fd3c0c5b642c3403de4ed6d287',
+    'src/kernel/core/system.c': '418f7bef6ca255f5a9e6a9e3cff2f011adfe6968b7f07d5ff5772c8ff5f41b29',
+    'inc/kernel/core/thread_state.h': 'f53c235fb50f681d54e8bd90b39fffd044757156f8ee163af9d022faa87c1ca0',
+    'generated/g_system_nvoc.h': '37d1deed2d3154df4b45785154991c77f7aa272b94d9c247d07124141182be77',
+    'inc/libraries/containers/map.h': 'a558fd93b36e8dfbd64d8ec6d54643b762cb499ff92aeb7de646cd6daebfc4a2',
+    'src/libraries/containers/map.c': '40c3f3906053a4f13dd43bd9d03a079428d8c5346fabd7f399c9402dd9d2d77c',
+}
+NATIVE_DRAIN_HELPERS = {
+    "tls-native.o": "neko_nv_tls_native_entries_empty",
+    "thread-state-native.o": "neko_nv_thread_native_drain_ready",
+}
+
+
 def native_init_provenance(manifest, source_dir, raw_by_name):
     selected = set(raw_by_name) & set(NATIVE_INIT_HASHES)
     if not selected:
@@ -324,9 +341,13 @@ def native_init_provenance(manifest, source_dir, raw_by_name):
     if selected != set(NATIVE_INIT_HASHES) or not manifest:
         raise RuntimeError("all verified native startup-library and platform-table derivatives and provenance required")
     data = json.loads(manifest.read_text())
-    if data.get("vendor_version") != "620.73.04" or data.get("generator_sha256") != hashlib.sha256(
-            (source_dir / "native_init_patch.py").read_bytes()).hexdigest():
-        raise RuntimeError("unverified native init generator provenance")
+    raw_drain = data.get("raw_thread_tls_drain_observers", {})
+    if (data.get("vendor_version") != "620.73.04" or data.get("generator_sha256") != hashlib.sha256(
+            (source_dir / "native_init_patch.py").read_bytes()).hexdigest() or
+            data.get("drain_evidence_inputs") != NATIVE_DRAIN_EVIDENCE or
+            raw_drain.get("runtime_proved") is not False or
+            raw_drain.get("required_future_gate") != RMAPI_STARTUP_GATE):
+        raise RuntimeError("unverified native init/drain observer generator provenance")
     records = data.get("units", [])
     if len(records) != len(NATIVE_INIT_HASHES):
         raise RuntimeError("incomplete native init unit provenance")
@@ -341,6 +362,12 @@ def native_init_provenance(manifest, source_dir, raw_by_name):
            row.get("original_sha256") != pinned or row.get("generated_sha256") != hashlib.sha256(
                (manifest.parent / generated).read_bytes()).hexdigest() or not row.get("changes"):
             raise RuntimeError(f"unverified native derivative source: {obj}")
+        if obj in NATIVE_DRAIN_HELPERS:
+            if (nm(artifact).get(NATIVE_DRAIN_HELPERS[obj]) != "T" or
+                    nm(artifact, undefined=True).get(RMAPI_STARTUP_GATE) != "U"):
+                raise RuntimeError(f"unverified raw-only native owner drain observation: {obj}")
+            row = {**row, "pinned_drain_evidence_inputs": data["drain_evidence_inputs"],
+                   "raw_thread_tls_drain_observers": raw_drain}
         result[obj] = row
     return result
 
@@ -1736,7 +1763,8 @@ def main():
             raise RuntimeError("actual signed private RM API lock lifecycle incomplete")
         raw_startup_only = {"rmapiInitialize", "rmapiShutdown", "rmapiLockAcquire",
                             "rmapiLockRelease", "neko_nv_rmapi_empty_owned",
-                            "neko_nv_rmapi_shutdown_empty_owned", RMAPI_STARTUP_GATE}
+                            "neko_nv_rmapi_shutdown_empty_owned", RMAPI_STARTUP_GATE,
+                            *NATIVE_DRAIN_HELPERS.values()}
         if (raw_startup_only & (set(prelink) | set(final)) or
                 RMAPI_STARTUP_GATE in (set(nm(a.prelink, undefined=True)) |
                                        set(nm(a.final, undefined=True)) | kernel)):
@@ -1753,6 +1781,13 @@ def main():
             "runtime_proved": False,
             "raw_tls_acquire_failure_runtime_proved": False,
             "limitation": "source-verified and compiled only; actual native lock release on failed TLS acquisition, real complete catalogue and server handle-base status, exact empty-owned stage inverse; no full SYS/client execution or normal shutdown change"})
+    if set(NATIVE_DRAIN_HELPERS) <= {p.name for p in a.raw_provider}:
+        report["native_foundations"].append({
+            "facility": "pinned-raw-thread-TLS-pre-retirement-observers",
+            "raw_observer_symbols": sorted(NATIVE_DRAIN_HELPERS.values()),
+            "required_future_gate": RMAPI_STARTUP_GATE,
+            "runtime_proved": False,
+            "limitation": "source-verified and compiled only; actual owned CPU extent, empty thread/deferred/ISR slots and both TLS entry maps with exact expected references under future exclusive admission; no drain or cleanup of retained entries"})
     if any(p.name == "rmapi-cache-native.o" for p in a.raw_provider):
         cache_roots = {"rmapiControlCacheInit", "rmapiControlCacheFree", "rmapiControlCacheGetMode",
                        "neko_nv_rmapi_cache_fixture", "neko_nv_rmapi_cache_boot_clean",

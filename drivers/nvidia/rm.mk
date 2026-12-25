@@ -29,7 +29,10 @@ $(OUTPUTDIR)/kernel-gsp-native.o: $(OUTPUTDIR)/kernel-gsp-keep.o $(NEKO_NV)/rm.m
 # Exactly the version-pinned open vendor startup-library and table derivatives.
 # Generate into selected output only, never modify the verified source.
 NEKO_INIT_SRC := $(OUTPUTDIR)/native-init-src
-$(NEKO_INIT_SRC)/core.c $(NEKO_INIT_SRC)/tls.c $(NEKO_INIT_SRC)/thread_state.c $(NEKO_INIT_SRC)/nvlog.c $(NEKO_INIT_SRC)/nvlog_printf.c $(NEKO_INIT_SRC)/os_stubs.c $(NEKO_INIT_SRC)/registry.c $(NEKO_INIT_SRC)/manifest.json &: $(NEKO_NV)/native_init_patch.py $(NEKO_NV)/native_init_patch.h $(NEKO_NV)/mcfg_os.h $(NEKO_NV)/registry_boot.h src/libraries/nvport/core/core.c src/libraries/tls/tls.c src/kernel/core/thread_state.c src/kernel/diagnostics/nvlog.c src/kernel/diagnostics/nvlog_printf.c src/kernel/os/os_stubs.c arch/nvalloc/unix/src/registry.c
+NEKO_NATIVE_DRAIN_EVIDENCE := src/kernel/platform/cpu.c src/kernel/os/os_init.c \
+    src/kernel/core/system.c inc/kernel/core/thread_state.h generated/g_system_nvoc.h \
+    inc/libraries/containers/map.h src/libraries/containers/map.c
+$(NEKO_INIT_SRC)/core.c $(NEKO_INIT_SRC)/tls.c $(NEKO_INIT_SRC)/thread_state.c $(NEKO_INIT_SRC)/nvlog.c $(NEKO_INIT_SRC)/nvlog_printf.c $(NEKO_INIT_SRC)/os_stubs.c $(NEKO_INIT_SRC)/registry.c $(NEKO_INIT_SRC)/manifest.json &: $(NEKO_NV)/native_init_patch.py $(NEKO_NV)/native_init_patch.h $(NEKO_NV)/mcfg_os.h $(NEKO_NV)/registry_boot.h src/libraries/nvport/core/core.c src/libraries/tls/tls.c src/kernel/core/thread_state.c src/kernel/diagnostics/nvlog.c src/kernel/diagnostics/nvlog_printf.c src/kernel/os/os_stubs.c arch/nvalloc/unix/src/registry.c $(NEKO_NATIVE_DRAIN_EVIDENCE)
 	python3 -I $(NEKO_NV)/native_init_patch.py --source $(CURDIR) --out $(NEKO_INIT_SRC)
 
 $(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_INIT_SRC)/nvlog.c,$(OUTPUTDIR)/nvlog-native.o))
@@ -80,7 +83,7 @@ $(eval $(call DEFINE_OBJECT_RULE,TARGET,$(NEKO_NV)/rm_start.c))
 $(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_INIT_SRC)/tls.c,$(OUTPUTDIR)/tls-native.o))
 $(eval $(call DEFINE_OBJECT_RULE_WITH_OBJECT_NAME,TARGET,$(NEKO_INIT_SRC)/thread_state.c,$(OUTPUTDIR)/thread-state-native.o))
 $(OUTPUTDIR)/tls-native.o $(OUTPUTDIR)/thread-state-native.o: CFLAGS += -I$(NEKO_NV)
-$(OUTPUTDIR)/tls-native.o $(OUTPUTDIR)/thread-state-native.o: $(NEKO_INIT_SRC)/manifest.json $(NEKO_NV)/native_init_patch.h
+$(OUTPUTDIR)/tls-native.o $(OUTPUTDIR)/thread-state-native.o: $(NEKO_INIT_SRC)/manifest.json $(NEKO_NV)/native_init_patch.h $(NEKO_NV)/rmapi_lock_boot.h $(NEKO_NV)/port.h $(NEKO_NV)/rm_start.h
 $(OUTPUTDIR)/rm_start.o $(OUTPUTDIR)/log_boot.o: $(NEKO_NV)/native_init_patch.h
 # Exact genuine global GPU-lock registry lifecycle derivative. Separate
 # source manifest, never alter the pinned original or add a fake GPU owner.
