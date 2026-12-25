@@ -33,6 +33,8 @@ KERNEL_LDFLAGS += -u _ZN4neko4proc19fd_diagnostic_checkEm -u _ZN4neko4proc18fd_d
 KERNEL_LDFLAGS += -u _ZN4neko4proc20per_open_ram_fixtureEm
 # Exact authenticated synchronous driver-load identity, not full RM admission.
 KERNEL_LDFLAGS += -u _ZN4neko7drivers18current_load_epochEPFlvE
+# Exact committed load identity for the named version-only control open.
+KERNEL_LDFLAGS += -u _ZN4neko7drivers20published_load_epochEPFlvE
 # Integration-only private-user backing pin tests, not RM memory import.
 KERNEL_LDFLAGS += -u _ZN4neko8user_pin24diagnostic_begin_currentEm -u _ZN4neko8user_pin15diagnostic_stepEm
 # Actual private-current CPU lease only; no RM mapping/authority interface.

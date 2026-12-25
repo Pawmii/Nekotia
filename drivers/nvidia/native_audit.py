@@ -1529,6 +1529,22 @@ def main():
             "raw_closure_kernel_resolved_scopes": [],
             "limitation": "authenticated synchronous load entry and exact current native initializer identity only; kernel query neither admits SYS, asynchronous producers, clients, devices or DMA, nor resolves the future full-RM startup-exclusive gate; symbol presence alone is not runtime proof"}
         report["native_foundations"].append(load_receipt_report)
+    # The committed query is distinct from the active initializer receipt.
+    # Both are actual kernel imports; neither supplies the future SYS gate.
+    publication_receipt = "_ZN4neko7drivers20published_load_epochEPFlvE"
+    publication_receipt_report = None
+    if dispatch_units:
+        if (len(dispatch_units) != 1 or nm(dispatch_units[0], undefined=True).get(publication_receipt) != "U" or
+                nm(a.prelink, undefined=True).get(publication_receipt) != "U" or publication_receipt in prelink or
+                publication_receipt not in kernel or final.get(publication_receipt) != "A"):
+            raise RuntimeError("actual signed NVIDIA committed publication query missing or unresolved")
+        publication_receipt_report = {
+            "facility": "kernel-committed-nvidia-named-control-publication-receipt",
+            "exact_native_query_import": publication_receipt,
+            "kernel_export_table_resolved": True,
+            "raw_closure_kernel_resolved_scopes": [],
+            "limitation": "actual committed authenticated load identity for named version-only File admission, separate from the active initializer; not a caller privilege, a revocable operation or unload lease, full SYS startup-exclusive owner, real RM client, GPU or DMA grant; symbol presence alone is not runtime proof"}
+        report["native_foundations"].append(publication_receipt_report)
     named_file_units = [p for p in providers if p.name == "nvidia.file_state.o"]
     empty_file_units = [p for p in a.raw_provider if p.name == "rm_file_private.o"]
     if named_file_units or empty_file_units:
@@ -1552,10 +1568,17 @@ def main():
                 nm(named_file_units[0]).get(principal_relation) != "T" or
                 principal_relation not in nm(dispatch_units[0], undefined=True)):
             raise RuntimeError("named control File does not retain the actual process identity observation and relation dispatch")
+        publication_gate = "neko_nv_control_published_epoch"
+        active_precommit_check = "neko_nv_control_precommit_check"
+        if (publication_receipt_report is None or load_receipt not in named_imports or
+                publication_gate not in named_imports or nm(dispatch_units[0]).get(publication_gate) != "T" or
+                active_precommit_check not in nm(dispatch_units[0], undefined=True) or
+                nm(named_file_units[0]).get(active_precommit_check) != "T"):
+            raise RuntimeError("named control File lacks actual bound active/committed publication admission path")
         named_roots = named_required | {"neko_nv_empty_file_all_cold", "neko_nv_empty_file_counts",
             "neko_nv_empty_file_fixture_status", "neko_nv_empty_file_idle", "neko_nv_control_file_idle",
             "neko_nv_create_control_device", "neko_nv_control_publication_check", "neko_nv_ctl_checks", "neko_nv_ctl_pid_ref",
-            principal_observer, principal_relation}
+            principal_observer, principal_relation, publication_gate, active_precommit_check}
         retained = sorted(named_roots & set(prelink) & set(final))
         if set(retained) != named_roots:
             raise RuntimeError("actual named control native owner/anonymous history/retirement roots incomplete")
@@ -1568,7 +1591,8 @@ def main():
             "retained_private_lifecycle_symbols": retained,
             "named_node_has_event_subscription": False,
             "historical_opener_relation_symbols": [principal_observer, principal_relation],
-            "limitation": "genuine permanently empty pinned nvfp and native locks per actual named File, nonrecycled role-bound lifetime and last-close; version/PID and integration-only scalar historical opener relation, not caller authority or raw identity; poll0/epoll unsupported, no raw vendor getter, full RM cleanup, client, device, mapping, authorization or event grant"})
+            "committed_publication_admission_symbols": [publication_gate, active_precommit_check],
+            "limitation": "genuine permanently empty pinned nvfp and native locks per actual named File, nonrecycled role-bound lifetime and last-close; exact committed load epoch before named File admission; version/PID and integration-only scalar historical opener relation, not caller authority or raw identity; poll0/epoll unsupported, no raw vendor getter, full RM cleanup, client, device, mapping, authorization or event grant"})
     adapter_units = [p for p in providers if p.name == "nvidia.adapter_lifetime.o"]
     if adapter_units:
         def exact_adapter_unit(name, units):
@@ -1996,6 +2020,14 @@ def main():
                         load_receipt not in closure["resolved_by_kernel_exports"]):
                     raise RuntimeError("actual NVIDIA load invocation query not resolved by kernel export table in " + scope)
                 load_receipt_report["raw_closure_kernel_resolved_scopes"].append(scope)
+    if publication_receipt_report is not None:
+        for scope in ("raw_combined_link", "raw_runtime_extended_link", "raw_device_path_link"):
+            closure = report.get(scope)
+            if closure is not None:
+                if (closure["status"] != "relocatable-only-not-a-driver" or
+                        publication_receipt not in closure["resolved_by_kernel_exports"]):
+                    raise RuntimeError("actual NVIDIA committed publication query not resolved by kernel export table in " + scope)
+                publication_receipt_report["raw_closure_kernel_resolved_scopes"].append(scope)
 
     (a.out / "native.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     (a.out / "startup-native.imports").write_text("".join(n+"\n" for n in sorted(imports)))
