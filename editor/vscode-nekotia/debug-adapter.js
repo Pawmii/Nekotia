@@ -315,13 +315,13 @@ class NekotiaDebugSession {
         let connected = false;
         for (let attempt = 0; attempt < 20 && !connected; attempt++) {
             try {
-                await this.mi(`-target-select remote localhost:${port}`);
+                await this.mi(`-target-select remote 127.0.0.1:${port}`);
                 connected = true;
             } catch (e) {
                 await new Promise((r) => setTimeout(r, 250));
             }
         }
-        if (!connected) throw new Error(`gdb could not connect to QEMU on :${port}`);
+        if (!connected) throw new Error(`gdb could not connect to QEMU on 127.0.0.1:${port}`);
         this.stopped = true;
         this.stopOnEntry = !!args.stopOnEntry;
         this.event('initialized', {});

@@ -954,14 +954,14 @@ run-uefi: $(BUILD)/nekotia.iso $(DISK)
 
 # Separate -O0 build in build/debug so breakpoints on C# lines map 1:1 to code. No sound devices (DEBUG_AUDIO=1 adds
 # them): the mixer thread wakes every 10 ms and would keep showing up while stepping.
-# GDB_PORT picks the gdb server port, QEMU_EXTRA adds QEMU options (the VS Code debugger uses both).
+# GDB_PORT picks the loopback-only gdb server port, QEMU_EXTRA adds QEMU options (the VS Code debugger uses both).
 GDB_PORT ?= 1234
 QEMU_EXTRA ?=
 debug: $(DISK)
 	@$(MAKE) --no-print-directory BUILD=$(DEBUG_BUILD) OPT=-O0 $(DEBUG_BUILD)/nekotia.iso
-	@echo "nekotia: starting QEMU paused, gdb server on :$(GDB_PORT)"
-	@( sleep 1; echo "nekotia: QEMU is waiting for gdb on :$(GDB_PORT) (symbols: $(DEBUG_BUILD)/nekotia.elf)" ) &
-	$(QEMU) $(if $(DEBUG_AUDIO),$(QEMU_FLAGS),$(QEMU_BASE)) $(DISK_FLAGS) $(QEMU_EXTRA) -cdrom $(DEBUG_BUILD)/nekotia.iso -gdb tcp::$(GDB_PORT) -S
+	@echo "nekotia: starting QEMU paused, gdb server on 127.0.0.1:$(GDB_PORT)"
+	@( sleep 1; echo "nekotia: QEMU is waiting for gdb on 127.0.0.1:$(GDB_PORT) (symbols: $(DEBUG_BUILD)/nekotia.elf)" ) &
+	$(QEMU) $(if $(DEBUG_AUDIO),$(QEMU_FLAGS),$(QEMU_BASE)) $(DISK_FLAGS) $(QEMU_EXTRA) -cdrom $(DEBUG_BUILD)/nekotia.iso -gdb tcp:127.0.0.1:$(GDB_PORT) -S
 
 # ---------------------------------------------------------------- misc
 

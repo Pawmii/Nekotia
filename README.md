@@ -174,7 +174,7 @@ static long TcpConnect(ulong ip, ulong port)
 - **F5 в VS Code** (или кнопка отладки в статус-баре) — свой отладчик расширения, ничего больше ставить не нужно:
   собирает ядро с `-O0`, запускает QEMU и gdb, останавливается на точках останова прямо в `.cs` и `.neko`. В стеке
   вызовов имена C# (`Commands.Dmesg`), процессоры — это потоки, вывод serial идёт в Debug Console, есть остановка на
-  панике ядра и на `throw`. Без VS Code: `make debug` и `gdb build/debug/nekotia.elf -ex 'target remote :1234'`.
+  панике ядра и на `throw`. Без VS Code: `make debug` и `gdb build/debug/nekotia.elf -ex 'target remote 127.0.0.1:1234'`.
 - **`make run-host`** запускает ядро как обычный Linux-процесс с ASan/UBSan — быстрый прогон самотестов.
 
 ## Команды сборки
