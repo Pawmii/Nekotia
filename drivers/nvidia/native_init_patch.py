@@ -28,6 +28,17 @@ UNITS = {
     "registry.c": ("arch/nvalloc/unix/src/registry.c",
                    "aaf57cff951cf235a9a1a0a62592a00f1b8f08157a74b4f1b738d8180c908485"),
 }
+# Exact source proof of the already-owned immutable DB allocation extent,
+# sole pre-allocation CPU-count initialization and intrusive map geometry.
+DRAIN_EVIDENCE = {
+    "src/kernel/platform/cpu.c": "a7e96f291b99c67d535473447871e36fdce48496cf1880b746d3f6a6c558555a",
+    "src/kernel/os/os_init.c": "4ad9881215cd1ca5dd814ad4568a55008f2920fd3c0c5b642c3403de4ed6d287",
+    "src/kernel/core/system.c": "418f7bef6ca255f5a9e6a9e3cff2f011adfe6968b7f07d5ff5772c8ff5f41b29",
+    "inc/kernel/core/thread_state.h": "f53c235fb50f681d54e8bd90b39fffd044757156f8ee163af9d022faa87c1ca0",
+    "generated/g_system_nvoc.h": "37d1deed2d3154df4b45785154991c77f7aa272b94d9c247d07124141182be77",
+    "inc/libraries/containers/map.h": "a558fd93b36e8dfbd64d8ec6d54643b762cb499ff92aeb7de646cd6daebfc4a2",
+    "src/libraries/containers/map.c": "40c3f3906053a4f13dd43bd9d03a079428d8c5346fabd7f399c9402dd9d2d77c",
+}
 
 
 def digest(data):
@@ -152,6 +163,40 @@ int neko_nv_tls_native_id_boundary_check(void)
 }
 """
     changes.append("read-only actual TLS ownership/refcount observers and isolated ID-boundary test")
+    source += """
+/* Raw-only pre-retirement observation. This never destroys, traverses or
+ * repairs a retained ThreadEntry/TlsEntry, including an allocated but empty
+ * passive entry left by an unsuccessful later TLS slot allocation. The
+ * future actual startup-exclusive receipt closes all producers; observing
+ * an empty map without that receipt would not establish quiescence. */
+#include "core/system.h"
+#include "rmapi_lock_boot.h"
+#include "port.h"
+#include "rm_start.h"
+
+int neko_nv_tls_native_entries_empty(const void *actualSys, uint32_t expectedRefs)
+{
+    if (!actualSys || SYS_GET_INSTANCE() != actualSys || !expectedRefs ||
+        !neko_nv_full_rm_startup_exclusive(actualSys) || neko_nv_in_irq() ||
+        !neko_nv_can_sleep() || !neko_nv_tls_native_ready() ||
+        neko_nv_tls_native_refs() != expectedRefs ||
+        tlsDatabase.pLock == tlsDatabase.pIsrLock)
+        return 0;
+
+    /* The actual pinned TLS profile has two intrusive ThreadEntry maps.
+     * Their containers do not own or free linked ThreadEntry structures.
+     * Do not inspect an unknown node's data or erase its ownership. */
+    if (tlsDatabase.threadEntries.real.base.nodeOffset != NV_OFFSETOF(ThreadEntry, node) ||
+        tlsDatabase.isrEntries.real.base.nodeOffset != NV_OFFSETOF(ThreadEntry, node) ||
+        tlsDatabase.threadEntries.real.base.pRoot || tlsDatabase.threadEntries.real.base.count ||
+        tlsDatabase.isrEntries.real.base.pRoot || tlsDatabase.isrEntries.real.base.count)
+        return 0;
+    return SYS_GET_INSTANCE() == actualSys &&
+           neko_nv_full_rm_startup_exclusive(actualSys) &&
+           neko_nv_tls_native_ready() && neko_nv_tls_native_refs() == expectedRefs;
+}
+"""
+    changes.append("raw-only exact expected TLS references and both real intrusive entry maps empty before retirement")
     return source, changes
 
 
@@ -343,6 +388,60 @@ int neko_nv_thread_native_idle(void)
 }
 """
     changes.append("read-only actual global DB ownership observers")
+    source += """
+/* Raw-only pre-retirement observation. The real constructor publishes
+ * the per-CPU outer array only after every allocated row is initialized.
+ * In the pinned source maxCPUs is assigned only in that actual allocator
+ * and reset on rollback/free. Row pointers are assigned only at creation.
+ * The exact future startup owner excludes every asynchronous producer. */
+#include "core/system.h"
+#include "rmapi_lock_boot.h"
+#include "port.h"
+#include "rm_start.h"
+
+int neko_nv_thread_native_drain_ready(const void *actualSys)
+{
+    OBJSYS *pSys = SYS_GET_INSTANCE();
+    if (!pSys || pSys != actualSys || !neko_nv_full_rm_startup_exclusive(actualSys) ||
+        neko_nv_in_irq() || !neko_nv_can_sleep() || !neko_nv_thread_native_ready() ||
+        !pSys->cpuInfo.bInitialized || !pSys->cpuInfo.maxLogicalCpus)
+        return 0;
+
+    // The original synchronous RmInitCpuInfo precedes global allocation.
+    // Its native x86 CPUID count is at most 16 bits (native OS count is
+    // also bounded). osGetMaximumCoreCount reads that same actual SYS
+    // field. The owner's unchanged maxCPUs is the actual allocated extent.
+    const NvU32 maxCpus = threadStateDatabase.maxCPUs;
+    const NvU32 coreCount = pSys->cpuInfo.maxLogicalCpus;
+    const NvU32 expected = NV_MAX(32u, coreCount);
+    if (maxCpus != expected || maxCpus > NV_U16_MAX ||
+        maxCpus > NV_U32_MAX / sizeof(PTHREAD_STATE_ISR_LOCKLESS) ||
+        sizeof(THREAD_STATE_ISR_LOCKLESS) != sizeof(PTHREAD_STATE_ISR_LOCKLESS) ||
+        NV_MAX_DEVICES > NV_U32_MAX / sizeof(THREAD_STATE_NODE *) ||
+        threadStateDatabase.dbRoot.real.base.nodeOffset != NV_OFFSETOF(THREAD_STATE_NODE, node) ||
+        threadStateDatabase.dbRoot.real.base.pRoot || threadStateDatabase.dbRoot.real.base.count)
+        return 0;
+
+    // Every deferred/CPU/GPU pointer slot belongs to the exact successfully
+    // allocated DB arrays. No THREAD_STATE_NODE is ever dereferenced here.
+    for (NvU32 gpu = 0; gpu < NV_MAX_DEVICES; ++gpu)
+        if (threadStateDatabase.ppISRDeferredIntHandlerThreadNode[gpu])
+            return 0;
+    for (NvU32 cpu = 0; cpu < maxCpus; ++cpu)
+    {
+        THREAD_STATE_NODE **row = threadStateDatabase.pIsrlocklessThreadNode[cpu].ppIsrThreadStateGpu;
+        if (!row)
+            return 0;
+        for (NvU32 gpu = 0; gpu < NV_MAX_DEVICES; ++gpu)
+            if (row[gpu])
+                return 0;
+    }
+    return SYS_GET_INSTANCE() == actualSys &&
+           neko_nv_full_rm_startup_exclusive(actualSys) &&
+           neko_nv_thread_native_ready() && threadStateDatabase.maxCPUs == maxCpus;
+}
+"""
+    changes.append("raw-only true owned DB extent and every actual thread/deferred/perCPU GPU slot empty before retirement")
     return source, changes
 
 
@@ -679,8 +778,16 @@ static void regCountEntriesAndSize""",
 
 
 def generate(source, out, verify):
-    result = {"vendor_version": VERSION,  "purpose": "native actual port refcount observer, TLS/thread-state, NvLog/DBG, global registry failure ownership; immutable MCFG copy contract",
-              "generator_sha256": digest(Path(__file__).read_bytes()), "units": []}
+    for relative, expected in DRAIN_EVIDENCE.items():
+        if digest((source / relative).read_bytes()) != expected:
+            raise RuntimeError(f"pinned {VERSION} source evidence checksum mismatch: {relative}")
+    result = {"vendor_version": VERSION,  "purpose": "native actual port refcount observer, TLS/thread-state, NvLog/DBG, global registry failure ownership; immutable MCFG copy contract; raw-only thread/TLS retirement observations",
+              "generator_sha256": digest(Path(__file__).read_bytes()),
+              "drain_evidence_inputs": DRAIN_EVIDENCE,
+              "raw_thread_tls_drain_observers": {"runtime_proved": False,
+                  "required_future_gate": "neko_nv_full_rm_startup_exclusive",
+                  "limitation": "source and compile only; actual owned extent and empty entry observations under future producer exclusion, no entry cleanup or signed runtime adoption"},
+              "units": []}
     generated = {}
     for name, (relative, expected) in UNITS.items():
         original = (source / relative).read_bytes()

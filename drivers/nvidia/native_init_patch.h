@@ -34,6 +34,10 @@ int neko_nv_tls_native_idle(void);
 int neko_nv_tls_native_id_boundary_check(void);
 int neko_nv_thread_native_ready(void);
 int neko_nv_thread_native_idle(void);
+// Raw-only: require the actual exclusive SYS startup receipt, observed
+// true owned DB and absence of real entries, never perform a drain.
+int neko_nv_thread_native_drain_ready(const void *actual_sys);
+int neko_nv_tls_native_entries_empty(const void *actual_sys, uint32_t expected_refs);
 int neko_nv_nvlog_native_ready(void);
 int neko_nv_nvlog_native_idle(void);
 #ifdef __cplusplus
